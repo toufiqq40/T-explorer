@@ -608,10 +608,22 @@ mod path_rule_tests {
 
     #[test]
     fn same_or_descendant_respects_separator_boundaries() {
-        assert!(is_same_or_descendant(Path::new(r"C:\foo"), Path::new(r"C:\foo")));
-        assert!(is_same_or_descendant(Path::new(r"C:\foo"), Path::new(r"c:\FOO\bar")));
-        assert!(!is_same_or_descendant(Path::new(r"C:\foo"), Path::new(r"C:\foobar")));
-        assert!(!is_same_or_descendant(Path::new(r"C:\foo\bar"), Path::new(r"C:\foo")));
+        assert!(is_same_or_descendant(
+            Path::new(r"C:\foo"),
+            Path::new(r"C:\foo")
+        ));
+        assert!(is_same_or_descendant(
+            Path::new(r"C:\foo"),
+            Path::new(r"c:\FOO\bar")
+        ));
+        assert!(!is_same_or_descendant(
+            Path::new(r"C:\foo"),
+            Path::new(r"C:\foobar")
+        ));
+        assert!(!is_same_or_descendant(
+            Path::new(r"C:\foo\bar"),
+            Path::new(r"C:\foo")
+        ));
     }
 
     #[test]

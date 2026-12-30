@@ -1122,7 +1122,13 @@ mod folder_tests {
         let mut emit = |batch: Vec<Entry>| found.extend(batch.into_iter().map(|e| e.name));
         search(&root, "report", true, &cancel, &mut emit);
         found.sort();
-        assert_eq!(found, vec!["REPORT draft.docx".to_string(), "Report-Final.pdf".to_string()]);
+        assert_eq!(
+            found,
+            vec![
+                "REPORT draft.docx".to_string(),
+                "Report-Final.pdf".to_string()
+            ]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

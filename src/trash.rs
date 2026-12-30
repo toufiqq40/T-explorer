@@ -571,7 +571,10 @@ mod restore_tests {
         std::fs::write(stored.join("sub").join("a.txt"), b"hello").unwrap();
         let target = root.join("restored");
         assert!(copy_then_remove_dir(&stored, &target));
-        assert_eq!(std::fs::read(target.join("sub").join("a.txt")).unwrap(), b"hello");
+        assert_eq!(
+            std::fs::read(target.join("sub").join("a.txt")).unwrap(),
+            b"hello"
+        );
         assert!(!stored.exists(), "bin copy should be gone");
         let _ = std::fs::remove_dir_all(&root);
     }
