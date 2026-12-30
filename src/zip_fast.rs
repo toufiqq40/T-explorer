@@ -1679,15 +1679,13 @@ mod collect_tests {
             .args(["/C", "mklink", "/J"])
             .arg(src.join("loop"))
             .arg(&src)
-            .status();
-        if made.map(|s| s.success()).unwrap_or(false) {
-            let mut out = Vec::new();
-            collect_disk_items_for_zip(&src, "src", &mut out);
-            assert!(out
-                .iter()
-                .any(|(n, p)| n == "src/real/a.txt" && p.is_some()));
-            assert!(!out.iter().any(|(n, _)| n.starts_with("src/loop")));
-        }
+            .status()
+            .expect("cmd must run");
+        assert!(made.success(), "mklink /J must succeed so the test means something");
+        let mut out = Vec::new();
+        collect_disk_items_for_zip(&src, "src", &mut out);
+        assert!(out.iter().any(|(n, p)| n == "src/real/a.txt" && p.is_some()));
+        assert!(!out.iter().any(|(n, _)| n.starts_with("src/loop")));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
