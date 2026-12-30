@@ -1628,7 +1628,11 @@ fn write_file_entry(
 /// Collects what to add to a ZIP from `src`, recursively. Like rustyfiles, every link and junction
 /// (file or folder) is left out and never followed: a folder link can point back up the tree, and
 /// a file link would duplicate its target's bytes.
-fn collect_disk_items_for_zip(src: &Path, zip_base: &str, out: &mut Vec<(String, Option<PathBuf>)>) {
+fn collect_disk_items_for_zip(
+    src: &Path,
+    zip_base: &str,
+    out: &mut Vec<(String, Option<PathBuf>)>,
+) {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     let Ok(meta) = std::fs::symlink_metadata(src) else {
@@ -1679,7 +1683,9 @@ mod collect_tests {
         if made.map(|s| s.success()).unwrap_or(false) {
             let mut out = Vec::new();
             collect_disk_items_for_zip(&src, "src", &mut out);
-            assert!(out.iter().any(|(n, p)| n == "src/real/a.txt" && p.is_some()));
+            assert!(out
+                .iter()
+                .any(|(n, p)| n == "src/real/a.txt" && p.is_some()));
             assert!(!out.iter().any(|(n, _)| n.starts_with("src/loop")));
         }
         let _ = std::fs::remove_dir_all(&root);
