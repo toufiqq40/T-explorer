@@ -594,3 +594,54 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
         });
     });
 }
+
+#[cfg(test)]
+mod path_rule_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tx-fastio-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn same_or_descendant_respects_separator_boundaries() {
+        assert!(is_same_or_descendant(
+            Path::new(r"C:\foo"),
+            Path::new(r"C:\foo")
+        ));
+        assert!(is_same_or_descendant(
+            Path::new(r"C:\foo"),
+            Path::new(r"c:\FOO\bar")
+        ));
+        assert!(!is_same_or_descendant(
+            Path::new(r"C:\foo"),
+            Path::new(r"C:\foobar")
+        ));
+        assert!(!is_same_or_descendant(
+            Path::new(r"C:\foo\bar"),
+            Path::new(r"C:\foo")
+        ));
+    }
+
+    #[test]
+    fn same_folder_ignores_case_and_separators() {
+        assert!(same_folder(Path::new(r"C:\Foo\"), Path::new("c:/foo")));
+        assert!(!same_folder(Path::new(r"C:\Foo"), Path::new(r"C:\Foo\Bar")));
+    }
+
+    #[test]
+    fn unique_copy_dest_adds_copy_suffixes_in_order() {
+        let dir = scratch("copyname");
+        let src = Path::new(r"C:\elsewhere\a.txt");
+        // No clash: the name is kept.
+        assert_eq!(unique_copy_dest(&dir, src), dir.join("a.txt"));
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        assert_eq!(unique_copy_dest(&dir, src), dir.join("a - Copy.txt"));
+        std::fs::write(dir.join("a - Copy.txt"), b"x").unwrap();
+        assert_eq!(unique_copy_dest(&dir, src), dir.join("a - Copy (2).txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

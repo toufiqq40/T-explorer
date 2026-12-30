@@ -1085,3 +1085,56 @@ mod search_filter_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tx-fs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn folder_size_sums_nested_files() {
+        let root = scratch("size");
+        std::fs::write(root.join("a.bin"), vec![0u8; 10]).unwrap();
+        std::fs::create_dir_all(root.join("d").join("deeper")).unwrap();
+        std::fs::write(root.join("d").join("b.bin"), vec![0u8; 20]).unwrap();
+        std::fs::write(root.join("d").join("deeper").join("c.bin"), vec![0u8; 5]).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(calc_folder_size(&root, &cancel), 35);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recursive_search_matches_names_case_insensitively() {
+        let root = scratch("search");
+        std::fs::write(root.join("Report-Final.pdf"), b"x").unwrap();
+        std::fs::write(root.join("notes.txt"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("REPORT draft.docx"), b"x").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut found: Vec<String> = Vec::new();
+        let mut emit = |batch: Vec<Entry>| found.extend(batch.into_iter().map(|e| e.name));
+        search(&root, "report", true, &cancel, &mut emit);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                "REPORT draft.docx".to_string(),
+                "Report-Final.pdf".to_string()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn names_sort_numerically_like_explorer() {
+        assert_eq!(cmp_names("file2", "file10"), CmpOrdering::Less);
+        assert_eq!(cmp_names("File1", "file1"), CmpOrdering::Equal);
+    }
+}

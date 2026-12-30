@@ -441,21 +441,10 @@ pub fn restore_items(stored_paths: Vec<PathBuf>, notifier: Notifier) {
                     let ok = if std::fs::rename(&it.stored_path, &target).is_ok() {
                         true
                     } else if it.is_dir {
-                        if is_reparse_point(&it.stored_path) {
-                            false
-                        } else {
-                            copy_dir_all(&it.stored_path, &target)
-                                .map(|_| {
-                                    let _ = std::fs::remove_dir_all(&it.stored_path);
-                                })
-                                .is_ok()
-                        }
+                        !is_reparse_point(&it.stored_path)
+                            && copy_then_remove_dir(&it.stored_path, &target)
                     } else {
-                        std::fs::copy(&it.stored_path, &target)
-                            .map(|_| {
-                                let _ = std::fs::remove_file(&it.stored_path);
-                            })
-                            .is_ok()
+                        copy_then_remove_file(&it.stored_path, &target)
                     };
                     if ok {
                         changed = true;
@@ -485,6 +474,35 @@ fn remove_stored(p: &Path, is_dir: bool) -> bool {
         std::fs::remove_file(p)
     };
     r.is_ok() || !p.exists()
+}
+
+/// Copies a stored folder back out and removes the bin copy. `target` is always a path that did
+/// not exist before the restore, so on failure the partial copy is ours to remove.
+fn copy_then_remove_dir(stored: &Path, target: &Path) -> bool {
+    match copy_dir_all(stored, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(stored);
+            true
+        }
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(target);
+            false
+        }
+    }
+}
+
+/// File version of [`copy_then_remove_dir`]: a failed copy must not leave a truncated file behind.
+fn copy_then_remove_file(stored: &Path, target: &Path) -> bool {
+    match std::fs::copy(stored, target) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(stored);
+            true
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(target);
+            false
+        }
+    }
 }
 
 /// Permanently deletes specific items from the Recycle Bin.
@@ -532,4 +550,50 @@ pub fn empty_trash(notifier: Notifier) {
         }
         notifier.send(Msg::TrashChanged);
     });
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tx-trash-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn folder_restore_copies_and_removes_the_bin_copy() {
+        let root = scratch("ok-dir");
+        let stored = root.join("stored");
+        std::fs::create_dir_all(stored.join("sub")).unwrap();
+        std::fs::write(stored.join("sub").join("a.txt"), b"hello").unwrap();
+        let target = root.join("restored");
+        assert!(copy_then_remove_dir(&stored, &target));
+        assert_eq!(
+            std::fs::read(target.join("sub").join("a.txt")).unwrap(),
+            b"hello"
+        );
+        assert!(!stored.exists(), "bin copy should be gone");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_file_restore_leaves_no_partial_target() {
+        let root = scratch("fail-file");
+        let missing_src = root.join("never-existed.bin");
+        let target = root.join("target.bin");
+        // Copy fails (source missing); nothing may be left at the target.
+        assert!(!copy_then_remove_file(&missing_src, &target));
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_payload_counts_as_removed() {
+        let root = scratch("missing");
+        assert!(remove_stored(&root.join("gone.txt"), false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
