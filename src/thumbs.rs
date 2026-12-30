@@ -26,7 +26,7 @@ use windows::Win32::UI::Shell::{
 use crate::config::ThumbLocation;
 use crate::icons::hbitmap_pixels;
 use crate::msg::{Msg, Notifier};
-use crate::platform::{folder_key, fnv1a64, wide};
+use crate::platform::{fnv1a64, folder_key, wide};
 use crate::scene::{Bitmap, ImageKey, ImageStore};
 use crate::store::{ThumbDb, ThumbFmt, FILE_NAME};
 
@@ -85,7 +85,12 @@ impl Pool {
     }
 
     pub fn pending(&self) -> usize {
-        self.q.0.lock().unwrap_or_else(|e| e.into_inner()).jobs.len()
+        self.q
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs
+            .len()
     }
 }
 
@@ -111,7 +116,11 @@ fn worker(q: Arc<(Mutex<Queue>, Condvar)>, notifier: Notifier, images: Arc<Image
     }
     let _com = ComGuard;
     let Ok(wic) = (unsafe {
-        CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        CoCreateInstance::<_, IWICImagingFactory>(
+            &CLSID_WICImagingFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
     }) else {
         return;
     };
@@ -150,7 +159,10 @@ fn shared_db(parent: &Path, loc: ThumbLocation) -> Arc<Mutex<ThumbDb>> {
     use std::sync::OnceLock;
     static DBS: OnceLock<Mutex<HashMap<String, Arc<Mutex<ThumbDb>>>>> = OnceLock::new();
     let key = format!("{:?}|{}", loc, folder_key(parent));
-    let mut map = DBS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = DBS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(db) = map.get(&key) {
         return db.clone();
     }
@@ -209,16 +221,26 @@ fn thumbnail(wic: &IWICImagingFactory, job: &Req) -> Option<Bitmap> {
         None
     };
     let Some((w, h, px)) = direct_img.or_else(|| extract(&job.path, STORE_DIM)) else {
-        let _ = db_arc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(&job.name, job.size, job.mtime, STORE_DIM as u16, 0, 0, ThumbFmt::None, &[]);
+        let _ = db_arc.lock().unwrap_or_else(|e| e.into_inner()).put(
+            &job.name,
+            job.size,
+            job.mtime,
+            STORE_DIM as u16,
+            0,
+            0,
+            ThumbFmt::None,
+            &[],
+        );
         return None;
     };
     // Verify the decoded buffer isn't all-transparent/corrupt before caching.
     let opaque = px.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let result = scale(wic, w, h, &px, job.px);
-    let fmt = if opaque { ThumbFmt::Jpeg } else { ThumbFmt::Png };
+    let fmt = if opaque {
+        ThumbFmt::Jpeg
+    } else {
+        ThumbFmt::Png
+    };
     if let Some(data) = encode(wic, w, h, &px, fmt) {
         let _ = db_arc.lock().unwrap_or_else(|e| e.into_inner()).put(
             &job.name,
@@ -416,7 +438,11 @@ fn encode(wic: &IWICImagingFactory, w: u32, h: u32, px: &[u8], fmt: ThumbFmt) ->
         while filled < len {
             let mut read = 0u32;
             if stream
-                .Read(out[filled..].as_mut_ptr() as _, (len - filled) as u32, Some(&mut read))
+                .Read(
+                    out[filled..].as_mut_ptr() as _,
+                    (len - filled) as u32,
+                    Some(&mut read),
+                )
                 .is_err()
                 || read == 0
             {
@@ -518,7 +544,9 @@ pub fn decode_file(path: &Path, max_w: u32, max_h: u32) -> Option<Bitmap> {
         // Orientations 5..8 swap width and height on screen.
         let swapped = (5..=8).contains(&orientation);
         let (sw, sh) = if swapped { (h, w) } else { (w, h) };
-        let k = (max_w.max(1) as f32 / sw as f32).min(max_h.max(1) as f32 / sh as f32).min(1.0);
+        let k = (max_w.max(1) as f32 / sw as f32)
+            .min(max_h.max(1) as f32 / sh as f32)
+            .min(1.0);
         let (nw, nh) = (
             ((w as f32 * k).round() as u32).max(1),
             ((h as f32 * k).round() as u32).max(1),
@@ -542,16 +570,22 @@ pub fn decode_file(path: &Path, max_w: u32, max_h: u32) -> Option<Bitmap> {
         }
         if (nw, nh) != (w, h) {
             let scaler = wic.CreateBitmapScaler().ok()?;
-            scaler.Initialize(&source, nw, nh, WICBitmapInterpolationModeFant).ok()?;
+            scaler
+                .Initialize(&source, nw, nh, WICBitmapInterpolationModeFant)
+                .ok()?;
             source = scaler.cast().ok()?;
         }
         let rot = match orientation {
             2 => WICBitmapTransformFlipHorizontal,
             3 => WICBitmapTransformRotate180,
             4 => WICBitmapTransformFlipVertical,
-            5 => WICBitmapTransformOptions(WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0),
+            5 => WICBitmapTransformOptions(
+                WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0,
+            ),
             6 => WICBitmapTransformRotate90,
-            7 => WICBitmapTransformOptions(WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0),
+            7 => WICBitmapTransformOptions(
+                WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0,
+            ),
             8 => WICBitmapTransformRotate270,
             _ => WICBitmapTransformRotate0,
         };
@@ -583,7 +617,10 @@ fn exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
         };
         for q in ["/app1/ifd/{ushort=274}", "/ifd/{ushort=274}"] {
             let mut v = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::default();
-            if reader.GetMetadataByName(PCWSTR(wide(q).as_ptr()), &mut v).is_ok() {
+            if reader
+                .GetMetadataByName(PCWSTR(wide(q).as_ptr()), &mut v)
+                .is_ok()
+            {
                 let inner = &v.Anonymous.Anonymous;
                 // VT_UI2: no allocation to free.
                 if inner.vt.0 == 18 {

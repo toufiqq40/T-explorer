@@ -13,7 +13,9 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -40,7 +42,9 @@ const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\TExplorer_SingleInstance");
 /// Acquires the single-instance named mutex. If another instance is already running, forwards
 /// the launch intent (`folder`, `file`, or `/select,"file"`) via `WM_COPYDATA` so it opens in
 /// a new tab in <15ms, brings the window forward, and returns `None`.
-pub fn try_forward_or_claim_instance(intent: &crate::default_handler::LaunchIntent) -> Option<HANDLE> {
+pub fn try_forward_or_claim_instance(
+    intent: &crate::default_handler::LaunchIntent,
+) -> Option<HANDLE> {
     if intent.background {
         // Silent background launch should not pop open an existing instance.
         unsafe {
@@ -73,7 +77,14 @@ pub fn try_forward_or_claim_instance(intent: &crate::default_handler::LaunchInte
                         1500,
                         Some(&mut res),
                     );
-                    let _ = ShowWindow(existing, if IsIconic(existing).as_bool() { SW_RESTORE } else { SW_SHOW });
+                    let _ = ShowWindow(
+                        existing,
+                        if IsIconic(existing).as_bool() {
+                            SW_RESTORE
+                        } else {
+                            SW_SHOW
+                        },
+                    );
                     let _ = SetForegroundWindow(existing);
                     let _ = CloseHandle(hmutex);
                     return None;
@@ -238,7 +249,12 @@ pub fn run(intent: crate::default_handler::LaunchIntent) -> Result<()> {
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(h_box) as isize);
         notifier.set_hwnd(hwnd);
-        shell::register_drop_target(hwnd, Box::new(DropBridge { hwnd: hwnd.0 as isize }));
+        shell::register_drop_target(
+            hwnd,
+            Box::new(DropBridge {
+                hwnd: hwnd.0 as isize,
+            }),
+        );
         if !start_bg {
             // Cloak the window during ShowWindow so Windows never flashes an uninitialized white
             // frame before our dark/OLED Direct2D frame is composited!
@@ -249,7 +265,14 @@ pub fn run(intent: crate::default_handler::LaunchIntent) -> Result<()> {
                 &cloak as *const _ as _,
                 4,
             );
-            let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+            let _ = ShowWindow(
+                hwnd,
+                if maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOWNORMAL
+                },
+            );
             if let Some(host_ref) = host(hwnd) {
                 host_ref.app.open_anim = 0.0;
                 paint(host_ref);
@@ -287,7 +310,10 @@ pub fn run(intent: crate::default_handler::LaunchIntent) -> Result<()> {
                 }
                 if let Some(h) = host(hwnd) {
                     let now = Instant::now();
-                    let dt = now.duration_since(last_frame).as_secs_f32().clamp(1.0 / 240.0, 1.0 / 24.0);
+                    let dt = now
+                        .duration_since(last_frame)
+                        .as_secs_f32()
+                        .clamp(1.0 / 240.0, 1.0 / 24.0);
                     let still = h.app.tick_animation(dt);
                     paint(h);
                     h.app.dirty = false;
@@ -327,8 +353,16 @@ unsafe fn app_icon(instance: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
 /// Saved placement if it's still on a connected monitor, else 80% of the work area, centered.
 unsafe fn initial_placement(cfg: &Config) -> (i32, i32, i32, i32, bool) {
     if let Some([l, t, r, b, max]) = cfg.window {
-        let rect = RECT { left: l + 40, top: t, right: r - 40, bottom: t + 40 };
-        if r - l >= 400 && b - t >= 300 && !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid() {
+        let rect = RECT {
+            left: l + 40,
+            top: t,
+            right: r - 40,
+            bottom: t + 40,
+        };
+        if r - l >= 400
+            && b - t >= 300
+            && !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid()
+        {
             return (l, t, r - l, b - t, max != 0);
         }
     }
@@ -339,9 +373,18 @@ unsafe fn initial_placement(cfg: &Config) -> (i32, i32, i32, i32, bool) {
         Some(&mut work as *mut _ as _),
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
     );
-    let (ww, wh) = ((work.right - work.left).max(800), (work.bottom - work.top).max(600));
+    let (ww, wh) = (
+        (work.right - work.left).max(800),
+        (work.bottom - work.top).max(600),
+    );
     let (w, h) = ((ww * 4 / 5).max(560), (wh * 4 / 5).max(360));
-    (work.left + (ww - w) / 2, work.top + (wh - h) / 2, w, h, false)
+    (
+        work.left + (ww - w) / 2,
+        work.top + (wh - h) / 2,
+        w,
+        h,
+        false,
+    )
 }
 
 unsafe fn save_placement(hwnd: HWND, cfg: &mut Config) {
@@ -353,7 +396,8 @@ unsafe fn save_placement(hwnd: HWND, cfg: &mut Config) {
         return;
     }
     let maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32
-        || (wp.showCmd == SW_SHOWMINIMIZED.0 as u32 && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+        || (wp.showCmd == SW_SHOWMINIMIZED.0 as u32
+            && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
     // rcNormalPosition is in workspace coordinates; convert to screen coordinates.
     let mut r = wp.rcNormalPosition;
     let mut mi = MONITORINFO {
@@ -361,8 +405,16 @@ unsafe fn save_placement(hwnd: HWND, cfg: &mut Config) {
         ..Default::default()
     };
     if GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-        let (dx, dy) = (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
-        r = RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy };
+        let (dx, dy) = (
+            mi.rcWork.left - mi.rcMonitor.left,
+            mi.rcWork.top - mi.rcMonitor.top,
+        );
+        r = RECT {
+            left: r.left + dx,
+            top: r.top + dy,
+            right: r.right + dx,
+            bottom: r.bottom + dy,
+        };
     }
     cfg.window = Some([r.left, r.top, r.right, r.bottom, maximized as i32]);
 }
@@ -386,10 +438,20 @@ fn provider(images: &ImageStore) -> impl Fn(&ImageKey) -> Option<Arc<crate::scen
 }
 
 unsafe fn paint(h: &mut Host) {
-    let Host { hwnd, app, gfx, scene, .. } = h;
+    let Host {
+        hwnd,
+        app,
+        gfx,
+        scene,
+        ..
+    } = h;
     gfx.set_dpi_scale(app.scale);
     app.paint(scene, gfx);
-    let clear = if app.theme.mica { rgba(0, 0, 0, 0.0) } else { app.theme.content };
+    let clear = if app.theme.mica {
+        rgba(0, 0, 0, 0.0)
+    } else {
+        app.theme.content
+    };
     let images = app.images.clone();
     let p = provider(&images);
     if !gfx.draw(*hwnd, scene, app.scale, clear, &p) {
@@ -476,7 +538,10 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
-            let (w, ht) = ((lparam.0 & 0xffff) as u32, ((lparam.0 >> 16) & 0xffff) as u32);
+            let (w, ht) = (
+                (lparam.0 & 0xffff) as u32,
+                ((lparam.0 >> 16) & 0xffff) as u32,
+            );
             if wparam.0 == SIZE_MINIMIZED as usize || w == 0 || ht == 0 {
                 h.gfx.trim_bitmaps();
                 crate::platform::trim_working_set();
@@ -518,7 +583,10 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             let ev = (lparam.0 & 0xffff) as u32;
             match ev {
                 // NIN_SELECT / NIN_KEYSELECT are what version-4 icons send for a click.
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK | crate::tray::NIN_SELECT | crate::tray::NIN_KEYSELECT => {
+                WM_LBUTTONUP
+                | WM_LBUTTONDBLCLK
+                | crate::tray::NIN_SELECT
+                | crate::tray::NIN_KEYSELECT => {
                     show_main_window(hwnd);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -559,7 +627,10 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 for t in &mut h.app.tabs {
                     for e in &mut t.entries {
-                        if matches!(e.thumb, crate::fs::Thumb::Ready(_, _) | crate::fs::Thumb::Pending(_)) {
+                        if matches!(
+                            e.thumb,
+                            crate::fs::Thumb::Ready(_, _) | crate::fs::Thumb::Pending(_)
+                        ) {
                             e.thumb = crate::fs::Thumb::Unknown;
                         }
                     }
@@ -582,15 +653,16 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
         WM_COPYDATA => {
             let cds = lparam.0 as *const COPYDATASTRUCT;
             if !cds.is_null() && (*cds).dwData == COPYDATA_OPEN_TAB {
-                let raw = if !(*cds).lpData.is_null() && (*cds).cbData >= 2 && (*cds).cbData <= 65_536 {
-                    let units = std::slice::from_raw_parts(
-                        (*cds).lpData as *const u16,
-                        ((*cds).cbData as usize) / 2,
-                    );
-                    crate::platform::from_wide(units)
-                } else {
-                    String::new()
-                };
+                let raw =
+                    if !(*cds).lpData.is_null() && (*cds).cbData >= 2 && (*cds).cbData <= 65_536 {
+                        let units = std::slice::from_raw_parts(
+                            (*cds).lpData as *const u16,
+                            ((*cds).cbData as usize) / 2,
+                        );
+                        crate::platform::from_wide(units)
+                    } else {
+                        String::new()
+                    };
                 // Launching T-explorer with NO path (e.g. Start menu / desktop / taskbar)
                 // just restores the existing window instead of spawning duplicate Downloads tabs!
                 if raw.trim().is_empty() {
@@ -655,7 +727,9 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             let before = (h.app.hover, h.app.cursor());
             h.app.input(Input::Move { x, y }, &h.gfx);
             // Only repaint when something visible changed (hover or a drag in progress).
-            if before == (h.app.hover, h.app.cursor()) && matches!(h.app.drag, crate::ui::Drag::None) {
+            if before == (h.app.hover, h.app.cursor())
+                && matches!(h.app.drag, crate::ui::Drag::None)
+            {
                 h.app.dirty = false;
             }
             LRESULT(0)
@@ -681,7 +755,13 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             };
             let _ = SetFocus(Some(hwnd));
             h.app.input(
-                Input::Down { x, y, button, double: msg == WM_LBUTTONDBLCLK, mods: mods() },
+                Input::Down {
+                    x,
+                    y,
+                    button,
+                    double: msg == WM_LBUTTONDBLCLK,
+                    mods: mods(),
+                },
                 &h.gfx,
             );
             LRESULT(if msg == WM_XBUTTONDOWN { 1 } else { 0 })
@@ -689,7 +769,10 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
             if msg == WM_LBUTTONUP && h.app.caption_pressed != 0 {
                 let pressed = std::mem::take(&mut h.app.caption_pressed);
-                let mut pt = POINT { x: lo(lparam), y: hi(lparam) };
+                let mut pt = POINT {
+                    x: lo(lparam),
+                    y: hi(lparam),
+                };
                 let _ = ClientToScreen(hwnd, &mut pt);
                 if nc_hit_test(h, pt.x, pt.y) == pressed {
                     perform_caption_action(hwnd, pressed);
@@ -703,7 +786,15 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 WM_MBUTTONUP => Button::Middle,
                 _ => Button::Left,
             };
-            h.app.input(Input::Up { x, y, button, mods: mods() }, &h.gfx);
+            h.app.input(
+                Input::Up {
+                    x,
+                    y,
+                    button,
+                    mods: mods(),
+                },
+                &h.gfx,
+            );
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
@@ -713,24 +804,45 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             LRESULT(0)
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let mut pt = POINT { x: lo(lparam), y: hi(lparam) };
+            let mut pt = POINT {
+                x: lo(lparam),
+                y: hi(lparam),
+            };
             let _ = ScreenToClient(hwnd, &mut pt);
             let delta = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
             let (x, y) = (pt.x as f32 / h.app.scale, pt.y as f32 / h.app.scale);
             h.app.input(
-                Input::Wheel { x, y, delta, horizontal: msg == WM_MOUSEHWHEEL, mods: mods() },
+                Input::Wheel {
+                    x,
+                    y,
+                    delta,
+                    horizontal: msg == WM_MOUSEHWHEEL,
+                    mods: mods(),
+                },
                 &h.gfx,
             );
             LRESULT(0)
         }
         // Keyboard context menu (Menu key, Shift+F10) arrives as WM_CONTEXTMENU at (-1, -1).
         WM_CONTEXTMENU if lparam.0 as i32 == -1 => {
-            h.app.input(Input::Key { vk: 0x5D, mods: mods() }, &h.gfx);
+            h.app.input(
+                Input::Key {
+                    vk: 0x5D,
+                    mods: mods(),
+                },
+                &h.gfx,
+            );
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == 0x5D => LRESULT(0),
         WM_KEYDOWN => {
-            h.app.input(Input::Key { vk: wparam.0 as u32, mods: mods() }, &h.gfx);
+            h.app.input(
+                Input::Key {
+                    vk: wparam.0 as u32,
+                    mods: mods(),
+                },
+                &h.gfx,
+            );
             LRESULT(0)
         }
         WM_SYSKEYDOWN => {
@@ -812,7 +924,11 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
         }
         WM_NCMOUSEMOVE => {
             let code = wparam.0 as u32;
-            let code = if matches!(code, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) { code } else { 0 };
+            let code = if matches!(code, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) {
+                code
+            } else {
+                0
+            };
             if code != h.app.caption_hover || h.app.hover != Hit::None {
                 h.app.caption_hover = code;
                 h.app.hover = Hit::None;
@@ -890,7 +1006,8 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             LRESULT(1)
         }
         WM_DPICHANGED => {
-            h.app.scale = ((((wparam.0 >> 16) & 0xffff) as f32 / 96.0) * h.app.cfg.ui_scale).max(0.25);
+            h.app.scale =
+                ((((wparam.0 >> 16) & 0xffff) as f32 / 96.0) * h.app.cfg.ui_scale).max(0.25);
             if lparam.0 != 0 {
                 let r = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -910,10 +1027,24 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             if lparam.0 != 0 {
                 let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
                 let s = h.app.scale.max(0.25);
-                let mut r = RECT { left: 0, top: 0, right: (560.0 * s) as i32, bottom: (360.0 * s) as i32 };
+                let mut r = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (560.0 * s) as i32,
+                    bottom: (360.0 * s) as i32,
+                };
                 let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
-                let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE::default(), (s * 96.0) as u32);
-                mmi.ptMinTrackSize = POINT { x: r.right - r.left, y: r.bottom - r.top };
+                let _ = AdjustWindowRectExForDpi(
+                    &mut r,
+                    style,
+                    false,
+                    WINDOW_EX_STYLE::default(),
+                    (s * 96.0) as u32,
+                );
+                mmi.ptMinTrackSize = POINT {
+                    x: r.right - r.left,
+                    y: r.bottom - r.top,
+                };
             }
             LRESULT(0)
         }
@@ -945,7 +1076,8 @@ unsafe fn nc_hit_test(h: &Host, sx: i32, sy: i32) -> u32 {
     let mut pt = POINT { x: sx, y: sy };
     let _ = ScreenToClient(h.hwnd, &mut pt);
     let dpi = GetDpiForWindow(h.hwnd);
-    let frame = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    let frame =
+        GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
     let mut rc = RECT::default();
     let _ = GetClientRect(h.hwnd, &mut rc);
     let (x, y) = (pt.x as f32 / h.app.scale, pt.y as f32 / h.app.scale);
@@ -1030,7 +1162,10 @@ unsafe fn apply_theme(h: &mut Host) {
 }
 
 fn client_to_screen(hwnd: HWND, scale: f32, x: f32, y: f32) -> POINT {
-    let mut pt = POINT { x: (x * scale) as i32, y: (y * scale) as i32 };
+    let mut pt = POINT {
+        x: (x * scale) as i32,
+        y: (y * scale) as i32,
+    };
     unsafe {
         let _ = ClientToScreen(hwnd, &mut pt);
     }
@@ -1090,7 +1225,12 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
                 }
             }
         }
-        Effect::ItemMenu { paths, x, y, extended } => {
+        Effect::ItemMenu {
+            paths,
+            x,
+            y,
+            extended,
+        } => {
             theme::apply_to_menus(&h.app.theme);
             let pt = client_to_screen(hwnd, scale, x, y);
             let is_shell = paths.iter().any(|p| shell::is_shell_path(p));
@@ -1157,10 +1297,18 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
             use crate::ui::input_ids::*;
             let own = [(OWN_BASE + M_REFRESH, "Refresh")];
             let subs: Vec<shell::Submenu> = vec![
-                ("View", view.into_iter().map(|(i, l, c, _)| (i, l, c)).collect()),
-                ("Sort by", sort.into_iter().map(|(i, l, c, _)| (i, l, c)).collect()),
+                (
+                    "View",
+                    view.into_iter().map(|(i, l, c, _)| (i, l, c)).collect(),
+                ),
+                (
+                    "Sort by",
+                    sort.into_iter().map(|(i, l, c, _)| (i, l, c)).collect(),
+                ),
             ];
-            if let MenuResult::Own(id) = shell::background_menu(hwnd, folder.as_deref(), pt, &subs, &own) {
+            if let MenuResult::Own(id) =
+                shell::background_menu(hwnd, folder.as_deref(), pt, &subs, &own)
+            {
                 if let Some(h) = host(hwnd) {
                     h.app.menu_chosen(None, id - OWN_BASE);
                 }
@@ -1218,10 +1366,19 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
         Effect::ZipDelete { zip, targets } => {
             crate::zip_fast::zip_delete(zip, targets, h.app.notifier.clone());
         }
-        Effect::ZipRename { zip, old_inner, new_name, is_dir } => {
+        Effect::ZipRename {
+            zip,
+            old_inner,
+            new_name,
+            is_dir,
+        } => {
             crate::zip_fast::zip_rename(zip, old_inner, new_name, is_dir, h.app.notifier.clone());
         }
-        Effect::ZipNewItem { zip, prefix, is_dir } => {
+        Effect::ZipNewItem {
+            zip,
+            prefix,
+            is_dir,
+        } => {
             crate::zip_fast::zip_create_empty(zip, prefix, is_dir, h.app.notifier.clone());
         }
         Effect::ExtractZip { zip, dest } => {
@@ -1282,13 +1439,8 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
             }
         }
         Effect::ShellNewFolder(parent) => {
-            let existing: Vec<String> = h
-                .app
-                .tab()
-                .entries
-                .iter()
-                .map(|e| e.name.clone())
-                .collect();
+            let existing: Vec<String> =
+                h.app.tab().entries.iter().map(|e| e.name.clone()).collect();
             let mut name = "New folder".to_string();
             let mut n = 2;
             while existing.iter().any(|e| e.eq_ignore_ascii_case(&name)) {
@@ -1386,7 +1538,8 @@ impl shell::DropHost for DropBridge {
             let h = host(hwnd)?;
             let mut p = pt;
             let _ = ScreenToClient(hwnd, &mut p);
-            h.app.drop_target_at(p.x as f32 / h.app.scale, p.y as f32 / h.app.scale)
+            h.app
+                .drop_target_at(p.x as f32 / h.app.scale, p.y as f32 / h.app.scale)
         }
     }
 
@@ -1396,7 +1549,9 @@ impl shell::DropHost for DropBridge {
             if let Some(h) = host(hwnd) {
                 // Highlight only items/nav rows, not the folder being viewed itself.
                 let here = h.app.tab().loc.base().map(Path::to_path_buf);
-                h.app.drop_target = target.map(Path::to_path_buf).filter(|t| Some(t) != here.as_ref());
+                h.app.drop_target = target
+                    .map(Path::to_path_buf)
+                    .filter(|t| Some(t) != here.as_ref());
                 // Keep hover in sync with the drag position for visual feedback.
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -1413,7 +1568,10 @@ impl shell::DropHost for DropBridge {
 }
 
 /// Shows, moves or removes the shell preview handler for the preview pane.
-unsafe fn native_preview(hwnd: HWND, want: Option<(PathBuf, windows::core::GUID, crate::scene::Rect)>) {
+unsafe fn native_preview(
+    hwnd: HWND,
+    want: Option<(PathBuf, windows::core::GUID, crate::scene::Rect)>,
+) {
     let Some(h) = host(hwnd) else { return };
     let Some((path, clsid, r)) = want else {
         h.native_preview = None;

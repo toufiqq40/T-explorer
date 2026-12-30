@@ -44,12 +44,20 @@ fn clamp_boundary(s: &str, i: usize) -> usize {
 
 fn prev_boundary(s: &str, i: usize) -> usize {
     let i = clamp_boundary(s, i);
-    s[..i].char_indices().next_back().map(|(j, _)| j).unwrap_or(0)
+    s[..i]
+        .char_indices()
+        .next_back()
+        .map(|(j, _)| j)
+        .unwrap_or(0)
 }
 
 fn next_boundary(s: &str, i: usize) -> usize {
     let i = clamp_boundary(s, i);
-    s[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(s.len())
+    s[i..]
+        .chars()
+        .next()
+        .map(|c| i + c.len_utf8())
+        .unwrap_or(s.len())
 }
 
 fn word_left(s: &str, i: usize) -> usize {
@@ -260,7 +268,8 @@ impl TextField {
 
     pub fn select_word_at(&mut self, x: f32, m: &dyn Measure, font: Font) {
         let i = clamp_boundary(&self.text, self.index_at(x, m, font));
-        let is_word_right = i < self.text.len() && self.text[i..].starts_with(|c: char| c.is_alphanumeric());
+        let is_word_right =
+            i < self.text.len() && self.text[i..].starts_with(|c: char| c.is_alphanumeric());
         let is_word_left = i > 0 && self.text[..i].ends_with(|c: char| c.is_alphanumeric());
         if is_word_right || is_word_left {
             let mut a = i;
@@ -279,7 +288,8 @@ impl TextField {
                 a = prev_boundary(&self.text, a);
             }
             let mut b = i;
-            while b < self.text.len() && self.text[b..].starts_with(|c: char| !c.is_alphanumeric()) {
+            while b < self.text.len() && self.text[b..].starts_with(|c: char| !c.is_alphanumeric())
+            {
                 b = next_boundary(&self.text, b);
             }
             self.anchor = a;
@@ -319,7 +329,10 @@ impl TextField {
         if focused && a != b {
             let xa = x0 + m.text_width(&self.text[..a], font);
             let xb = x0 + m.text_width(&self.text[..b], font);
-            s.fill(Rect::new(xa, r.cy() - 9.0, xb, r.cy() + 9.0), th.accent.with_alpha(0.35));
+            s.fill(
+                Rect::new(xa, r.cy() - 9.0, xb, r.cy() + 9.0),
+                th.accent.with_alpha(0.35),
+            );
         }
         s.text(
             Rect::new(x0, r.t, x0 + full + 20.0, r.b),

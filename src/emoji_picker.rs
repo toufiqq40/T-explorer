@@ -43,91 +43,419 @@ struct EmojiDef {
 
 const EMOJIS: &[EmojiDef] = &[
     // Smileys
-    EmojiDef { cat: Category::Smileys, text: "😀", keywords: "smile happy grin" },
-    EmojiDef { cat: Category::Smileys, text: "😁", keywords: "grin beam happy" },
-    EmojiDef { cat: Category::Smileys, text: "😂", keywords: "laugh joy cry lol" },
-    EmojiDef { cat: Category::Smileys, text: "🤣", keywords: "rofl laugh lol" },
-    EmojiDef { cat: Category::Smileys, text: "😊", keywords: "blush warm smile" },
-    EmojiDef { cat: Category::Smileys, text: "😍", keywords: "love heart eyes" },
-    EmojiDef { cat: Category::Smileys, text: "🥰", keywords: "love hearts cute" },
-    EmojiDef { cat: Category::Smileys, text: "😎", keywords: "cool sunglasses" },
-    EmojiDef { cat: Category::Smileys, text: "🤔", keywords: "think hmm" },
-    EmojiDef { cat: Category::Smileys, text: "😅", keywords: "sweat nervous smile" },
-    EmojiDef { cat: Category::Smileys, text: "😢", keywords: "sad cry tear" },
-    EmojiDef { cat: Category::Smileys, text: "😭", keywords: "sob cry loud" },
-    EmojiDef { cat: Category::Smileys, text: "😡", keywords: "angry mad" },
-    EmojiDef { cat: Category::Smileys, text: "🤯", keywords: "mind blown shock" },
-    EmojiDef { cat: Category::Smileys, text: "🥺", keywords: "plead cute" },
-    EmojiDef { cat: Category::Smileys, text: "😴", keywords: "sleep zzz tired" },
-    EmojiDef { cat: Category::Smileys, text: "🤗", keywords: "hug warm" },
-    EmojiDef { cat: Category::Smileys, text: "😏", keywords: "smirk" },
-    EmojiDef { cat: Category::Smileys, text: "🙄", keywords: "eyeroll" },
-    EmojiDef { cat: Category::Smileys, text: "😇", keywords: "angel halo innocent" },
-    EmojiDef { cat: Category::Smileys, text: "🤩", keywords: "star struck wow" },
-    EmojiDef { cat: Category::Smileys, text: "🥳", keywords: "party celebrate" },
-    EmojiDef { cat: Category::Smileys, text: "😌", keywords: "relieved calm" },
-    EmojiDef { cat: Category::Smileys, text: "😬", keywords: "grimace awkward" },
-    EmojiDef { cat: Category::Smileys, text: "💀", keywords: "skull dead lol" },
-    EmojiDef { cat: Category::Smileys, text: "🤡", keywords: "clown" },
-    EmojiDef { cat: Category::Smileys, text: "👀", keywords: "eyes look watch" },
-    EmojiDef { cat: Category::Smileys, text: "🤝", keywords: "handshake deal" },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😀",
+        keywords: "smile happy grin",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😁",
+        keywords: "grin beam happy",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😂",
+        keywords: "laugh joy cry lol",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🤣",
+        keywords: "rofl laugh lol",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😊",
+        keywords: "blush warm smile",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😍",
+        keywords: "love heart eyes",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🥰",
+        keywords: "love hearts cute",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😎",
+        keywords: "cool sunglasses",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🤔",
+        keywords: "think hmm",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😅",
+        keywords: "sweat nervous smile",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😢",
+        keywords: "sad cry tear",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😭",
+        keywords: "sob cry loud",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😡",
+        keywords: "angry mad",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🤯",
+        keywords: "mind blown shock",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🥺",
+        keywords: "plead cute",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😴",
+        keywords: "sleep zzz tired",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🤗",
+        keywords: "hug warm",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😏",
+        keywords: "smirk",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🙄",
+        keywords: "eyeroll",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😇",
+        keywords: "angel halo innocent",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🤩",
+        keywords: "star struck wow",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🥳",
+        keywords: "party celebrate",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😌",
+        keywords: "relieved calm",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "😬",
+        keywords: "grimace awkward",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "💀",
+        keywords: "skull dead lol",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🤡",
+        keywords: "clown",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "👀",
+        keywords: "eyes look watch",
+    },
+    EmojiDef {
+        cat: Category::Smileys,
+        text: "🤝",
+        keywords: "handshake deal",
+    },
     // Gestures
-    EmojiDef { cat: Category::Gestures, text: "👍", keywords: "thumbs up ok good yes" },
-    EmojiDef { cat: Category::Gestures, text: "👎", keywords: "thumbs down bad no" },
-    EmojiDef { cat: Category::Gestures, text: "👋", keywords: "wave hello bye" },
-    EmojiDef { cat: Category::Gestures, text: "🙌", keywords: "hands celebrate hooray" },
-    EmojiDef { cat: Category::Gestures, text: "👏", keywords: "clap bravo" },
-    EmojiDef { cat: Category::Gestures, text: "🙏", keywords: "pray thanks please" },
-    EmojiDef { cat: Category::Gestures, text: "💪", keywords: "strong muscle flex" },
-    EmojiDef { cat: Category::Gestures, text: "✌️", keywords: "peace victory" },
-    EmojiDef { cat: Category::Gestures, text: "🤞", keywords: "crossed fingers luck" },
-    EmojiDef { cat: Category::Gestures, text: "👌", keywords: "ok nice perfect" },
-    EmojiDef { cat: Category::Gestures, text: "🤙", keywords: "call shaka" },
-    EmojiDef { cat: Category::Gestures, text: "🫶", keywords: "heart hands love" },
-    EmojiDef { cat: Category::Gestures, text: "☝️", keywords: "point up one" },
-    EmojiDef { cat: Category::Gestures, text: "👉", keywords: "point right" },
-    EmojiDef { cat: Category::Gestures, text: "👈", keywords: "point left" },
-    EmojiDef { cat: Category::Gestures, text: "🫡", keywords: "salute yes sir" },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "👍",
+        keywords: "thumbs up ok good yes",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "👎",
+        keywords: "thumbs down bad no",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "👋",
+        keywords: "wave hello bye",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "🙌",
+        keywords: "hands celebrate hooray",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "👏",
+        keywords: "clap bravo",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "🙏",
+        keywords: "pray thanks please",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "💪",
+        keywords: "strong muscle flex",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "✌️",
+        keywords: "peace victory",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "🤞",
+        keywords: "crossed fingers luck",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "👌",
+        keywords: "ok nice perfect",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "🤙",
+        keywords: "call shaka",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "🫶",
+        keywords: "heart hands love",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "☝️",
+        keywords: "point up one",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "👉",
+        keywords: "point right",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "👈",
+        keywords: "point left",
+    },
+    EmojiDef {
+        cat: Category::Gestures,
+        text: "🫡",
+        keywords: "salute yes sir",
+    },
     // Symbols
-    EmojiDef { cat: Category::Symbols, text: "❤️", keywords: "heart red love" },
-    EmojiDef { cat: Category::Symbols, text: "🔥", keywords: "fire hot lit" },
-    EmojiDef { cat: Category::Symbols, text: "⭐", keywords: "star favorite" },
-    EmojiDef { cat: Category::Symbols, text: "✨", keywords: "sparkle shine magic" },
-    EmojiDef { cat: Category::Symbols, text: "✅", keywords: "check done yes ok" },
-    EmojiDef { cat: Category::Symbols, text: "❌", keywords: "cross no error" },
-    EmojiDef { cat: Category::Symbols, text: "⚠️", keywords: "warning alert" },
-    EmojiDef { cat: Category::Symbols, text: "⚡", keywords: "lightning fast bolt" },
-    EmojiDef { cat: Category::Symbols, text: "💯", keywords: "100 perfect" },
-    EmojiDef { cat: Category::Symbols, text: "🚀", keywords: "rocket launch fast" },
-    EmojiDef { cat: Category::Symbols, text: "🎉", keywords: "party confetti" },
-    EmojiDef { cat: Category::Symbols, text: "💡", keywords: "idea bulb tip" },
-    EmojiDef { cat: Category::Symbols, text: "📌", keywords: "pin" },
-    EmojiDef { cat: Category::Symbols, text: "→", keywords: "arrow right" },
-    EmojiDef { cat: Category::Symbols, text: "←", keywords: "arrow left" },
-    EmojiDef { cat: Category::Symbols, text: "↑", keywords: "arrow up" },
-    EmojiDef { cat: Category::Symbols, text: "↓", keywords: "arrow down" },
-    EmojiDef { cat: Category::Symbols, text: "©", keywords: "copyright" },
-    EmojiDef { cat: Category::Symbols, text: "™", keywords: "trademark" },
-    EmojiDef { cat: Category::Symbols, text: "€", keywords: "euro money" },
-    EmojiDef { cat: Category::Symbols, text: "£", keywords: "pound money" },
-    EmojiDef { cat: Category::Symbols, text: "°", keywords: "degree temp" },
-    EmojiDef { cat: Category::Symbols, text: "×", keywords: "multiply times" },
-    EmojiDef { cat: Category::Symbols, text: "÷", keywords: "divide" },
-    EmojiDef { cat: Category::Symbols, text: "±", keywords: "plus minus" },
-    EmojiDef { cat: Category::Symbols, text: "•", keywords: "bullet dot" },
-    EmojiDef { cat: Category::Symbols, text: "—", keywords: "em dash" },
-    EmojiDef { cat: Category::Symbols, text: "✓", keywords: "check tick" },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "❤️",
+        keywords: "heart red love",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "🔥",
+        keywords: "fire hot lit",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "⭐",
+        keywords: "star favorite",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "✨",
+        keywords: "sparkle shine magic",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "✅",
+        keywords: "check done yes ok",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "❌",
+        keywords: "cross no error",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "⚠️",
+        keywords: "warning alert",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "⚡",
+        keywords: "lightning fast bolt",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "💯",
+        keywords: "100 perfect",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "🚀",
+        keywords: "rocket launch fast",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "🎉",
+        keywords: "party confetti",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "💡",
+        keywords: "idea bulb tip",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "📌",
+        keywords: "pin",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "→",
+        keywords: "arrow right",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "←",
+        keywords: "arrow left",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "↑",
+        keywords: "arrow up",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "↓",
+        keywords: "arrow down",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "©",
+        keywords: "copyright",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "™",
+        keywords: "trademark",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "€",
+        keywords: "euro money",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "£",
+        keywords: "pound money",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "°",
+        keywords: "degree temp",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "×",
+        keywords: "multiply times",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "÷",
+        keywords: "divide",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "±",
+        keywords: "plus minus",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "•",
+        keywords: "bullet dot",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "—",
+        keywords: "em dash",
+    },
+    EmojiDef {
+        cat: Category::Symbols,
+        text: "✓",
+        keywords: "check tick",
+    },
     // Kaomoji
-    EmojiDef { cat: Category::Kaomoji, text: "¯\\_(ツ)_/¯", keywords: "shrug idk" },
-    EmojiDef { cat: Category::Kaomoji, text: "(╯°□°)╯︵ ┻━┻", keywords: "flip table rage" },
-    EmojiDef { cat: Category::Kaomoji, text: "┬─┬ノ( º _ ºノ)", keywords: "put table back" },
-    EmojiDef { cat: Category::Kaomoji, text: "(づ￣ ³￣)づ", keywords: "hug kiss" },
-    EmojiDef { cat: Category::Kaomoji, text: "( •_•)>⌐■-■", keywords: "cool shades" },
-    EmojiDef { cat: Category::Kaomoji, text: "( ͡° ͜ʖ ͡°)", keywords: "lenny smirk" },
-    EmojiDef { cat: Category::Kaomoji, text: "(ಥ﹏ಥ)", keywords: "cry sad" },
-    EmojiDef { cat: Category::Kaomoji, text: "٩(◕‿◕｡)۶", keywords: "happy yay" },
-    EmojiDef { cat: Category::Kaomoji, text: "(¬‿¬)", keywords: "sly grin" },
-    EmojiDef { cat: Category::Kaomoji, text: "ಠ_ಠ", keywords: "disapprove glare" },
+    EmojiDef {
+        cat: Category::Kaomoji,
+        text: "¯\\_(ツ)_/¯",
+        keywords: "shrug idk",
+    },
+    EmojiDef {
+        cat: Category::Kaomoji,
+        text: "(╯°□°)╯︵ ┻━┻",
+        keywords: "flip table rage",
+    },
+    EmojiDef {
+        cat: Category::Kaomoji,
+        text: "┬─┬ノ( º _ ºノ)",
+        keywords: "put table back",
+    },
+    EmojiDef {
+        cat: Category::Kaomoji,
+        text: "(づ￣ ³￣)づ",
+        keywords: "hug kiss",
+    },
+    EmojiDef {
+        cat: Category::Kaomoji,
+        text: "( •_•)>⌐■-■",
+        keywords: "cool shades",
+    },
+    EmojiDef {
+        cat: Category::Kaomoji,
+        text: "( ͡° ͜ʖ ͡°)",
+        keywords: "lenny smirk",
+    },
+    EmojiDef {
+        cat: Category::Kaomoji,
+        text: "(ಥ﹏ಥ)",
+        keywords: "cry sad",
+    },
+    EmojiDef {
+        cat: Category::Kaomoji,
+        text: "٩(◕‿◕｡)۶",
+        keywords: "happy yay",
+    },
+    EmojiDef {
+        cat: Category::Kaomoji,
+        text: "(¬‿¬)",
+        keywords: "sly grin",
+    },
+    EmojiDef {
+        cat: Category::Kaomoji,
+        text: "ಠ_ಠ",
+        keywords: "disapprove glare",
+    },
 ];
 
 pub struct EmojiPicker {
@@ -200,15 +528,22 @@ fn send_unicode_text(text: &str) {
 
 impl EmojiPicker {
     pub fn new(theme: Theme) -> Box<Self> {
-        let d2d =
-            unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok() };
+        let d2d = unsafe {
+            D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()
+        };
         let dwrite =
             unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).ok() };
         Box::new(EmojiPicker {
             cat: Category::Smileys,
             search: String::new(),
             pending_surrogate: None,
-            recent: vec!["👍".into(), "😂".into(), "❤️".into(), "🔥".into(), "✨".into()],
+            recent: vec![
+                "👍".into(),
+                "😂".into(),
+                "❤️".into(),
+                "🔥".into(),
+                "✨".into(),
+            ],
             selected: 0,
             hover: None,
             scroll: 0,
@@ -396,7 +731,9 @@ impl EmojiPicker {
 
     fn paint(&mut self, hwnd: HWND) {
         let Some(d2d) = self.d2d.clone() else { return };
-        let Some(dwrite) = self.dwrite.clone() else { return };
+        let Some(dwrite) = self.dwrite.clone() else {
+            return;
+        };
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
@@ -416,13 +753,21 @@ impl EmojiPicker {
             };
             let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
-                pixelSize: D2D_SIZE_U { width: w, height: h },
+                pixelSize: D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             self.rt = unsafe { d2d.CreateHwndRenderTarget(&props, &hprops).ok() };
         }
         let Some(rt) = self.rt.clone() else { return };
-        let _ = unsafe { rt.Resize(&D2D_SIZE_U { width: w, height: h }) };
+        let _ = unsafe {
+            rt.Resize(&D2D_SIZE_U {
+                width: w,
+                height: h,
+            })
+        };
         let s = unsafe { GetDpiForWindow(hwnd).max(96) as f32 / 96.0 };
         let wf = w as f32;
         let hf = h as f32;
@@ -500,12 +845,20 @@ impl EmojiPicker {
             };
             brush.SetColor(&d2c(chip_bg));
             rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: sr, radiusX: 6.0 * s, radiusY: 6.0 * s },
+                &D2D1_ROUNDED_RECT {
+                    rect: sr,
+                    radiusX: 6.0 * s,
+                    radiusY: 6.0 * s,
+                },
                 &brush,
             );
             brush.SetColor(&d2c(th.accent.with_alpha(0.6)));
             rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: sr, radiusX: 6.0 * s, radiusY: 6.0 * s },
+                &D2D1_ROUNDED_RECT {
+                    rect: sr,
+                    radiusX: 6.0 * s,
+                    radiusY: 6.0 * s,
+                },
                 &brush,
                 1.0 * s,
                 None,
@@ -516,7 +869,11 @@ impl EmojiPicker {
                 } else {
                     &self.search
                 };
-                brush.SetColor(&d2c(if self.search.is_empty() { th.text_dim } else { th.text }));
+                brush.SetColor(&d2c(if self.search.is_empty() {
+                    th.text_dim
+                } else {
+                    th.text
+                }));
                 rt.DrawText(
                     &txt.encode_utf16().collect::<Vec<_>>(),
                     f,
@@ -562,7 +919,11 @@ impl EmojiPicker {
                 let active = self.search.is_empty() && self.cat == c;
                 brush.SetColor(&d2c(if active { th.accent } else { chip_bg }));
                 rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: tr, radiusX: 4.0 * s, radiusY: 4.0 * s },
+                    &D2D1_ROUNDED_RECT {
+                        rect: tr,
+                        radiusX: 4.0 * s,
+                        radiusY: 4.0 * s,
+                    },
                     &brush,
                 );
                 if let Some(ref f) = fmt_tab {
@@ -627,7 +988,11 @@ impl EmojiPicker {
                 if hot {
                     brush.SetColor(&d2c(chip_hot));
                     rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT { rect: cell, radiusX: 6.0 * s, radiusY: 6.0 * s },
+                        &D2D1_ROUNDED_RECT {
+                            rect: cell,
+                            radiusX: 6.0 * s,
+                            radiusY: 6.0 * s,
+                        },
                         &brush,
                     );
                 }
@@ -770,7 +1135,11 @@ unsafe extern "system" fn popup_wndproc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u32;
             let items = ep.visible_items();
-            let cols = if ep.search.is_empty() && ep.cat == Category::Kaomoji { 2 } else { 7 };
+            let cols = if ep.search.is_empty() && ep.cat == Category::Kaomoji {
+                2
+            } else {
+                7
+            };
             match vk {
                 0x1B => ep.hide(),
                 0x25 => {

@@ -27,7 +27,10 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
 
 impl Color {
     pub fn with_alpha(self, a: f32) -> Color {
-        Color { a: self.a * a, ..self }
+        Color {
+            a: self.a * a,
+            ..self
+        }
     }
 }
 
@@ -69,7 +72,12 @@ impl Rect {
     }
     /// The overlapping part of two rects (may be empty: check with `is_empty`).
     pub fn intersect(&self, o: &Rect) -> Rect {
-        Rect::new(self.l.max(o.l), self.t.max(o.t), self.r.min(o.r), self.b.min(o.b))
+        Rect::new(
+            self.l.max(o.l),
+            self.t.max(o.t),
+            self.r.min(o.r),
+            self.b.min(o.b),
+        )
     }
     pub fn is_empty(&self) -> bool {
         self.r <= self.l || self.b <= self.t
@@ -113,7 +121,10 @@ pub enum Align {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImageKey {
     /// System image list index (overlay in bits 24..28) and list (`SHIL_*`).
-    SysIcon { index: i32, list: u8 },
+    SysIcon {
+        index: i32,
+        list: u8,
+    },
     Thumb(u64),
     /// Full-resolution Spacebar Quick Viewer image (kept outside thumbnail LRU eviction).
     Lightbox(u64),
@@ -135,9 +146,18 @@ pub enum Cmd {
         wrap: bool,
     },
     /// Image fitted into `r` preserving aspect ratio, centered.
-    Image { r: Rect, key: ImageKey, opacity: f32 },
+    Image {
+        r: Rect,
+        key: ImageKey,
+        opacity: f32,
+    },
     /// Image center-cropped to fill `r` completely ("cover" fit) with rounded corners.
-    ImageCrop { r: Rect, key: ImageKey, opacity: f32, radius: f32 },
+    ImageCrop {
+        r: Rect,
+        key: ImageKey,
+        opacity: f32,
+        radius: f32,
+    },
     PushClip(Rect),
     PopClip,
 }
@@ -196,7 +216,12 @@ impl Scene {
         self.cmds.push(Cmd::Image { r, key, opacity });
     }
     pub fn image_crop(&mut self, r: Rect, key: ImageKey, opacity: f32, radius: f32) {
-        self.cmds.push(Cmd::ImageCrop { r, key, opacity, radius });
+        self.cmds.push(Cmd::ImageCrop {
+            r,
+            key,
+            opacity,
+            radius,
+        });
     }
     pub fn clip(&mut self, r: Rect) {
         self.cmds.push(Cmd::PushClip(r));
@@ -354,6 +379,9 @@ mod image_store_tests {
             data: vec![0u8; MAX_THUMB_BYTES + 1024],
         };
         store.put(ImageKey::Thumb(7), big);
-        assert!(store.get(&ImageKey::Thumb(7)).is_some(), "just-stored bitmap was evicted");
+        assert!(
+            store.get(&ImageKey::Thumb(7)).is_some(),
+            "just-stored bitmap was evicted"
+        );
     }
 }

@@ -45,11 +45,7 @@ pub enum Msg {
         icons: Vec<(u32, i32)>,
     },
     /// Executable UAC elevation flags resolved off the UI thread.
-    AdminFlags {
-        tab: u64,
-        gen: u64,
-        flags: Vec<u32>,
-    },
+    AdminFlags { tab: u64, gen: u64, flags: Vec<u32> },
     /// Full-resolution image decoded for the Spacebar Quick Viewer lightbox.
     LightboxImage {
         gen: u64,
@@ -98,7 +94,10 @@ pub enum Msg {
     /// A new screenshot was written to Pictures\Screenshots (e.g. Win+PrtSc).
     ClipboardScreenshot(std::path::PathBuf),
     /// Preview pane content loaded for generation `gen`.
-    Preview { gen: u64, content: crate::preview::Content },
+    Preview {
+        gen: u64,
+        content: crate::preview::Content,
+    },
     /// Windows' Quick access pins were re-read.
     QuickAccess(Vec<crate::ui::nav::QuickItem>),
 }
@@ -133,14 +132,8 @@ impl Notifier {
     fn wake(&self) {
         let h = self.hwnd.load(Ordering::Acquire);
         if h != 0 && !self.pending.swap(true, Ordering::AcqRel) {
-            let posted = unsafe {
-                PostMessageW(
-                    Some(HWND(h as *mut _)),
-                    WM_APP_MSG,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+            let posted =
+                unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_APP_MSG, WPARAM(0), LPARAM(0)) };
             if posted.is_err() {
                 self.pending.store(false, Ordering::Release);
             }

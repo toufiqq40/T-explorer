@@ -16,10 +16,10 @@ use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, FindWindowW, MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW,
-    SendMessageTimeoutW, TranslateMessage, HWND_MESSAGE, MSG, MSGFLT_ALLOW, PM_REMOVE,
-    QS_ALLINPUT, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowW, MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW, SendMessageTimeoutW,
+    TranslateMessage, HWND_MESSAGE, MSG, MSGFLT_ALLOW, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW,
 };
 
 use crate::fs::{entry_from_parts, Entry};
@@ -360,7 +360,11 @@ fn parse_item(buf: &[u8], i: usize, req: u32) -> Option<ParsedItem> {
     }
     let modified = if req & EVERYTHING_IPC_QUERY_REQUEST_DATE_MODIFIED != 0 {
         let raw = read_u64(buf, &mut d)?;
-        if raw == u64::MAX { 0 } else { raw }
+        if raw == u64::MAX {
+            0
+        } else {
+            raw
+        }
     } else {
         0
     };
@@ -369,7 +373,11 @@ fn parse_item(buf: &[u8], i: usize, req: u32) -> Option<ParsedItem> {
     }
     let attrs = if req & EVERYTHING_IPC_QUERY_REQUEST_ATTRIBUTES != 0 {
         let raw = read_u32(buf, &mut d)?;
-        if raw == u32::MAX { 0 } else { raw }
+        if raw == u32::MAX {
+            0
+        } else {
+            raw
+        }
     } else {
         0
     };
@@ -600,7 +608,10 @@ mod tests {
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(12_698), "12.4 KB");
         assert_eq!(format_size(840 * 1024 * 1024), "840 MB");
-        assert_eq!(format_size((1.42 * 1024.0 * 1024.0 * 1024.0) as u64), "1.42 GB");
+        assert_eq!(
+            format_size((1.42 * 1024.0 * 1024.0 * 1024.0) as u64),
+            "1.42 GB"
+        );
     }
 
     #[test]
@@ -618,7 +629,11 @@ mod tests {
     fn live_folder_sizes() {
         let t = std::time::Instant::now();
         let res = query_folder_sizes(Path::new(r"C:\Users\toufiq\Downloads"));
-        println!("live_folder_sizes took {:?}, count={:?}", t.elapsed(), res.as_ref().map(|m| m.len()));
+        println!(
+            "live_folder_sizes took {:?}, count={:?}",
+            t.elapsed(),
+            res.as_ref().map(|m| m.len())
+        );
         assert!(res.is_some());
         let map = res.unwrap();
         assert!(!map.is_empty());

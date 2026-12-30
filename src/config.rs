@@ -134,7 +134,11 @@ impl Config {
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(0.8, 1.75))
                 .unwrap_or(d.ui_scale),
-            clipboard_clear_on_reboot: b(&m, "clipboard_clear_on_reboot", d.clipboard_clear_on_reboot),
+            clipboard_clear_on_reboot: b(
+                &m,
+                "clipboard_clear_on_reboot",
+                d.clipboard_clear_on_reboot,
+            ),
             window: m.get("window").and_then(|v| {
                 let p: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 (p.len() == 5).then(|| [p[0], p[1], p[2], p[3], p[4]])

@@ -6,7 +6,10 @@ fn main() {
     let parts: Vec<&str> = v.split(['.', '-']).take(3).collect();
     let p = |i: usize| parts.get(i).copied().unwrap_or("0");
     let num = format!("{},{},{},0", p(0), p(1), p(2));
-    embed_resource::compile("app.rc", [format!("VERSION_NUM={num}"), format!("VERSION_STR=\"{v}\"")])
-        .manifest_optional()
-        .unwrap();
+    embed_resource::compile(
+        "app.rc",
+        [format!("VERSION_NUM={num}"), format!("VERSION_STR=\"{v}\"")],
+    )
+    .manifest_optional()
+    .unwrap();
 }

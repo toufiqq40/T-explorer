@@ -199,13 +199,15 @@ fn read_central_dir(zip_path: &Path) -> Result<Vec<ZipItem>, String> {
     let mut cd_offset = read_u32_le(&tail, eocd + 16).unwrap_or(0) as u64;
 
     // ZIP64 locator check (20 bytes immediately before EOCD).
-    if (cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF || total_entries == 0xFFFF)
-        && eocd >= 20
+    if (cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF || total_entries == 0xFFFF) && eocd >= 20
     {
         let loc = eocd - 20;
         if read_u32_le(&tail, loc) == Some(0x0706_4b50) {
             if let Some(eocd64_pos) = read_u64_le(&tail, loc + 8) {
-                if eocd64_pos.checked_add(56).is_some_and(|end| end <= file_len) {
+                if eocd64_pos
+                    .checked_add(56)
+                    .is_some_and(|end| end <= file_len)
+                {
                     let mut hdr = [0u8; 56];
                     if f.seek(SeekFrom::Start(eocd64_pos)).is_ok()
                         && f.read_exact(&mut hdr).is_ok()
@@ -654,7 +656,11 @@ fn extract_zip_parallel(
                 let delta = db.saturating_sub(prev_bytes) as f64;
                 prev_bytes = db;
                 let inst_speed = if dt > 0.001 { delta / dt } else { 0.0 };
-                let avg_speed = if active_secs > 0.05 { db as f64 / active_secs } else { inst_speed };
+                let avg_speed = if active_secs > 0.05 {
+                    db as f64 / active_secs
+                } else {
+                    inst_speed
+                };
                 ema_speed = if ema_speed <= 0.0 {
                     avg_speed
                 } else {
@@ -773,7 +779,13 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
             let started = Instant::now();
             let est_total = if is_zip {
                 read_central_dir(&zip_path)
-                    .map(|items| items.iter().filter(|i| !i.is_dir).map(|i| i.uncompressed).sum())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter(|i| !i.is_dir)
+                            .map(|i| i.uncompressed)
+                            .sum()
+                    })
                     .unwrap_or(0)
             } else {
                 std::fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0)
@@ -819,8 +831,9 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
                             Ok(None) => {
                                 if last_poll.elapsed().as_millis() >= 250 {
                                     last_poll = Instant::now();
-                                    let cur = crate::fs::calc_folder_size(&dest_dir, &ctrl.cancelled)
-                                        .saturating_sub(baseline);
+                                    let cur =
+                                        crate::fs::calc_folder_size(&dest_dir, &ctrl.cancelled)
+                                            .saturating_sub(baseline);
                                     let elapsed = started.elapsed().as_secs_f64().max(0.05);
                                     let speed = (cur as f64 / elapsed) as u64;
                                     notifier.send(Msg::JobProgress(JobProgress {
@@ -830,7 +843,11 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
                                         current_file: name.clone(),
                                         done_files: 0,
                                         total_files: 0,
-                                        done_bytes: if est_total > 0 { cur.min(est_total) } else { cur },
+                                        done_bytes: if est_total > 0 {
+                                            cur.min(est_total)
+                                        } else {
+                                            cur
+                                        },
                                         total_bytes: est_total,
                                         speed_bps: speed,
                                         paused: false,
@@ -867,7 +884,8 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
         if !ctrl.is_cancelled() {
             let cancel_none = AtomicBool::new(false);
             let final_sz = if dest_dir != refresh_dir {
-                extracted_exact.unwrap_or_else(|| crate::fs::calc_folder_size(&dest_dir, &cancel_none))
+                extracted_exact
+                    .unwrap_or_else(|| crate::fs::calc_folder_size(&dest_dir, &cancel_none))
             } else {
                 // Extracting "here": recompute any newly created top-level dirs inside refresh_dir.
                 let mut sz_sum = 0u64;
@@ -918,12 +936,10 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
 /// falling back to `tar.exe` if needed.
 pub fn extract_single_to_temp(zip_path: &Path, inner: &str) -> Option<PathBuf> {
     let norm = inner.replace('\\', "/");
-    let out_dir = std::env::temp_dir()
-        .join("TExplorerZip")
-        .join(format!(
-            "{:016x}",
-            crate::platform::fnv1a64(zip_path.to_string_lossy().as_bytes())
-        ));
+    let out_dir = std::env::temp_dir().join("TExplorerZip").join(format!(
+        "{:016x}",
+        crate::platform::fnv1a64(zip_path.to_string_lossy().as_bytes())
+    ));
     let rel = safe_rel_path(&norm)?;
     let extracted = out_dir.join(&rel);
     if let Some(p) = extracted.parent() {
@@ -938,7 +954,9 @@ pub fn extract_single_to_temp(zip_path: &Path, inner: &str) -> Option<PathBuf> {
                 let done = AtomicU64::new(0);
                 let ok = File::open(zip_path)
                     .ok()
-                    .and_then(|mut zf| extract_one_item(&mut zf, &it, &extracted, &dummy, &done).ok())
+                    .and_then(|mut zf| {
+                        extract_one_item(&mut zf, &it, &extracted, &dummy, &done).ok()
+                    })
                     .is_some();
                 ops::unregister(did);
                 if ok && extracted.exists() {
@@ -974,7 +992,11 @@ pub fn compress_to_zip(paths: Vec<PathBuf>, dest_zip: PathBuf, notifier: Notifie
     let ctrl = JobControl::new(JobKind::Compress);
     let id = ctrl.id;
     std::thread::spawn(move || {
-        let Some(parent) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) else {
+        let Some(parent) = paths
+            .first()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+        else {
             ops::unregister(id);
             return;
         };
@@ -1043,10 +1065,7 @@ pub fn compress_to_zip(paths: Vec<PathBuf>, dest_zip: PathBuf, notifier: Notifie
                 }
             }
         }
-        let refresh_dir = dest_zip
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or(parent);
+        let refresh_dir = dest_zip.parent().map(Path::to_path_buf).unwrap_or(parent);
         ops::unregister(id);
         notifier.send(Msg::JobDone {
             id,
@@ -1102,13 +1121,15 @@ fn read_raw_cd(zip_path: &Path) -> Result<Vec<RawCdEntry>, String> {
     let mut cd_size = read_u32_le(&tail, eocd + 12).unwrap_or(0) as u64;
     let mut cd_offset = read_u32_le(&tail, eocd + 16).unwrap_or(0) as u64;
 
-    if (cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF || total_entries == 0xFFFF)
-        && eocd >= 20
+    if (cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF || total_entries == 0xFFFF) && eocd >= 20
     {
         let loc = eocd - 20;
         if read_u32_le(&tail, loc) == Some(0x0706_4b50) {
             if let Some(eocd64_pos) = read_u64_le(&tail, loc + 8) {
-                if eocd64_pos.checked_add(56).is_some_and(|end| end <= file_len) {
+                if eocd64_pos
+                    .checked_add(56)
+                    .is_some_and(|end| end <= file_len)
+                {
                     let mut hdr = [0u8; 56];
                     if f.seek(SeekFrom::Start(eocd64_pos)).is_ok()
                         && f.read_exact(&mut hdr).is_ok()
@@ -1223,12 +1244,17 @@ fn now_dos_datetime() -> (u16, u16) {
         let st: SYSTEMTIME = GetLocalTime();
         let year = st.wYear.saturating_sub(1980).min(127);
         let date = (year << 9) | ((st.wMonth.clamp(1, 12)) << 5) | st.wDay.clamp(1, 31);
-        let time = ((st.wHour.min(23)) << 11) | ((st.wMinute.min(59)) << 5) | (st.wSecond.min(59) / 2);
+        let time =
+            ((st.wHour.min(23)) << 11) | ((st.wMinute.min(59)) << 5) | (st.wSecond.min(59) / 2);
         (date, time)
     }
 }
 
-fn write_lfh_and_name<W: Write>(w: &mut W, e: &RawCdEntry, name_bytes: &[u8]) -> std::io::Result<usize> {
+fn write_lfh_and_name<W: Write>(
+    w: &mut W,
+    e: &RawCdEntry,
+    name_bytes: &[u8],
+) -> std::io::Result<usize> {
     if name_bytes.len() > u16::MAX as usize {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1237,7 +1263,11 @@ fn write_lfh_and_name<W: Write>(w: &mut W, e: &RawCdEntry, name_bytes: &[u8]) ->
     }
     let need64 = e.compressed >= 0xFFFF_FFFF || e.uncompressed >= 0xFFFF_FFFF;
     let extra_len = if need64 { 20u16 } else { 0u16 };
-    let v_need = if need64 { e.version_need.max(45) } else { e.version_need.max(20) };
+    let v_need = if need64 {
+        e.version_need.max(45)
+    } else {
+        e.version_need.max(20)
+    };
     let mut hdr = Vec::with_capacity(30 + name_bytes.len() + extra_len as usize);
     hdr.extend_from_slice(&SIG_LFH.to_le_bytes());
     hdr.extend_from_slice(&v_need.to_le_bytes());
@@ -1248,8 +1278,22 @@ fn write_lfh_and_name<W: Write>(w: &mut W, e: &RawCdEntry, name_bytes: &[u8]) ->
     hdr.extend_from_slice(&e.dos_time.to_le_bytes());
     hdr.extend_from_slice(&e.dos_date.to_le_bytes());
     hdr.extend_from_slice(&e.crc32.to_le_bytes());
-    hdr.extend_from_slice(&(if need64 { 0xFFFF_FFFF } else { e.compressed as u32 }).to_le_bytes());
-    hdr.extend_from_slice(&(if need64 { 0xFFFF_FFFF } else { e.uncompressed as u32 }).to_le_bytes());
+    hdr.extend_from_slice(
+        &(if need64 {
+            0xFFFF_FFFF
+        } else {
+            e.compressed as u32
+        })
+        .to_le_bytes(),
+    );
+    hdr.extend_from_slice(
+        &(if need64 {
+            0xFFFF_FFFF
+        } else {
+            e.uncompressed as u32
+        })
+        .to_le_bytes(),
+    );
     hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
     hdr.extend_from_slice(&extra_len.to_le_bytes());
     hdr.extend_from_slice(name_bytes);
@@ -1263,7 +1307,11 @@ fn write_lfh_and_name<W: Write>(w: &mut W, e: &RawCdEntry, name_bytes: &[u8]) ->
     Ok(hdr.len())
 }
 
-fn finalize_cd_and_eocd<W: Write>(w: &mut W, entries: &[RawCdEntry], mut offset: u64) -> std::io::Result<()> {
+fn finalize_cd_and_eocd<W: Write>(
+    w: &mut W,
+    entries: &[RawCdEntry],
+    mut offset: u64,
+) -> std::io::Result<()> {
     let cd_start = offset;
     for e in entries {
         let nb = e.name.as_bytes();
@@ -1286,7 +1334,11 @@ fn finalize_cd_and_eocd<W: Write>(w: &mut W, entries: &[RawCdEntry], mut offset:
             extra.extend_from_slice(&(z64.len() as u16).to_le_bytes());
             extra.extend_from_slice(&z64);
         }
-        let v_need = if !extra.is_empty() { e.version_need.max(45) } else { e.version_need.max(20) };
+        let v_need = if !extra.is_empty() {
+            e.version_need.max(45)
+        } else {
+            e.version_need.max(20)
+        };
         let flags = (e.flags & !(1 << 3)) | (1 << 11);
         let mut cdh = Vec::with_capacity(46 + nb.len() + extra.len());
         cdh.extend_from_slice(&SIG_CDH.to_le_bytes());
@@ -1297,15 +1349,36 @@ fn finalize_cd_and_eocd<W: Write>(w: &mut W, entries: &[RawCdEntry], mut offset:
         cdh.extend_from_slice(&e.dos_time.to_le_bytes());
         cdh.extend_from_slice(&e.dos_date.to_le_bytes());
         cdh.extend_from_slice(&e.crc32.to_le_bytes());
-        cdh.extend_from_slice(&(if need_c { 0xFFFF_FFFF } else { e.compressed as u32 }).to_le_bytes());
-        cdh.extend_from_slice(&(if need_u { 0xFFFF_FFFF } else { e.uncompressed as u32 }).to_le_bytes());
+        cdh.extend_from_slice(
+            &(if need_c {
+                0xFFFF_FFFF
+            } else {
+                e.compressed as u32
+            })
+            .to_le_bytes(),
+        );
+        cdh.extend_from_slice(
+            &(if need_u {
+                0xFFFF_FFFF
+            } else {
+                e.uncompressed as u32
+            })
+            .to_le_bytes(),
+        );
         cdh.extend_from_slice(&(nb.len() as u16).to_le_bytes());
         cdh.extend_from_slice(&(extra.len() as u16).to_le_bytes());
         cdh.extend_from_slice(&0u16.to_le_bytes()); // comment len
         cdh.extend_from_slice(&0u16.to_le_bytes()); // disk start
         cdh.extend_from_slice(&e.internal_attr.to_le_bytes());
         cdh.extend_from_slice(&e.external_attr.to_le_bytes());
-        cdh.extend_from_slice(&(if need_o { 0xFFFF_FFFF } else { e.local_header_off as u32 }).to_le_bytes());
+        cdh.extend_from_slice(
+            &(if need_o {
+                0xFFFF_FFFF
+            } else {
+                e.local_header_off as u32
+            })
+            .to_le_bytes(),
+        );
         cdh.extend_from_slice(nb);
         cdh.extend_from_slice(&extra);
         w.write_all(&cdh)?;
@@ -1523,11 +1596,12 @@ fn write_file_entry(
     // `raw` is capped at 64 KB: only a complete copy of the file may be stored uncompressed.
     // A partial buffer here would write a truncated payload under the full CRC and size.
     let raw_complete = raw.len() as u64 == uncomp;
-    let (method, payload): (u16, &[u8]) = if raw_complete && !raw.is_empty() && raw.len() <= compressed.len() {
-        (0, &raw)
-    } else {
-        (8, &compressed)
-    };
+    let (method, payload): (u16, &[u8]) =
+        if raw_complete && !raw.is_empty() && raw.len() <= compressed.len() {
+            (0, &raw)
+        } else {
+            (8, &compressed)
+        };
     let (dos_date, dos_time) = now_dos_datetime();
     let e = RawCdEntry {
         name: entry_name,
@@ -1551,7 +1625,11 @@ fn write_file_entry(
     Ok(uncomp)
 }
 
-fn collect_disk_items_for_zip(src: &Path, zip_base: &str, out: &mut Vec<(String, Option<PathBuf>)>) {
+fn collect_disk_items_for_zip(
+    src: &Path,
+    zip_base: &str,
+    out: &mut Vec<(String, Option<PathBuf>)>,
+) {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     let Ok(meta) = std::fs::symlink_metadata(src) else {
@@ -1618,11 +1696,19 @@ pub fn zip_delete(zip_path: PathBuf, targets: Vec<String>, notifier: Notifier) {
                 let drop = norm_targets
                     .iter()
                     .any(|t| el == *t || el.starts_with(&format!("{t}/")));
-                if drop { None } else { Some(e.name.clone()) }
+                if drop {
+                    None
+                } else {
+                    Some(e.name.clone())
+                }
             },
             |_, _, _| Ok(()),
         );
-        let parent = zip_path.parent().map(Path::to_path_buf).into_iter().collect();
+        let parent = zip_path
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect();
         ops::unregister(id);
         notifier.send(Msg::ZipChanged(zip_path));
         notifier.send(Msg::JobDone {
@@ -1731,7 +1817,8 @@ pub fn zip_add_paths(zip_path: PathBuf, prefix: String, srcs: Vec<PathBuf>, noti
                         indeterminate: true,
                     }));
                     if let Some(p) = disk {
-                        done_bytes += write_file_entry(writer, offset, out_entries, entry_name, &p)?;
+                        done_bytes +=
+                            write_file_entry(writer, offset, out_entries, entry_name, &p)?;
                     } else {
                         write_empty_entry(writer, offset, out_entries, entry_name, true)?;
                     }
@@ -1739,7 +1826,11 @@ pub fn zip_add_paths(zip_path: PathBuf, prefix: String, srcs: Vec<PathBuf>, noti
                 Ok(())
             },
         );
-        let parent = zip_path.parent().map(Path::to_path_buf).into_iter().collect();
+        let parent = zip_path
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect();
         ops::unregister(id);
         notifier.send(Msg::ZipChanged(zip_path));
         notifier.send(Msg::JobDone {
@@ -1837,13 +1928,66 @@ mod stored_entry_tests {
         let mut writer = BufWriter::new(File::create(&out).unwrap());
         let mut offset = 0u64;
         let mut entries = Vec::new();
-        write_file_entry(&mut writer, &mut offset, &mut entries, "random.bin".into(), &src).unwrap();
+        write_file_entry(
+            &mut writer,
+            &mut offset,
+            &mut entries,
+            "random.bin".into(),
+            &src,
+        )
+        .unwrap();
         writer.flush().unwrap();
         let e = &entries[0];
         assert_eq!(e.uncompressed, data.len() as u64);
         if e.method == 0 {
-            assert_eq!(e.compressed, e.uncompressed, "stored entry must hold the whole file");
+            assert_eq!(
+                e.compressed, e.uncompressed,
+                "stored entry must hold the whole file"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod path_safety_tests {
+    use super::*;
+
+    /// Archive entry names are attacker-controlled; every unsafe form must be refused.
+    #[test]
+    fn unsafe_entry_names_are_rejected() {
+        for bad in [
+            "../evil.txt",
+            "a/../../b",
+            "/abs/x",
+            "\\\\server\\share\\x",
+            "C:/x",
+            "stream.txt:hidden",
+            "CON.txt",
+            "nul",
+            "name.",
+            "trail ",
+            "a?b",
+            "",
+            ".",
+        ] {
+            assert!(safe_rel_path(bad).is_none(), "accepted unsafe name {bad:?}");
+        }
+    }
+
+    #[test]
+    fn plain_nested_names_are_kept() {
+        assert_eq!(
+            safe_rel_path("ok/file.txt"),
+            Some(PathBuf::from(r"ok\file.txt"))
+        );
+        assert_eq!(safe_rel_path("./x"), Some(PathBuf::from("x")));
+    }
+
+    #[test]
+    fn reserved_names_match_case_and_extension_insensitively() {
+        assert!(is_reserved_windows_name("nul"));
+        assert!(is_reserved_windows_name("LPT9.log"));
+        assert!(!is_reserved_windows_name("nullable"));
     }
 }

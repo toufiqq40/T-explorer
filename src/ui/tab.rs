@@ -65,10 +65,7 @@ impl Location {
                         .map(|d| Location::Folder(d.to_path_buf()))
                         .or(Some(Location::ThisPc))
                 } else {
-                    let up = p
-                        .rfind('/')
-                        .map(|i| p[..i].to_string())
-                        .unwrap_or_default();
+                    let up = p.rfind('/').map(|i| p[..i].to_string()).unwrap_or_default();
                     Some(Location::Zip {
                         path: path.clone(),
                         prefix: up,
@@ -140,8 +137,12 @@ impl FolderView {
     pub fn for_location(loc: &Location) -> FolderView {
         let cols: Vec<Column> = match loc {
             Location::Gallery => vec![Column::Name, Column::Modified, Column::Type, Column::Size],
-            Location::RecycleBin => vec![Column::Name, Column::Folder, Column::Modified, Column::Size],
-            Location::Zip { .. } => vec![Column::Name, Column::Modified, Column::Type, Column::Size],
+            Location::RecycleBin => {
+                vec![Column::Name, Column::Folder, Column::Modified, Column::Size]
+            }
+            Location::Zip { .. } => {
+                vec![Column::Name, Column::Modified, Column::Type, Column::Size]
+            }
             Location::ThisPc => vec![Column::Name, Column::Type, Column::Total, Column::Free],
             Location::Search { .. } => vec![
                 Column::Name,
@@ -150,7 +151,9 @@ impl FolderView {
                 Column::Size,
                 Column::Folder,
             ],
-            Location::Folder(_) | Location::Shell(_) => vec![Column::Name, Column::Modified, Column::Type, Column::Size],
+            Location::Folder(_) | Location::Shell(_) => {
+                vec![Column::Name, Column::Modified, Column::Type, Column::Size]
+            }
         };
         let (mode, sort, asc) = match loc {
             Location::ThisPc => (ViewMode::Tiles, Column::Name, true),
@@ -453,14 +456,23 @@ impl Tab {
             }
         } else {
             self.gallery_groups.clear();
-            fs::sort(&self.entries, &mut self.order, self.view.sort, self.view.asc, folders_on_top);
+            fs::sort(
+                &self.entries,
+                &mut self.order,
+                self.view.sort,
+                self.view.asc,
+                folders_on_top,
+            );
         }
         self.focus = focused.and_then(|i| self.order.iter().position(|&o| o == i));
         self.anchor = anchor.and_then(|i| self.order.iter().position(|&o| o == i));
     }
 
     pub fn save_view(&mut self) {
-        if !matches!(self.loc, Location::Folder(_) | Location::ThisPc | Location::RecycleBin) {
+        if !matches!(
+            self.loc,
+            Location::Folder(_) | Location::ThisPc | Location::RecycleBin
+        ) {
             return;
         }
         self.has_saved_view = true;
@@ -481,7 +493,9 @@ impl Tab {
             Location::Shell(p) => format!("shell:{p}"),
             Location::Folder(p) => crate::platform::folder_key(p),
             Location::ThisPc => "::thispc".into(),
-            Location::Search { root, query, opts } => format!("{}?{}?{:?}", root.display(), query, opts),
+            Location::Search { root, query, opts } => {
+                format!("{}?{}?{:?}", root.display(), query, opts)
+            }
         }
     }
 }
@@ -517,12 +531,16 @@ fn folder_size_cache() -> &'static Mutex<HashMap<String, FolderSizeEntry>> {
 
 fn file_mtime_u64(path: &Path) -> u64 {
     use std::os::windows::fs::MetadataExt;
-    std::fs::metadata(path).map(|m| m.last_write_time()).unwrap_or(0)
+    std::fs::metadata(path)
+        .map(|m| m.last_write_time())
+        .unwrap_or(0)
 }
 
 fn cached_folder_size(path: &Path, mtime: u64) -> Option<u64> {
     let key = crate::platform::folder_key(path);
-    let g = folder_size_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let g = folder_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     g.get(&key).and_then(|&(mt, sz, verified)| {
         // Fresh post-copy/extract exact disk measurements stay trusted even if NTFS didn't bump
         // parent mtime for nested subdirectory writes.
@@ -539,7 +557,9 @@ fn store_folder_size(path: &Path, mtime: u64, size: u64) {
         return;
     }
     let key = crate::platform::folder_key(path);
-    let mut g = folder_size_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = folder_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if g.len() > 4096 {
         g.clear();
     }
@@ -555,7 +575,9 @@ fn store_folder_size(path: &Path, mtime: u64, size: u64) {
 fn store_verified_folder_size(path: &Path, size: u64) {
     let mtime = file_mtime_u64(path);
     let key = crate::platform::folder_key(path);
-    let mut g = folder_size_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = folder_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if g.len() > 4096 {
         g.clear();
     }
@@ -576,7 +598,9 @@ fn invalidate_folder_sizes(folders: &[PathBuf]) {
         .iter()
         .filter_map(|f| f.parent().map(crate::platform::folder_key))
         .collect();
-    let mut g = folder_size_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = folder_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     g.retain(|k, _| {
         !parents.iter().any(|p| k == p)
             && !prefixes
@@ -588,7 +612,9 @@ fn invalidate_folder_sizes(folders: &[PathBuf]) {
 /// Invalidates cached sizes of direct children inside `dir` (used on manual Refresh / F5).
 fn invalidate_children_of(dir: &Path) {
     let prefix = format!("{}\\", crate::platform::folder_key(dir));
-    let mut g = folder_size_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = folder_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     g.retain(|k, _| !k.starts_with(&prefix));
 }
 
@@ -596,7 +622,9 @@ fn invalidate_children_of(dir: &Path) {
 /// where the Settings toggle deliberately has no effect so mixed downloads stay sorted cleanly.
 pub fn effective_folders_on_top(loc: &Location, cfg_val: bool) -> bool {
     if let Location::Folder(p) = loc {
-        if let Some(dl) = crate::platform::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads) {
+        if let Some(dl) =
+            crate::platform::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
+        {
             if crate::platform::folder_key(p) == crate::platform::folder_key(&dl) {
                 return false;
             }
@@ -612,8 +640,10 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        let keys: std::collections::HashSet<String> =
-            paths.iter().map(|p| crate::platform::folder_key(p)).collect();
+        let keys: std::collections::HashSet<String> = paths
+            .iter()
+            .map(|p| crate::platform::folder_key(p))
+            .collect();
         let (sh, sp, cfg_ft) = (
             self.cfg.show_hidden,
             self.cfg.show_protected,
@@ -694,7 +724,9 @@ impl App {
                 Location::Zip { path, .. } => icons::any_icon(path),
                 Location::ThisPc => super::nav::this_pc_icon(),
                 Location::Shell(p) => crate::shell::shell_icon(p),
-                Location::Folder(p) if p.to_string_lossy().starts_with(r"\\") => icons::folder_icon(),
+                Location::Folder(p) if p.to_string_lossy().starts_with(r"\\") => {
+                    icons::folder_icon()
+                }
                 Location::Folder(p) => icons::any_icon(p),
                 Location::Search { .. } => -1,
             };
@@ -725,7 +757,8 @@ impl App {
                     unsafe {
                         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                     }
-                    let (entries, error) = match crate::shell::list_shell_folder(&parsing, &cancel) {
+                    let (entries, error) = match crate::shell::list_shell_folder(&parsing, &cancel)
+                    {
                         Ok(e) => (e, None),
                         Err(e) => (Vec::new(), Some(e)),
                     };
@@ -818,9 +851,12 @@ impl App {
                     };
                     // 1. Try direct Everything IPC first for instant MFT-speed search results.
                     let root_opt = (!root.as_os_str().is_empty()).then_some(root.as_path());
-                    let used_everything = if let Some(found) =
-                        crate::everything_ipc::query_search(root_opt, &query, opts.subfolders, 50_000)
-                    {
+                    let used_everything = if let Some(found) = crate::everything_ipc::query_search(
+                        root_opt,
+                        &query,
+                        opts.subfolders,
+                        50_000,
+                    ) {
                         emit(found);
                         true
                     } else {
@@ -871,7 +907,10 @@ impl App {
                             }
                         }
                         let missing_dirs = entries.iter().any(|e| {
-                            e.is_dir && !e.size_known && e.drive.is_none() && (e.attrs & 0x0400 == 0)
+                            e.is_dir
+                                && !e.size_known
+                                && e.drive.is_none()
+                                && (e.attrs & 0x0400 == 0)
                         });
                         if missing_dirs && crate::everything_ipc::is_running() {
                             if let Some(sizes) = crate::everything_ipc::query_folder_sizes(p) {
@@ -907,23 +946,22 @@ impl App {
                         .filter(|(_, e)| !e.is_dir && e.ext == ".exe")
                         .map(|(i, e)| (i as u32, e.path.clone()))
                         .collect();
-                    let dirs_for_fallback: Vec<(u32, PathBuf, u64)> = if !used_everything_sizes
-                        && matches!(other, Location::Folder(_))
-                    {
-                        entries
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, e)| {
-                                e.is_dir
-                                    && !e.size_known
-                                    && e.drive.is_none()
-                                    && (e.attrs & 0x0400 == 0)
-                            })
-                            .map(|(i, e)| (i as u32, e.path.clone(), e.modified))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                    let dirs_for_fallback: Vec<(u32, PathBuf, u64)> =
+                        if !used_everything_sizes && matches!(other, Location::Folder(_)) {
+                            entries
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, e)| {
+                                    e.is_dir
+                                        && !e.size_known
+                                        && e.drive.is_none()
+                                        && (e.attrs & 0x0400 == 0)
+                                })
+                                .map(|(i, e)| (i as u32, e.path.clone(), e.modified))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
@@ -994,13 +1032,20 @@ impl App {
                                         return;
                                     }
                                     store_folder_size(&path, mtime, sz);
-                                    res.lock().unwrap_or_else(|e| e.into_inner()).push((idx, sz));
+                                    res.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push((idx, sz));
                                 });
                             }
                         });
-                        let sizes = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
+                        let sizes =
+                            std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
                         if !sizes.is_empty() && !cancel.load(Ordering::Relaxed) {
-                            notifier.send(Msg::FolderSizes { tab: id, gen, sizes });
+                            notifier.send(Msg::FolderSizes {
+                                tab: id,
+                                gen,
+                                sizes,
+                            });
                         }
                     }
                 });
@@ -1025,7 +1070,10 @@ impl App {
         self.end_editing();
         let t = self.tab_mut();
         // Typing a search refines the current search instead of stacking history entries.
-        let replace = matches!((&cur, &loc), (Location::Search { .. }, Location::Search { .. }));
+        let replace = matches!(
+            (&cur, &loc),
+            (Location::Search { .. }, Location::Search { .. })
+        );
         if !replace {
             t.back.push(cur);
             t.transition = 0.0;
@@ -1089,7 +1137,8 @@ impl App {
                 match &cur {
                     Location::Folder(p) => {
                         if let Some(n) = p.file_name() {
-                            self.tab_mut().pending_select = Some((n.to_string_lossy().into_owned(), false));
+                            self.tab_mut().pending_select =
+                                Some((n.to_string_lossy().into_owned(), false));
                         }
                     }
                     Location::Shell(p) => {
@@ -1305,8 +1354,10 @@ impl App {
                     for (p, sz) in &computed_sizes {
                         store_verified_folder_size(p, *sz);
                     }
-                    let keys: Vec<String> =
-                        folders.iter().map(|f| crate::platform::folder_key(f)).collect();
+                    let keys: Vec<String> = folders
+                        .iter()
+                        .map(|f| crate::platform::folder_key(f))
+                        .collect();
                     let verified_map: HashMap<String, u64> = computed_sizes
                         .iter()
                         .map(|(p, sz)| (crate::platform::folder_key(p), *sz))
@@ -1340,13 +1391,13 @@ impl App {
                 }
                 Msg::OpDone { folders } => {
                     invalidate_folder_sizes(&folders);
-                    let keys: Vec<String> =
-                        folders.iter().map(|f| crate::platform::folder_key(f)).collect();
+                    let keys: Vec<String> = folders
+                        .iter()
+                        .map(|f| crate::platform::folder_key(f))
+                        .collect();
                     for t in &mut self.tabs {
                         let should_refresh = match &t.loc {
-                            Location::Folder(p) => {
-                                keys.contains(&crate::platform::folder_key(p))
-                            }
+                            Location::Folder(p) => keys.contains(&crate::platform::folder_key(p)),
                             Location::Gallery | Location::Search { .. } => true,
                             _ => false,
                         };
@@ -1607,7 +1658,10 @@ impl App {
     pub fn request_thumbnails(&mut self) {
         let is_gallery = self.tabs[self.active].loc == Location::Gallery;
         let gallery_positions = if is_gallery {
-            Some(self.gallery_layout().visible_items(self.tabs[self.active].scroll, 480.0))
+            Some(
+                self.gallery_layout()
+                    .visible_items(self.tabs[self.active].scroll, 480.0),
+            )
         } else {
             None
         };
@@ -1619,7 +1673,9 @@ impl App {
             self.tabs[self.active].view.mode.icon()
         };
         let t = &mut self.tabs[self.active];
-        if !is_gallery && (!t.view.mode.shows_thumbnails() || t.db.is_none() && t.loc.folder().is_some()) {
+        if !is_gallery
+            && (!t.view.mode.shows_thumbnails() || t.db.is_none() && t.loc.folder().is_some())
+        {
             self.pool.set(Vec::new());
             return;
         }
@@ -1711,7 +1767,11 @@ impl App {
         );
         let t = self.tab_mut();
         let ft = effective_folders_on_top(&t.loc, cfg_ft);
-        let asc = asc.unwrap_or(if t.view.sort == col { !t.view.asc } else { true });
+        let asc = asc.unwrap_or(if t.view.sort == col {
+            !t.view.asc
+        } else {
+            true
+        });
         t.view.sort = col;
         t.view.asc = asc;
         t.rebuild_order(sh, sp, ft);

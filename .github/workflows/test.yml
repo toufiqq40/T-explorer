@@ -2,11 +2,17 @@ name: Test
 
 # Runs the test suite on demand from the Actions tab ("Run workflow").
 # Builds nothing for release and publishes nothing.
+# With `apply_format` set, it runs `cargo fmt --all` and commits the result to the branch.
 on:
   workflow_dispatch:
+    inputs:
+      apply_format:
+        description: "Apply rustfmt and commit the result to this branch"
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   test:
@@ -20,13 +26,27 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Advisory: the codebase has never been rustfmt-formatted (hundreds of lines over 100 columns
-      # predate the audit), so this step reports but does not block until a formatting pass lands.
-      - name: Format check (advisory)
-        continue-on-error: true
+      - name: Apply rustfmt
+        if: inputs.apply_format
+        run: cargo fmt --all
+
+      - name: Commit formatting
+        if: inputs.apply_format
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet; then
+            echo "Already formatted."
+          else
+            git add -A
+            git commit -m "Apply rustfmt"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Format check
         run: cargo fmt --all -- --check
 
-      # Clippy and tests run even when the format check fails, so one failure does not hide the others.
       - name: Clippy
         if: always()
         run: cargo clippy --all-targets

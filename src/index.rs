@@ -29,8 +29,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
-    OPEN_EXISTING, WIN32_FIND_DATAW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING,
+    WIN32_FIND_DATAW,
 };
 
 use crate::fs::Entry;
@@ -178,7 +178,10 @@ impl Volume {
         let mut id = 0u32;
         for part in rest.split('\\').filter(|p| !p.is_empty()) {
             let want = lower_name(part);
-            id = self.children(id).into_iter().find(|&c| lower_name(self.name(c)) == want)?;
+            id = self
+                .children(id)
+                .into_iter()
+                .find(|&c| lower_name(self.name(c)) == want)?;
         }
         Some(id)
     }
@@ -227,7 +230,10 @@ impl Volume {
     }
 
     fn live(&self) -> usize {
-        self.nodes.len().saturating_sub(1).saturating_sub(self.deleted)
+        self.nodes
+            .len()
+            .saturating_sub(1)
+            .saturating_sub(self.deleted)
     }
 }
 
@@ -279,7 +285,11 @@ fn list_raw(dir: &Path) -> Option<Vec<Found>> {
         )
         .ok()?;
         loop {
-            let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
+            let len = d
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(d.cFileName.len());
             let name = &d.cFileName[..len];
             if !(name == [46] || name == [46, 46]) {
                 out.push(Found {
@@ -309,7 +319,10 @@ fn crawl(root: &str, serial: u32, progress: &AtomicUsize) -> Volume {
     let vol = Mutex::new(Volume::new(root, serial));
     let queue = Mutex::new((vec![(0u32, PathBuf::from(root))], 0usize));
     let cv = Condvar::new();
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| loop {
@@ -357,8 +370,11 @@ fn rescan(v: &mut Volume, id: u32, path: &Path) {
         }
         return;
     };
-    let mut existing: HashMap<String, u32> =
-        v.children(id).into_iter().map(|c| (lower_name(v.name(c)), c)).collect();
+    let mut existing: HashMap<String, u32> = v
+        .children(id)
+        .into_iter()
+        .map(|c| (lower_name(v.name(c)), c))
+        .collect();
     for f in &found {
         let key = lower_name(&f.name);
         match existing.remove(&key) {
@@ -464,7 +480,13 @@ fn load(serial: u32) -> Option<Volume> {
         *h = u32::from_le_bytes(b);
     }
     let [version, ser, n, names_len, _, deleted, root_len] = hdr;
-    if version != VERSION || ser != serial || n == 0 || root_len > 64 || (n as usize) > 50_000_000 || (names_len as usize) > 1024 * 1024 * 1024 {
+    if version != VERSION
+        || ser != serial
+        || n == 0
+        || root_len > 64
+        || (n as usize) > 50_000_000
+        || (names_len as usize) > 1024 * 1024 * 1024
+    {
         return None;
     }
     let mut root = vec![0u8; root_len as usize];
@@ -538,7 +560,12 @@ fn tree_is_consistent(v: &Volume) -> bool {
             c = v.nodes[ci].next_sibling;
         }
     }
-    let live_total = v.nodes.iter().skip(1).filter(|nd| nd.attrs & DELETED == 0).count();
+    let live_total = v
+        .nodes
+        .iter()
+        .skip(1)
+        .filter(|nd| nd.attrs & DELETED == 0)
+        .count();
     // Every live node must be reachable from the root (`reached_live` counts node 0 once above).
     reached_live == live_total + 1
 }
@@ -576,8 +603,15 @@ fn fixed_drives() -> Vec<(String, u32)> {
             }
             let mut serial = 0u32;
             unsafe {
-                GetVolumeInformationW(PCWSTR(w.as_ptr()), None, Some(&mut serial), None, None, None)
-                    .ok()?;
+                GetVolumeInformationW(
+                    PCWSTR(w.as_ptr()),
+                    None,
+                    Some(&mut serial),
+                    None,
+                    None,
+                    None,
+                )
+                .ok()?;
             }
             Some((root, serial))
         })
@@ -633,7 +667,9 @@ fn run_drive(d: Arc<Drive>, serial: u32) {
             if d.overflow.load(Ordering::Relaxed) {
                 break;
             }
-            let dirs: Vec<PathBuf> = std::mem::take(&mut *lock_unpoisoned(&d.pending)).into_iter().collect();
+            let dirs: Vec<PathBuf> = std::mem::take(&mut *lock_unpoisoned(&d.pending))
+                .into_iter()
+                .collect();
             if !dirs.is_empty() {
                 apply(&d, dirs);
                 d.dirty.store(true, Ordering::Relaxed);
@@ -704,7 +740,9 @@ fn watch_drive(d: Arc<Drive>) {
             | FILE_NOTIFY_CHANGE_DIR_NAME
             | FILE_NOTIFY_CHANGE_SIZE
             | FILE_NOTIFY_CHANGE_LAST_WRITE;
-        let own = crate::platform::app_data_dir().to_string_lossy().to_lowercase();
+        let own = crate::platform::app_data_dir()
+            .to_string_lossy()
+            .to_lowercase();
         loop {
             let mut n = 0u32;
             if ReadDirectoryChangesW(
@@ -731,7 +769,10 @@ fn watch_drive(d: Arc<Drive>) {
             let mut pending = lock_unpoisoned(&d.pending);
             let header_size = std::mem::size_of::<FILE_NOTIFY_INFORMATION>();
             loop {
-                if off.checked_add(header_size).is_none_or(|end| end > bytes_ret) {
+                if off
+                    .checked_add(header_size)
+                    .is_none_or(|end| end > bytes_ret)
+                {
                     break;
                 }
                 let info = &*(base.add(off) as *const FILE_NOTIFY_INFORMATION);
@@ -745,7 +786,10 @@ fn watch_drive(d: Arc<Drive>) {
                     break;
                 }
                 let len = name_bytes / 2;
-                let rel = String::from_utf16_lossy(std::slice::from_raw_parts(info.FileName.as_ptr(), len));
+                let rel = String::from_utf16_lossy(std::slice::from_raw_parts(
+                    info.FileName.as_ptr(),
+                    len,
+                ));
                 let full = PathBuf::from(&d.root).join(&rel);
                 // Our own cache/index writes would otherwise keep the indexer busy.
                 if !full.to_string_lossy().to_lowercase().starts_with(&own) {
@@ -788,7 +832,10 @@ fn parse(query: &str) -> Vec<Term> {
             } else if t.contains('*') || t.contains('?') {
                 Term::Wild(t)
             } else {
-                let mask = t.bytes().map(|b| if b.is_ascii_lowercase() { 0x20 } else { 0 }).collect();
+                let mask = t
+                    .bytes()
+                    .map(|b| if b.is_ascii_lowercase() { 0x20 } else { 0 })
+                    .collect();
                 Term::Sub(t, mask)
             }
         })
@@ -826,7 +873,10 @@ fn matches(v: &Volume, id: u32, terms: &[Term]) -> bool {
 
 fn search_volume(v: &Volume, scope: Option<u32>, terms: &[Term], cancel: &AtomicBool) -> Vec<u32> {
     let n = v.nodes.len();
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
     let chunk = n.div_ceil(threads).max(1);
     let mut out: Vec<u32> = Vec::new();
     std::thread::scope(|s| {
@@ -867,7 +917,12 @@ fn search_volume(v: &Volume, scope: Option<u32>, terms: &[Term], cancel: &Atomic
 
 /// Searches the index. `scope` empty = all drives. Returns false if the scope isn't indexed yet
 /// (the caller should fall back to walking folders).
-pub fn search(scope: &Path, query: &str, cancel: &AtomicBool, emit: &mut dyn FnMut(Vec<Entry>)) -> bool {
+pub fn search(
+    scope: &Path,
+    query: &str,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(Vec<Entry>),
+) -> bool {
     let Some(ix) = INDEXER.get() else {
         return false;
     };
@@ -912,7 +967,13 @@ pub fn search(scope: &Path, query: &str, cancel: &AtomicBool, emit: &mut dyn FnM
                 .iter()
                 .map(|&id| {
                     let n = &v.nodes[id as usize];
-                    crate::fs::entry_from_parts(v.path(id), v.name(id).to_string(), n.attrs, n.size, n.mtime)
+                    crate::fs::entry_from_parts(
+                        v.path(id),
+                        v.name(id).to_string(),
+                        n.attrs,
+                        n.size,
+                        n.mtime,
+                    )
                 })
                 .collect();
             total += entries.len();
@@ -929,7 +990,13 @@ pub fn status() -> Option<String> {
         .drives
         .iter()
         .filter(|d| d.crawling.load(Ordering::Relaxed) && read_unpoisoned(&d.volume).is_none())
-        .map(|d| format!("{} ({} items)", d.root, group(d.progress.load(Ordering::Relaxed))))
+        .map(|d| {
+            format!(
+                "{} ({} items)",
+                d.root,
+                group(d.progress.load(Ordering::Relaxed))
+            )
+        })
         .collect();
     (!busy.is_empty()).then(|| format!("Indexing {}", busy.join(", ")))
 }
@@ -995,7 +1062,11 @@ mod tests {
             println!("query {q:>22}: {:>7} hits in {:?}", hits.len(), t.elapsed());
         }
         let t = Instant::now();
-        save(&Volume { serial: 0xBEEF_0000, ..v }).unwrap();
+        save(&Volume {
+            serial: 0xBEEF_0000,
+            ..v
+        })
+        .unwrap();
         println!("save: {:?}", t.elapsed());
         let t = Instant::now();
         let l = load(0xBEEF_0000).unwrap();
@@ -1081,9 +1152,21 @@ mod wild_tests {
 
     #[test]
     fn fold() {
-        let m = |s: &str| s.bytes().map(|b| if b.is_ascii_lowercase() { 0x20 } else { 0 }).collect::<Vec<u8>>();
-        assert!(super::contains_fold(b"Report-Final.PDF", b"final.pdf", &m("final.pdf")));
-        assert!(!super::contains_fold(b"Report[Final", b"report{", &m("report{")));
+        let m = |s: &str| {
+            s.bytes()
+                .map(|b| if b.is_ascii_lowercase() { 0x20 } else { 0 })
+                .collect::<Vec<u8>>()
+        };
+        assert!(super::contains_fold(
+            b"Report-Final.PDF",
+            b"final.pdf",
+            &m("final.pdf")
+        ));
+        assert!(!super::contains_fold(
+            b"Report[Final",
+            b"report{",
+            &m("report{")
+        ));
         assert!(super::contains_fold(b"A_B", b"a_b", &m("a_b")));
     }
 }

@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES,
+    SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES,
 };
 
 use crate::fs::{entry_from_parts, Entry};
@@ -121,9 +121,7 @@ fn ensure_bin_dir(dir: &Path) -> std::io::Result<()> {
             unsafe {
                 let _ = SetFileAttributesW(
                     PCWSTR(wide(dir).as_ptr()),
-                    FILE_FLAGS_AND_ATTRIBUTES(
-                        FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0,
-                    ),
+                    FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0),
                 );
             }
         }

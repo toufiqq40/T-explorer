@@ -10,14 +10,14 @@ use windows::Win32::Graphics::Dwm::{
     DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetSysColor, COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
-    COLOR_WINDOW, COLOR_WINDOWTEXT, SYS_COLOR_INDEX,
+    GetSysColor, COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
+    COLOR_WINDOWTEXT, SYS_COLOR_INDEX,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
-    SetWindowThemeAttribute, MARGINS, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWCAPTION, WTNCA_NODRAWICON,
-    WTNCA_NOSYSMENU,
+    SetWindowThemeAttribute, MARGINS, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWCAPTION,
+    WTNCA_NODRAWICON, WTNCA_NOSYSMENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -204,7 +204,11 @@ pub fn load(pref: u32, allow_mica: bool) -> Theme {
             high_contrast: false,
             mica,
             text_scale,
-            chrome: if mica { rgba(0, 0, 0, 0.0) } else { rgba(32, 32, 32, 1.0) },
+            chrome: if mica {
+                rgba(0, 0, 0, 0.0)
+            } else {
+                rgba(32, 32, 32, 1.0)
+            },
             toolbar: rgba(43, 43, 43, 1.0),
             content: rgba(25, 25, 25, 1.0),
             text: rgba(255, 255, 255, 1.0),
@@ -239,7 +243,11 @@ pub fn load(pref: u32, allow_mica: bool) -> Theme {
             high_contrast: false,
             mica,
             text_scale,
-            chrome: if mica { rgba(0, 0, 0, 0.0) } else { rgba(238, 238, 238, 1.0) },
+            chrome: if mica {
+                rgba(0, 0, 0, 0.0)
+            } else {
+                rgba(238, 238, 238, 1.0)
+            },
             toolbar: rgba(249, 249, 249, 1.0),
             content: rgba(255, 255, 255, 1.0),
             text: rgba(0, 0, 0, 0.9),
@@ -331,8 +339,11 @@ pub fn apply_to_window(hwnd: HWND, theme: &Theme) {
         }
         if let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) {
             if let Some(swt) = GetProcAddress(ux, PCSTR(c"SetWindowTheme".as_ptr() as *const u8)) {
-                type SetWindowThemeFn =
-                    unsafe extern "system" fn(HWND, windows::core::PCWSTR, windows::core::PCWSTR) -> i32;
+                type SetWindowThemeFn = unsafe extern "system" fn(
+                    HWND,
+                    windows::core::PCWSTR,
+                    windows::core::PCWSTR,
+                ) -> i32;
                 let f: SetWindowThemeFn = std::mem::transmute(swt);
                 let sub = if theme.dark && !theme.high_contrast {
                     w!("DarkMode_Explorer")
@@ -349,12 +360,8 @@ pub fn apply_to_window(hwnd: HWND, theme: &Theme) {
             } else {
                 DWMSBT_NONE
             };
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                &kind as *const _ as _,
-                4,
-            );
+            let _ =
+                DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as _, 4);
             // The backdrop shows through wherever the client area is transparent.
             let m = if theme.mica {
                 MARGINS {
@@ -371,7 +378,10 @@ pub fn apply_to_window(hwnd: HWND, theme: &Theme) {
             // through our transparent title bar behind the ones we draw. Turn them off (the system
             // menu stays available through Alt+Space and the taskbar).
             let flags = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU;
-            let opts = WTA_OPTIONS { dwFlags: flags, dwMask: flags };
+            let opts = WTA_OPTIONS {
+                dwFlags: flags,
+                dwMask: flags,
+            };
             let _ = SetWindowThemeAttribute(
                 hwnd,
                 WTA_NONCLIENT,
