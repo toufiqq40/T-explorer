@@ -23,8 +23,11 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
+      # Clippy and tests run even when the format check fails, so one failure does not hide the others.
       - name: Clippy
+        if: always()
         run: cargo clippy --all-targets
 
       - name: Test
+        if: always()
         run: cargo test --all-targets
