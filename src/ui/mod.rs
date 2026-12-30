@@ -1,0 +1,847 @@
+//! Platform-neutral UI core.
+//!
+//! `App` receives abstract input ([`Input`]), paints into a [`Scene`](crate::scene::Scene), and asks
+//! the host for anything that needs the OS ([`Effect`]: menus, shell operations, timers...). The
+//! Win32 host lives in `window.rs`; a remote (web) host would feed the same inputs and stream the
+//! same scenes (docs/ARCHITECTURE.md).
+
+pub mod layout;
+mod input;
+pub mod nav;
+mod paint;
+pub mod tab;
+pub mod textfield;
+mod preview_pane;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::config::Config;
+use crate::msg::{Msg, Notifier};
+use crate::scene::{ImageKey, ImageStore, Rect};
+use crate::shell::Op;
+use crate::theme::Theme;
+use crate::thumbs;
+
+pub use self::nav::Nav;
+pub use self::tab::{Location, Tab};
+use self::textfield::TextField;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+/// Input in DIPs relative to the client area.
+#[derive(Clone, Copy, Debug)]
+pub enum Input {
+    Move { x: f32, y: f32 },
+    Down { x: f32, y: f32, button: Button, double: bool, mods: Mods },
+    Up { x: f32, y: f32, button: Button, mods: Mods },
+    Wheel { x: f32, y: f32, delta: f32, horizontal: bool, mods: Mods },
+    Leave,
+    Key { vk: u32, mods: Mods },
+    Char(char),
+    /// The window lost focus or a modal loop took the mouse.
+    CaptureLost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewMode {
+    ExtraLarge,
+    Large,
+    Medium,
+    Small,
+    List,
+    Details,
+    Tiles,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 7] = [
+        ViewMode::ExtraLarge,
+        ViewMode::Large,
+        ViewMode::Medium,
+        ViewMode::Small,
+        ViewMode::List,
+        ViewMode::Details,
+        ViewMode::Tiles,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::ExtraLarge => "Extra large icons",
+            ViewMode::Large => "Large icons",
+            ViewMode::Medium => "Medium icons",
+            ViewMode::Small => "Small icons",
+            ViewMode::List => "List",
+            ViewMode::Details => "Details",
+            ViewMode::Tiles => "Tiles",
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            ViewMode::ExtraLarge => "xl",
+            ViewMode::Large => "large",
+            ViewMode::Medium => "medium",
+            ViewMode::Small => "small",
+            ViewMode::List => "list",
+            ViewMode::Details => "details",
+            ViewMode::Tiles => "tiles",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<ViewMode> {
+        ViewMode::ALL.into_iter().find(|m| m.id() == s)
+    }
+    /// Icon edge in DIPs.
+    pub fn icon(self) -> f32 {
+        match self {
+            ViewMode::ExtraLarge => 256.0,
+            ViewMode::Large => 96.0,
+            ViewMode::Medium => 48.0,
+            ViewMode::Tiles => 48.0,
+            _ => 16.0,
+        }
+    }
+    pub fn shows_thumbnails(self) -> bool {
+        matches!(
+            self,
+            ViewMode::ExtraLarge | ViewMode::Large | ViewMode::Medium | ViewMode::Tiles
+        )
+    }
+}
+
+/// Command bar buttons and other named actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cmd {
+    New,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Delete,
+    Restore,
+    EmptyTrash,
+    ExtractAll,
+    Sort,
+    View,
+    More,
+    #[allow(dead_code)]
+    Properties,
+    Preview,
+    Settings,
+    SearchOptions,
+    CloseSearch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    None,
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
+    /// Window caption buttons (HTMINBUTTON / HTMAXBUTTON / HTCLOSE); handled as non-client.
+    Caption(u32),
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    Crumb(usize),
+    CrumbChevron(usize),
+    CrumbOverflow,
+    Address,
+    Search,
+    SearchClear,
+    SearchScope,
+    GallerySlider,
+    SettingsBackdrop,
+    SettingsClose,
+    SettingsDefaultToggle,
+    SettingsAutostartToggle,
+    SettingsFoldersTopToggle,
+    SettingsDblScrollToggle,
+    SettingsScaleDown,
+    SettingsScaleUp,
+    SettingsClipboardRebootToggle,
+    SettingsTheme(u32),
+    SettingsMica,
+    SettingsHidden,
+    SettingsExt,
+    SettingsCompact,
+    LightboxBackdrop,
+    LightboxClose,
+    LightboxPrev,
+    LightboxNext,
+    #[allow(dead_code)]
+    CtxBackdrop,
+    GalleryYear(f32),
+    CtxItem(usize),
+    CtxSubItem(usize),
+    CtxQuick(u32),
+    ExtWarnYes,
+    ExtWarnNo,
+    JobPause(u64),
+    JobCancel(u64),
+    JobsMinimize,
+    JobsRestore,
+    JobsCancelAll,
+    ConflictChoice(u64, crate::ops::ConflictChoice),
+    ConflictApplyAll,
+    Command(Cmd),
+    Nav(usize),
+    NavExpand(usize),
+    NavArea,
+    NavSplitter,
+    Header(usize),
+    HeaderEdge(usize),
+    HeaderArea,
+    Item(usize),
+    Items,
+    ScrollThumb,
+    ScrollTrack,
+    NavScrollThumb,
+    StatusDetails,
+    StatusTiles,
+    PreviewSplitter,
+    Preview,
+    Rename,
+}
+
+impl Hit {
+    pub fn is_button(self) -> bool {
+        matches!(
+            self,
+            Hit::Tab(_)
+                | Hit::TabClose(_)
+                | Hit::NewTab
+                | Hit::Back
+                | Hit::Forward
+                | Hit::Up
+                | Hit::Refresh
+                | Hit::Crumb(_)
+                | Hit::CrumbChevron(_)
+                | Hit::CrumbOverflow
+                | Hit::SearchClear
+                | Hit::SearchScope
+                | Hit::SettingsClose
+                | Hit::SettingsDefaultToggle
+                | Hit::SettingsAutostartToggle
+                | Hit::SettingsFoldersTopToggle
+                | Hit::SettingsDblScrollToggle
+                | Hit::SettingsScaleDown
+                | Hit::SettingsScaleUp
+                | Hit::SettingsClipboardRebootToggle
+                | Hit::SettingsTheme(_)
+                | Hit::SettingsMica
+                | Hit::SettingsHidden
+                | Hit::SettingsExt
+                | Hit::SettingsCompact
+                | Hit::LightboxClose
+                | Hit::LightboxPrev
+                | Hit::LightboxNext
+                | Hit::GalleryYear(_)
+                | Hit::CtxItem(_)
+                | Hit::CtxSubItem(_)
+                | Hit::CtxQuick(_)
+                | Hit::ExtWarnYes
+                | Hit::ExtWarnNo
+                | Hit::JobPause(_)
+                | Hit::JobCancel(_)
+                | Hit::JobsMinimize
+                | Hit::JobsRestore
+                | Hit::JobsCancelAll
+                | Hit::ConflictChoice(_, _)
+                | Hit::ConflictApplyAll
+                | Hit::Command(_)
+                | Hit::Nav(_)
+                | Hit::NavExpand(_)
+                | Hit::Header(_)
+                | Hit::StatusDetails
+                | Hit::StatusTiles
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Items,
+    Address,
+    Search,
+    Rename,
+    Nav,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Arrow,
+    SizeWE,
+    IBeam,
+}
+
+/// Menus the UI asks the host to show; the choice comes back through `App::menu_chosen`.
+#[derive(Clone, Debug)]
+pub enum MenuKind {
+    New,
+    Sort,
+    View,
+    More,
+    /// Subfolders of breadcrumb segment `n` (paths listed in `items`).
+    Crumb(Vec<PathBuf>),
+    TabMenu(usize),
+    SearchOptions,
+}
+
+pub enum Effect {
+    Capture(bool),
+    /// Popup at a client point (DIPs) with (id, label, checked, enabled) items.
+    Menu {
+        kind: MenuKind,
+        x: f32,
+        y: f32,
+        items: Vec<(u32, String, bool, bool)>,
+    },
+    ItemMenu {
+        paths: Vec<PathBuf>,
+        x: f32,
+        y: f32,
+        extended: bool,
+    },
+    BackgroundMenu {
+        folder: Option<PathBuf>,
+        x: f32,
+        y: f32,
+    },
+    Open(PathBuf),
+    OpenWith(PathBuf),
+    RunAsAdmin(PathBuf),
+    OpenApp { app: PathBuf, target: PathBuf },
+    OpenAppArgs { app: PathBuf, args: Vec<String> },
+    CompressZip { paths: Vec<PathBuf>, dest_zip: PathBuf },
+    CopyZipItems { zip: PathBuf, inners: Vec<String> },
+    ZipAddPaths { zip: PathBuf, prefix: String, srcs: Vec<PathBuf> },
+    ZipDelete { zip: PathBuf, targets: Vec<String> },
+    ZipRename { zip: PathBuf, old_inner: String, new_name: String, is_dir: bool },
+    ZipNewItem { zip: PathBuf, prefix: String, is_dir: bool },
+    ExtractZip { zip: PathBuf, dest: PathBuf },
+    OpenZipFile { zip: PathBuf, inner: String },
+    Properties(Vec<PathBuf>),
+    FileOp(Op),
+    TrashMove(Vec<PathBuf>),
+    TrashRestore(Vec<PathBuf>),
+    TrashDelete(Vec<PathBuf>),
+    TrashEmpty,
+    SetClipboard { paths: Vec<PathBuf>, cut: bool },
+    Paste(PathBuf),
+    Drag(Vec<PathBuf>),
+    Timer { id: usize, ms: u32 },
+    KillTimer(usize),
+    Title(String),
+    /// Show, move or remove the native preview handler (path, handler CLSID, rect in DIPs).
+    NativePreview(Option<(PathBuf, windows::core::GUID, Rect)>),
+    /// Window/taskbar icon: a system image list index, or -1 for the app icon.
+    WindowIcon(i32),
+    SaveConfig,
+    ApplyTheme,
+    ApplyScale,
+    SetClipboardClearOnReboot(bool),
+    OpenTerminal(PathBuf),
+    /// Pin or unpin folders in Windows' Quick access (shared with File Explorer).
+    Pin { paths: Vec<PathBuf>, pin: bool },
+    NewWindow(Option<PathBuf>),
+    CloseWindow,
+    Beep,
+}
+
+pub const TIMER_CARET: usize = 1;
+pub const TIMER_REFRESH: usize = 2;
+pub const TIMER_LOADING: usize = 3;
+pub const TIMER_SEARCH: usize = 4;
+#[allow(dead_code)]
+pub const TIMER_TOOLTIP: usize = 5;
+pub const TIMER_PREVIEW: usize = 6;
+pub const TIMER_RENAME_CLICK: usize = 7;
+
+pub enum Drag {
+    None,
+    /// Mouse is down on an item; becomes a shell drag once it moves far enough.
+    Pending { x: f32, y: f32, pos: usize, select_on_up: bool },
+    Band { x0: f32, y0: f32, base: Vec<bool>, x1: f32, y1: f32 },
+    Column { col: usize, x: f32, w: f32 },
+    Splitter { x: f32, w: f32 },
+    PreviewSplitter { x: f32, w: f32 },
+    GallerySlider,
+    Thumb { y: f32, scroll: f32, nav: bool },
+    Button(Hit),
+    Text { field: Focus },
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub theme: Theme,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub nav: Nav,
+    /// DIP size of the client area and pixels per DIP.
+    pub size: (f32, f32),
+    pub scale: f32,
+    pub hits: Vec<(Rect, Hit)>,
+    pub hover: Hit,
+    pub mouse: (f32, f32),
+    pub drag: Drag,
+    pub focus: Focus,
+    pub address: Option<TextField>,
+    pub search: TextField,
+    pub rename: Option<(usize, TextField)>,
+    pub caret_on: bool,
+    pub window_active: bool,
+    pub maximized: bool,
+    pub caption_hover: u32,
+    pub caption_pressed: u32,
+    pub effects: Vec<Effect>,
+    pub notifier: Notifier,
+    pub rx: Receiver<Msg>,
+    pub images: Arc<ImageStore>,
+    pub pool: thumbs::Pool,
+    pub cut: HashSet<PathBuf>,
+    /// Tracks files Cut from inside a ZIP so they are safely removed only after Paste completes.
+    pub cut_zip_pending: Option<(PathBuf, Vec<String>)>,
+    pub drop_target: Option<PathBuf>,
+    pub typeahead: (String, Instant),
+    pub dirty: bool,
+    next_tab_id: u64,
+    /// Rects of things laid out during paint that input needs (DIPs).
+    pub geo: paint::Geometry,
+    pub tooltip: Option<(String, f32, f32)>,
+    pub preview: PreviewState,
+    pub settings_open: bool,
+    pub settings_alpha: f32,
+    pub settings_error: Option<String>,
+    pub default_explorer: bool,
+    pub autostart: bool,
+    pub everything_connected: bool,
+    pub lightbox: LightboxState,
+    pub ctx_menu: Option<ContextMenuState>,
+    /// Explorer-style extension rename confirmation modal: `(old_path, new_name, new_ext)`.
+    pub confirm_ext: Option<(PathBuf, String, String)>,
+    /// Active background Copy / Move / Extract / Compress popups.
+    pub jobs: Vec<crate::ops::JobProgress>,
+    pub jobs_minimized: bool,
+    pub active_conflict: Option<crate::ops::JobConflict>,
+    pub conflict_apply_all: bool,
+    /// Pending slow-click inline rename (item position).
+    pub rename_pending_pos: Option<usize>,
+    /// Smooth window open/restore entrance fade (0.0 -> 1.0).
+    pub open_anim: f32,
+    /// Newly saved Win+PrtSc screenshots waiting for `ClipboardManager` ingestion.
+    pub pending_clip_shots: Vec<PathBuf>,
+    last_thumb_scroll: f32,
+}
+
+impl App {
+    pub fn new(
+        cfg: Config,
+        theme: Theme,
+        notifier: Notifier,
+        rx: Receiver<Msg>,
+        images: Arc<ImageStore>,
+        start: Location,
+    ) -> App {
+        let pool = thumbs::Pool::new(4, notifier.clone(), images.clone());
+        let nav = Nav::new();
+        let mut app = App {
+            cfg,
+            theme,
+            tabs: Vec::new(),
+            active: 0,
+            nav,
+            size: (800.0, 600.0),
+            scale: 1.0,
+            hits: Vec::new(),
+            hover: Hit::None,
+            mouse: (-1.0, -1.0),
+            drag: Drag::None,
+            focus: Focus::Items,
+            address: None,
+            search: TextField::default(),
+            rename: None,
+            caret_on: true,
+            window_active: true,
+            maximized: false,
+            caption_hover: 0,
+            caption_pressed: 0,
+            effects: Vec::new(),
+            notifier,
+            rx,
+            images,
+            pool,
+            cut: HashSet::new(),
+            cut_zip_pending: None,
+            drop_target: None,
+            typeahead: (String::new(), Instant::now()),
+            dirty: true,
+            next_tab_id: 1,
+            geo: Default::default(),
+            tooltip: None,
+            preview: PreviewState::default(),
+            settings_open: false,
+            settings_alpha: 0.0,
+            settings_error: None,
+            default_explorer: crate::default_handler::is_default_explorer(),
+            autostart: crate::default_handler::is_autostart_enabled(),
+            everything_connected: crate::everything_ipc::is_running(),
+            lightbox: LightboxState::default(),
+            ctx_menu: None,
+            confirm_ext: None,
+            jobs: Vec::new(),
+            jobs_minimized: false,
+            active_conflict: None,
+            conflict_apply_all: false,
+            rename_pending_pos: None,
+            open_anim: 0.0,
+            pending_clip_shots: Vec::new(),
+            last_thumb_scroll: -1.0,
+        };
+        app.new_tab(start);
+        app
+    }
+
+    pub fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.default_explorer = crate::default_handler::is_default_explorer();
+            self.autostart = crate::default_handler::is_autostart_enabled();
+            self.everything_connected = crate::everything_ipc::is_running();
+            self.settings_error = None;
+        }
+        self.invalidate();
+    }
+
+    pub fn is_animating(&self) -> bool {
+        let tab = self.tab();
+        let target_lb = if self.lightbox.open { 1.0 } else { 0.0 };
+        let target_st = if self.settings_open { 1.0 } else { 0.0 };
+        (tab.scroll_target - tab.scroll).abs() > 0.05
+            || (self.nav.scroll_target - self.nav.scroll).abs() > 0.05
+            || (self.preview.scroll_target - self.preview.scroll).abs() > 0.05
+            || (1.0 - tab.transition).abs() > 0.005
+            || (1.0 - self.open_anim).abs() > 0.005
+            || (target_lb - self.lightbox.alpha).abs() > 0.006
+            || (target_st - self.settings_alpha).abs() > 0.006
+    }
+
+    /// Advances smooth-scroll, folder open/back slide-fade, window entrance, and overlay
+    /// transitions at 144Hz+ using responsive, spring-feel frame-rate-independent decay.
+    pub fn tick_animation(&mut self, dt: f32) -> bool {
+        let dt = dt.clamp(1.0 / 240.0, 1.0 / 24.0);
+        // Snappy kick + silky exponential settle across 144Hz+ displays.
+        let k_scroll = 1.0 - (-15.0 * dt).exp();
+        let k_trans = 1.0 - (-13.0 * dt).exp();
+        let k_open = 1.0 - (-14.0 * dt).exp();
+        let k_fade = 1.0 - (-18.0 * dt).exp();
+        let mut active = false;
+        let mut tab_moved = false;
+
+        if (1.0 - self.open_anim).abs() > 0.005 {
+            self.open_anim += (1.0 - self.open_anim) * k_open;
+            active = true;
+        } else {
+            self.open_anim = 1.0;
+        }
+
+        {
+            let t = &mut self.tabs[self.active];
+            let diff = t.scroll_target - t.scroll;
+            if diff.abs() > 0.05 {
+                t.scroll += diff * k_scroll;
+                tab_moved = true;
+                active = true;
+            } else if diff != 0.0 {
+                t.scroll = t.scroll_target;
+                tab_moved = true;
+            }
+            let tdiff = 1.0 - t.transition;
+            if tdiff.abs() > 0.006 {
+                t.transition += tdiff * k_trans;
+                active = true;
+            } else {
+                t.transition = 1.0;
+            }
+        }
+        {
+            let diff = self.nav.scroll_target - self.nav.scroll;
+            if diff.abs() > 0.05 {
+                self.nav.scroll += diff * k_scroll;
+                active = true;
+            } else if diff != 0.0 {
+                self.nav.scroll = self.nav.scroll_target;
+            }
+        }
+        {
+            let diff = self.preview.scroll_target - self.preview.scroll;
+            if diff.abs() > 0.05 {
+                self.preview.scroll += diff * k_scroll;
+                active = true;
+            } else if diff != 0.0 {
+                self.preview.scroll = self.preview.scroll_target;
+            }
+        }
+        {
+            let target = if self.lightbox.open { 1.0 } else { 0.0 };
+            let diff = target - self.lightbox.alpha;
+            if diff.abs() > 0.008 {
+                self.lightbox.alpha += diff * k_fade;
+                active = true;
+            } else {
+                self.lightbox.alpha = target;
+            }
+        }
+        {
+            let target = if self.settings_open { 1.0 } else { 0.0 };
+            let diff = target - self.settings_alpha;
+            if diff.abs() > 0.008 {
+                self.settings_alpha += diff * k_fade;
+                active = true;
+            } else {
+                self.settings_alpha = target;
+            }
+        }
+        if tab_moved {
+            let cur_scroll = self.tab().scroll;
+            if !active || (cur_scroll - self.last_thumb_scroll).abs() >= 110.0 {
+                self.last_thumb_scroll = cur_scroll;
+                self.request_thumbnails();
+            }
+        }
+        self.dirty = true;
+        active
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn new_tab(&mut self, loc: Location) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let tab = Tab::new(id);
+        let at = if self.tabs.is_empty() {
+            0
+        } else {
+            self.active + 1
+        };
+        self.tabs.insert(at, tab);
+        self.active = at;
+        self.end_editing();
+        self.load(at, loc, false);
+        self.sync_title();
+    }
+
+    pub fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.effects.push(Effect::CloseWindow);
+            return;
+        }
+        let tab = self.tabs.remove(i);
+        tab.close();
+        if self.active > i || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.end_editing();
+        self.release_thumbnails();
+        self.sync_title();
+        self.request_thumbnails();
+        self.invalidate();
+    }
+
+    pub fn activate_tab(&mut self, i: usize) {
+        if i < self.tabs.len() && i != self.active {
+            self.end_editing();
+            self.active = i;
+            self.sync_title();
+            self.request_thumbnails();
+            self.invalidate();
+        }
+    }
+
+    pub fn sync_title(&mut self) {
+        let t = self.tab().title();
+        self.effects.push(Effect::Title(t));
+        // Always keep the app icon on the taskbar / Alt+Tab (never swap to folder icon).
+        self.effects.push(Effect::WindowIcon(-1));
+        let s = match &self.tab().loc {
+            Location::Search { query, .. } => query.clone(),
+            _ => String::new(),
+        };
+        if self.focus != Focus::Search {
+            self.search.set(&s);
+        }
+    }
+
+    pub fn end_editing(&mut self) {
+        self.address = None;
+        self.rename = None;
+        if matches!(self.focus, Focus::Address | Focus::Rename) {
+            self.focus = Focus::Items;
+        }
+    }
+
+    /// Drops decoded thumbnails no tab references any more.
+    pub fn release_thumbnails(&mut self) {
+        let mut keep = HashSet::new();
+        for t in &self.tabs {
+            for e in &t.entries {
+                if let crate::fs::Thumb::Ready(id, _) = e.thumb {
+                    keep.insert(id);
+                }
+            }
+        }
+        if let Some(ImageKey::Thumb(id)) = self.preview.image {
+            keep.insert(id);
+        }
+        self.images.retain_thumbs(|id| keep.contains(&id));
+    }
+
+    pub fn icon_key(&self, index: i32, dip: f32) -> ImageKey {
+        ImageKey::SysIcon {
+            index,
+            list: crate::icons::list_for_px(dip * self.scale),
+        }
+    }
+
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+}
+
+/// Menu ids the host needs for the items it adds to shell context menus.
+pub mod input_ids {
+    pub use super::input::{
+        M_EXTRACT_FOLDER, M_EXTRACT_HERE, M_OPEN_TAB, M_OPEN_WINDOW, M_REFRESH,
+    };
+}
+
+impl App {
+    /// Re-reads Windows' Quick access pins off the UI thread (they can change in File Explorer).
+    pub fn refresh_quick_access(&self) {
+        let notifier = self.notifier.clone();
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                );
+            }
+            notifier.send(Msg::QuickAccess(nav::load_quick_access()));
+        });
+    }
+}
+
+#[derive(Clone)]
+pub struct CtxEntry {
+    pub id: u32,
+    pub glyph: char,
+    /// Optional real shell/app icon (e.g., Notepad, Notepad++, VS Code, WinRAR, 7-Zip).
+    pub icon: Option<ImageKey>,
+    pub label: String,
+    pub shortcut: &'static str,
+    pub enabled: bool,
+    pub danger: bool,
+    /// Separator row.
+    pub sep: bool,
+    /// Optional cascading submenu rows (draws a right chevron `>` just like Explorer).
+    pub sub: Vec<CtxEntry>,
+}
+
+#[derive(Clone)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub items: Vec<CtxEntry>,
+    /// Optional Windows 11-style quick action icon bar across the top (Cut/Copy/Rename/Delete).
+    pub quick_bar: Vec<(u32, char, &'static str, bool)>,
+    pub paths: Vec<PathBuf>,
+    pub is_bg: bool,
+    pub hover: Option<usize>,
+    pub rect: Rect,
+    /// Index of the row whose cascading submenu is currently open.
+    pub open_sub: Option<usize>,
+    pub sub_hover: Option<usize>,
+    pub sub_rect: Rect,
+}
+
+/// Spacebar Quick Image Viewer overlay (images only).
+#[derive(Default)]
+pub struct LightboxState {
+    pub open: bool,
+    pub alpha: f32,
+    pub gen: u64,
+    pub path: Option<PathBuf>,
+    pub name: String,
+    pub size: u64,
+    pub dims: Option<(u32, u32)>,
+    pub image: Option<ImageKey>,
+    pub loading: bool,
+    /// Current position among image entries in the active tab (1-based display).
+    pub pos_in_images: usize,
+    pub total_images: usize,
+}
+
+/// What the preview pane shows.
+pub enum PreviewView {
+    Message(&'static str),
+    Loading,
+    Image,
+    Text(Vec<String>),
+    Native(windows::core::GUID),
+    Info,
+}
+
+pub struct PreviewState {
+    /// File being previewed: path, extension, is folder.
+    pub target: Option<(PathBuf, String, bool)>,
+    pub gen: u64,
+    pub view: PreviewView,
+    pub image: Option<ImageKey>,
+    pub scroll: f32,
+    pub scroll_target: f32,
+    /// What the host currently shows natively (to send changes only).
+    pub native_shown: Option<(PathBuf, windows::core::GUID, Rect)>,
+}
+
+impl Default for PreviewState {
+    fn default() -> Self {
+        PreviewState {
+            target: None,
+            gen: 0,
+            view: PreviewView::Message("Select a file to preview."),
+            image: None,
+            scroll: 0.0,
+            scroll_target: 0.0,
+            native_shown: None,
+        }
+    }
+}

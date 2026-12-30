@@ -1,0 +1,1571 @@
+//! Ultra-fast parallel ZIP browser & extractor powered by pure-Rust `zlib-rs` (SIMD AVX2/SSE4.2).
+//!
+//! * Opening a `.zip` reads only the EOCD + Central Directory from the tail (~1-2 ms).
+//! * Extracting a `.zip` decompresses independent entries concurrently across CPU cores at
+//!   `THREAD_PRIORITY_BELOW_NORMAL` with streaming 256 KB buffers (low RAM budget, zero
+//!   external process overhead, zero directory-polling I/O storms), supporting live byte-accurate
+//!   progress, speed, ETA, Pause/Resume, and Cancel.
+//! * Non-ZIP archives (`.7z`, `.rar`, `.tar`, `.gz`, `.tgz`, `.xz`, `.bz2`) and encrypted/exotic
+//!   ZIP entries fall back cleanly to Windows' native C `bsdtar` (`System32\tar.exe`).
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use flate2::bufread::DeflateDecoder;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+
+use crate::fs::{entry_from_parts, Entry};
+use crate::msg::{Msg, Notifier};
+use crate::ops::{self, JobControl, JobKind, JobProgress};
+
+const SIG_EOCD: u32 = 0x0605_4b50;
+const SIG_CDH: u32 = 0x0201_4b50;
+const SIG_LFH: u32 = 0x0403_4b50;
+const BUF_SIZE: usize = 512 * 1024;
+const CHUNK_SIZE: usize = 128 * 1024;
+
+#[derive(Clone, Debug)]
+struct ZipItem {
+    /// Forward-slash normalized path inside the archive (trailing `/` means directory).
+    name: String,
+    flags: u16,
+    method: u16,
+    compressed: u64,
+    uncompressed: u64,
+    dos_time: u16,
+    dos_date: u16,
+    local_header_off: u64,
+    is_dir: bool,
+}
+
+fn dos_to_filetime(date: u16, time: u16) -> u64 {
+    if date == 0 {
+        return 0;
+    }
+    let year = ((date >> 9) & 0x7f) + 1980;
+    let month = ((date >> 5) & 0x0f).clamp(1, 12);
+    let day = (date & 0x1f).clamp(1, 31);
+    let hour = ((time >> 11) & 0x1f).min(23);
+    let min = ((time >> 5) & 0x3f).min(59);
+    let sec = ((time & 0x1f) * 2).min(59);
+    unsafe {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
+        let local = SYSTEMTIME {
+            wYear: year,
+            wMonth: month,
+            wDay: day,
+            wHour: hour,
+            wMinute: min,
+            wSecond: sec,
+            ..Default::default()
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut ft = FILETIME::default();
+        if TzSpecificLocalTimeToSystemTime(None, &local, &mut utc).is_err() {
+            utc = local;
+        }
+        if SystemTimeToFileTime(&utc, &mut ft).is_ok() {
+            ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+        } else {
+            0
+        }
+    }
+}
+
+#[inline]
+fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
+}
+
+#[inline]
+fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+#[inline]
+fn read_u64_le(b: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
+}
+
+/// Sanitizes an archive entry path to prevent Zip-Slip traversal attacks.
+fn safe_rel_path(raw: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in Path::new(&raw.replace('/', "\\")).components() {
+        match part {
+            Component::Normal(s) => out.push(s),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) | Component::RootDir => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+/// Reads the Central Directory entries (ZIP32 & ZIP64) from a `.zip` file.
+fn read_central_dir(zip_path: &Path) -> Result<Vec<ZipItem>, String> {
+    let mut f = File::open(zip_path).map_err(|e| e.to_string())?;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    if file_len < 22 {
+        return Err("Not a valid ZIP archive.".into());
+    }
+    let tail_len = file_len.min(65536 + 22) as usize;
+    let tail_start = file_len - tail_len as u64;
+    f.seek(SeekFrom::Start(tail_start))
+        .map_err(|e| e.to_string())?;
+    let mut tail = vec![0u8; tail_len];
+    f.read_exact(&mut tail).map_err(|e| e.to_string())?;
+
+    let mut eocd_off = None;
+    for i in (0..=tail.len().saturating_sub(22)).rev() {
+        if read_u32_le(&tail, i) == Some(SIG_EOCD) {
+            eocd_off = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd_off.ok_or_else(|| "ZIP end-of-central-directory not found.".to_string())?;
+    let mut total_entries = read_u16_le(&tail, eocd + 10).unwrap_or(0) as u64;
+    let mut cd_size = read_u32_le(&tail, eocd + 12).unwrap_or(0) as u64;
+    let mut cd_offset = read_u32_le(&tail, eocd + 16).unwrap_or(0) as u64;
+
+    // ZIP64 locator check (20 bytes immediately before EOCD).
+    if (cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF || total_entries == 0xFFFF)
+        && eocd >= 20
+    {
+        let loc = eocd - 20;
+        if read_u32_le(&tail, loc) == Some(0x0706_4b50) {
+            if let Some(eocd64_pos) = read_u64_le(&tail, loc + 8) {
+                if eocd64_pos + 56 <= file_len {
+                    let mut hdr = [0u8; 56];
+                    if f.seek(SeekFrom::Start(eocd64_pos)).is_ok()
+                        && f.read_exact(&mut hdr).is_ok()
+                        && read_u32_le(&hdr, 0) == Some(0x0606_4b50)
+                    {
+                        total_entries = read_u64_le(&hdr, 32).unwrap_or(total_entries);
+                        cd_size = read_u64_le(&hdr, 40).unwrap_or(cd_size);
+                        cd_offset = read_u64_le(&hdr, 48).unwrap_or(cd_offset);
+                    }
+                }
+            }
+        }
+    }
+
+    if cd_offset >= file_len || cd_size > 128 * 1024 * 1024 {
+        return Err("ZIP central directory out of bounds.".into());
+    }
+    let read_size = cd_size.min(file_len - cd_offset) as usize;
+    f.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| e.to_string())?;
+    let mut cd = vec![0u8; read_size];
+    f.read_exact(&mut cd).map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(total_entries.min(100_000) as usize);
+    let mut off = 0usize;
+    while off + 46 <= cd.len() {
+        if read_u32_le(&cd, off) != Some(SIG_CDH) {
+            break;
+        }
+        let flags = read_u16_le(&cd, off + 8).unwrap_or(0);
+        let method = read_u16_le(&cd, off + 10).unwrap_or(0);
+        let dos_time = read_u16_le(&cd, off + 12).unwrap_or(0);
+        let dos_date = read_u16_le(&cd, off + 14).unwrap_or(0);
+        let mut comp = read_u32_le(&cd, off + 20).unwrap_or(0) as u64;
+        let mut uncomp = read_u32_le(&cd, off + 24).unwrap_or(0) as u64;
+        let name_len = read_u16_le(&cd, off + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(&cd, off + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16_le(&cd, off + 32).unwrap_or(0) as usize;
+        let mut local_off = read_u32_le(&cd, off + 42).unwrap_or(0) as u64;
+        let name_start = off + 46;
+        let name_end = name_start + name_len;
+        if name_end > cd.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&cd[name_start..name_end]).replace('\\', "/");
+
+        // Parse ZIP64 extra field (in spec order: uncompressed, compressed, local_header_offset).
+        if (uncomp == 0xFFFF_FFFF || comp == 0xFFFF_FFFF || local_off == 0xFFFF_FFFF)
+            && extra_len >= 4
+        {
+            let mut ex = name_end;
+            let ex_end = (name_end + extra_len).min(cd.len());
+            while ex + 4 <= ex_end {
+                let tag = read_u16_le(&cd, ex).unwrap_or(0);
+                let sz = read_u16_le(&cd, ex + 2).unwrap_or(0) as usize;
+                if tag == 0x0001 {
+                    let mut p = ex + 4;
+                    let limit = (ex + 4 + sz).min(ex_end);
+                    if uncomp == 0xFFFF_FFFF && p + 8 <= limit {
+                        uncomp = read_u64_le(&cd, p).unwrap_or(uncomp);
+                        p += 8;
+                    }
+                    if comp == 0xFFFF_FFFF && p + 8 <= limit {
+                        comp = read_u64_le(&cd, p).unwrap_or(comp);
+                        p += 8;
+                    }
+                    if local_off == 0xFFFF_FFFF && p + 8 <= limit {
+                        local_off = read_u64_le(&cd, p).unwrap_or(local_off);
+                    }
+                    break;
+                }
+                ex += 4 + sz;
+            }
+        }
+
+        let is_dir = name.ends_with('/');
+        out.push(ZipItem {
+            name,
+            flags,
+            method,
+            compressed: comp,
+            uncompressed: uncomp,
+            dos_time,
+            dos_date,
+            local_header_off: local_off,
+            is_dir,
+        });
+        off = name_end + extra_len + comment_len;
+    }
+    Ok(out)
+}
+
+/// Lists immediate children inside `zip_path` under `prefix` (e.g. `""` or `"folder/"`).
+pub fn list_zip_dir(zip_path: &Path, prefix: &str) -> Result<Vec<Entry>, String> {
+    let items = read_central_dir(zip_path)?;
+    let norm_prefix = if prefix.is_empty() {
+        String::new()
+    } else {
+        let mut s = prefix.replace('\\', "/");
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        s
+    };
+
+    let mut seen_dirs = HashSet::new();
+    let mut entries = Vec::new();
+    for it in items {
+        let rel = if norm_prefix.is_empty() {
+            it.name.as_str()
+        } else if let Some(r) = it.name.strip_prefix(&norm_prefix) {
+            r
+        } else {
+            continue;
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        if let Some(slash) = rel.find('/') {
+            let dir_name = &rel[..slash];
+            if dir_name.is_empty() || !seen_dirs.insert(dir_name.to_lowercase()) {
+                continue;
+            }
+            let virtual_path = zip_path.join(format!("{norm_prefix}{dir_name}"));
+            let mut e = entry_from_parts(
+                virtual_path,
+                dir_name.to_string(),
+                FILE_ATTRIBUTE_DIRECTORY.0,
+                0,
+                dos_to_filetime(it.dos_date, it.dos_time),
+            );
+            e.size_known = false;
+            entries.push(e);
+        } else if !it.is_dir {
+            let virtual_path = zip_path.join(format!("{norm_prefix}{rel}"));
+            let mut e = entry_from_parts(
+                virtual_path,
+                rel.to_string(),
+                FILE_ATTRIBUTE_NORMAL.0,
+                it.uncompressed,
+                dos_to_filetime(it.dos_date, it.dos_time),
+            );
+            e.size_known = true;
+            entries.push(e);
+        }
+    }
+    Ok(entries)
+}
+
+fn find_tar_exe() -> PathBuf {
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    PathBuf::from(sys).join("System32").join("tar.exe")
+}
+
+fn lower_thread_priority() {
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// Extracts a single `ZipItem` from an already-opened archive `File` handle straight to `dst`.
+fn extract_one_item(
+    zip_file: &mut File,
+    item: &ZipItem,
+    dst: &Path,
+    ctrl: &JobControl,
+    done_bytes: &AtomicU64,
+) -> Result<(), String> {
+    if !ctrl.wait_if_paused() {
+        return Err("cancelled".into());
+    }
+    zip_file
+        .seek(SeekFrom::Start(item.local_header_off))
+        .map_err(|e| e.to_string())?;
+    let mut lfh = [0u8; 30];
+    zip_file.read_exact(&mut lfh).map_err(|e| e.to_string())?;
+    if read_u32_le(&lfh, 0) != Some(SIG_LFH) {
+        return Err("bad local header".into());
+    }
+    let name_len = read_u16_le(&lfh, 26).unwrap_or(0) as u64;
+    let extra_len = read_u16_le(&lfh, 28).unwrap_or(0) as u64;
+    let data_start = item.local_header_off + 30 + name_len + extra_len;
+    zip_file
+        .seek(SeekFrom::Start(data_start))
+        .map_err(|e| e.to_string())?;
+
+    let out_file = File::create(dst).map_err(|e| e.to_string())?;
+    if item.uncompressed >= 64 * 1024 {
+        let _ = out_file.set_len(item.uncompressed);
+    }
+    let mut writer = BufWriter::with_capacity(BUF_SIZE, out_file);
+    let mut buf = [0u8; CHUNK_SIZE];
+
+    match item.method {
+        0 => {
+            let mut remaining = item.compressed;
+            while remaining > 0 {
+                if !ctrl.wait_if_paused() {
+                    drop(writer);
+                    let _ = std::fs::remove_file(dst);
+                    return Err("cancelled".into());
+                }
+                let want = (remaining as usize).min(buf.len());
+                let n = zip_file.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                remaining -= n as u64;
+                done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        8 => {
+            let limited = (&mut *zip_file).take(item.compressed);
+            let reader = BufReader::with_capacity(BUF_SIZE, limited);
+            let mut decoder = DeflateDecoder::new(reader);
+            loop {
+                if !ctrl.wait_if_paused() {
+                    drop(writer);
+                    let _ = std::fs::remove_file(dst);
+                    return Err("cancelled".into());
+                }
+                let n = decoder.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        _ => return Err("unsupported method".into()),
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Extracts a ZIP in parallel using `zlib-rs` SIMD across CPU cores.
+/// Returns `Some(total_extracted_bytes)` if handled completely, or `None` to fall back to `tar.exe`.
+fn extract_zip_parallel(
+    zip_path: &Path,
+    dest_dir: &Path,
+    ctrl: &Arc<JobControl>,
+    title: &str,
+    notifier: &Notifier,
+) -> Option<u64> {
+    let items = read_central_dir(zip_path).ok()?;
+    // Fall back to tar.exe only if encrypted or using an exotic compression method.
+    if items
+        .iter()
+        .any(|it| !it.is_dir && ((it.flags & 1) != 0 || !matches!(it.method, 0 | 8)))
+    {
+        return None;
+    }
+
+    let _ = std::fs::create_dir_all(dest_dir);
+
+    // Deduplicate and pre-create every needed directory ONCE before spawning workers.
+    let mut dirs_to_make: HashSet<PathBuf> = HashSet::new();
+    let mut files: Vec<(ZipItem, PathBuf)> = Vec::with_capacity(items.len());
+    let mut total_bytes: u64 = 0;
+
+    for it in items {
+        let Some(rel) = safe_rel_path(&it.name) else {
+            continue;
+        };
+        let target = dest_dir.join(rel);
+        if it.is_dir {
+            dirs_to_make.insert(target);
+        } else {
+            if let Some(p) = target.parent() {
+                if p != dest_dir {
+                    dirs_to_make.insert(p.to_path_buf());
+                }
+            }
+            total_bytes += it.uncompressed;
+            files.push((it, target));
+        }
+    }
+
+    let mut sorted_dirs: Vec<PathBuf> = dirs_to_make.into_iter().collect();
+    sorted_dirs.sort_by_key(|p| p.as_os_str().len());
+    for d in sorted_dirs {
+        let _ = std::fs::create_dir_all(d);
+    }
+
+    let total_files = files.len();
+    let done_bytes = Arc::new(AtomicU64::new(0));
+    let done_files = Arc::new(AtomicUsize::new(0));
+    let current_name = Arc::new(Mutex::new(String::new()));
+    let finished = Arc::new(AtomicBool::new(false));
+    let had_error = Arc::new(AtomicBool::new(false));
+
+    notifier.send(Msg::JobProgress(JobProgress {
+        id: ctrl.id,
+        kind: JobKind::Extract,
+        title: title.to_string(),
+        current_file: zip_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        done_files: 0,
+        total_files,
+        done_bytes: 0,
+        total_bytes,
+        speed_bps: 0,
+        paused: false,
+        indeterminate: total_bytes == 0,
+    }));
+
+    // Dedicated lightweight progress emitter (zero disk polling, pause-aware speed/ETA).
+    let reporter_done = finished.clone();
+    let reporter_ctrl = ctrl.clone();
+    let reporter_bytes = done_bytes.clone();
+    let reporter_files = done_files.clone();
+    let reporter_cur = current_name.clone();
+    let reporter_title = title.to_string();
+    let reporter_notifier = notifier.clone();
+    let reporter = std::thread::spawn(move || {
+        let mut last_tick = Instant::now();
+        let mut active_secs = 0.0f64;
+        let mut ema_speed = 0.0f64;
+        let mut prev_bytes = 0u64;
+        while !reporter_done.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(60));
+            if reporter_done.load(Ordering::Relaxed) {
+                break;
+            }
+            let now = Instant::now();
+            let dt = now.duration_since(last_tick).as_secs_f64();
+            last_tick = now;
+            let paused = reporter_ctrl.is_paused();
+            let db = reporter_bytes.load(Ordering::Relaxed);
+            if !paused {
+                active_secs += dt;
+                let delta = db.saturating_sub(prev_bytes) as f64;
+                prev_bytes = db;
+                let inst_speed = if dt > 0.001 { delta / dt } else { 0.0 };
+                let avg_speed = if active_secs > 0.05 { db as f64 / active_secs } else { inst_speed };
+                ema_speed = if ema_speed <= 0.0 {
+                    avg_speed
+                } else {
+                    ema_speed * 0.65 + inst_speed * 0.35
+                };
+            }
+            let df = reporter_files.load(Ordering::Relaxed);
+            let cur = reporter_cur.lock().unwrap().clone();
+            let eff_total = total_bytes.max(db);
+            reporter_notifier.send(Msg::JobProgress(JobProgress {
+                id: reporter_ctrl.id,
+                kind: JobKind::Extract,
+                title: reporter_title.clone(),
+                current_file: cur,
+                done_files: df,
+                total_files,
+                done_bytes: db.min(eff_total),
+                total_bytes,
+                speed_bps: ema_speed.max(0.0) as u64,
+                paused,
+                indeterminate: total_bytes == 0,
+            }));
+        }
+    });
+
+    if !files.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 12))
+            .unwrap_or(6)
+            .min(files.len());
+        let queue = Arc::new(Mutex::new(files));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let q = queue.clone();
+                let db = done_bytes.clone();
+                let df = done_files.clone();
+                let cur_name = current_name.clone();
+                let err_flag = had_error.clone();
+                let ctrl = ctrl.clone();
+                scope.spawn(move || {
+                    lower_thread_priority();
+                    let Ok(mut zf) = File::open(zip_path) else {
+                        err_flag.store(true, Ordering::Relaxed);
+                        return;
+                    };
+                    loop {
+                        if ctrl.is_cancelled() {
+                            return;
+                        }
+                        let next = q.lock().unwrap().pop();
+                        let Some((item, dst)) = next else { break };
+                        if let Some(name) = dst.file_name() {
+                            *cur_name.lock().unwrap() = name.to_string_lossy().into_owned();
+                        }
+                        if extract_one_item(&mut zf, &item, &dst, &ctrl, &db).is_err() {
+                            if !ctrl.is_cancelled() {
+                                err_flag.store(true, Ordering::Relaxed);
+                            }
+                            return;
+                        }
+                        df.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+    }
+
+    finished.store(true, Ordering::Relaxed);
+    let _ = reporter.join();
+
+    if had_error.load(Ordering::Relaxed) && !ctrl.is_cancelled() {
+        return None;
+    }
+    Some(done_bytes.load(Ordering::Relaxed))
+}
+
+/// Extracts an archive rapidly on a background thread:
+/// - `.zip`: parallel pure-Rust `zlib-rs` SIMD decompression across CPU cores
+/// - Other archives (`.7z`, `.rar`, `.tar`, `.gz`, ...): native `System32\tar.exe`
+/// Reports exact byte-accurate progress, speed, ETA, Pause/Resume, and Cancel.
+pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let ctrl = JobControl::new(JobKind::Extract);
+    let id = ctrl.id;
+    std::thread::spawn(move || {
+        let name = zip_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".into());
+        let title = format!("Extracting {name}");
+        let is_zip = zip_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+
+        let mut computed_sizes: Vec<(PathBuf, u64)> = Vec::new();
+        let mut extracted_exact = None;
+
+        if is_zip {
+            extracted_exact = extract_zip_parallel(&zip_path, &dest_dir, &ctrl, &title, &notifier);
+        }
+
+        if extracted_exact.is_none() && !ctrl.is_cancelled() {
+            let started = Instant::now();
+            let est_total = if is_zip {
+                read_central_dir(&zip_path)
+                    .map(|items| items.iter().filter(|i| !i.is_dir).map(|i| i.uncompressed).sum())
+                    .unwrap_or(0)
+            } else {
+                std::fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0)
+            };
+            notifier.send(Msg::JobProgress(JobProgress {
+                id,
+                kind: JobKind::Extract,
+                title: title.clone(),
+                current_file: name.clone(),
+                done_files: 0,
+                total_files: 0,
+                done_bytes: 0,
+                total_bytes: est_total,
+                speed_bps: 0,
+                paused: false,
+                indeterminate: est_total == 0,
+            }));
+            let _ = std::fs::create_dir_all(&dest_dir);
+            let tar = find_tar_exe();
+            let mut ok = false;
+            if tar.exists() {
+                let baseline = crate::fs::calc_folder_size(&dest_dir, &ctrl.cancelled);
+                if let Ok(mut child) = std::process::Command::new(&tar)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["-xf"])
+                    .arg(&zip_path)
+                    .args(["-C"])
+                    .arg(&dest_dir)
+                    .spawn()
+                {
+                    let mut last_poll = Instant::now();
+                    loop {
+                        if ctrl.is_cancelled() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                ok = status.success();
+                                break;
+                            }
+                            Ok(None) => {
+                                if last_poll.elapsed().as_millis() >= 250 {
+                                    last_poll = Instant::now();
+                                    let cur = crate::fs::calc_folder_size(&dest_dir, &ctrl.cancelled)
+                                        .saturating_sub(baseline);
+                                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                                    let speed = (cur as f64 / elapsed) as u64;
+                                    notifier.send(Msg::JobProgress(JobProgress {
+                                        id,
+                                        kind: JobKind::Extract,
+                                        title: title.clone(),
+                                        current_file: name.clone(),
+                                        done_files: 0,
+                                        total_files: 0,
+                                        done_bytes: if est_total > 0 { cur.min(est_total) } else { cur },
+                                        total_bytes: est_total,
+                                        speed_bps: speed,
+                                        paused: false,
+                                        indeterminate: est_total == 0,
+                                    }));
+                                }
+                                std::thread::sleep(Duration::from_millis(75));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+            if !ok && !ctrl.is_cancelled() && is_zip {
+                let cmd = format!(
+                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                    zip_path.to_string_lossy().replace('\'', "''"),
+                    dest_dir.to_string_lossy().replace('\'', "''")
+                );
+                let _ = std::process::Command::new("powershell.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["-NoProfile", "-Command", &cmd])
+                    .status();
+            }
+        }
+
+        // Record the EXACT full folder size on disk right after all writes close so the UI
+        // shows the real size immediately (never stale 0 or partial Everything size!).
+        let refresh_dir = dest_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dest_dir.clone());
+        if !ctrl.is_cancelled() {
+            let cancel_none = AtomicBool::new(false);
+            let final_sz = if dest_dir != refresh_dir {
+                extracted_exact.unwrap_or_else(|| crate::fs::calc_folder_size(&dest_dir, &cancel_none))
+            } else {
+                // Extracting "here": recompute any newly created top-level dirs inside refresh_dir.
+                let mut sz_sum = 0u64;
+                if let Ok(items) = read_central_dir(&zip_path) {
+                    let mut top_dirs = HashSet::new();
+                    for it in items {
+                        if let Some(first) = it.name.split('/').next() {
+                            if it.name.contains('/') && !first.is_empty() {
+                                top_dirs.insert(dest_dir.join(first));
+                            }
+                        }
+                    }
+                    for d in top_dirs {
+                        if d.is_dir() {
+                            let sz = crate::fs::calc_folder_size(&d, &cancel_none);
+                            sz_sum += sz;
+                            computed_sizes.push((d, sz));
+                        }
+                    }
+                }
+                sz_sum
+            };
+            if dest_dir != refresh_dir {
+                // If the archive had a single top-level folder inside dest_dir, cache it too!
+                if let Ok(rd) = std::fs::read_dir(&dest_dir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() {
+                            let sz = crate::fs::calc_folder_size(&p, &cancel_none);
+                            computed_sizes.push((p, sz));
+                        }
+                    }
+                }
+                computed_sizes.push((dest_dir.clone(), final_sz));
+            }
+        }
+
+        ops::unregister(id);
+        notifier.send(Msg::JobDone {
+            id,
+            folders: vec![dest_dir, refresh_dir],
+            computed_sizes,
+        });
+    });
+}
+
+/// Extracts a single file from a ZIP into `%TEMP%\TExplorerZip` using `zlib-rs` (<1 ms),
+/// falling back to `tar.exe` if needed.
+pub fn extract_single_to_temp(zip_path: &Path, inner: &str) -> Option<PathBuf> {
+    let norm = inner.replace('\\', "/");
+    let out_dir = std::env::temp_dir()
+        .join("TExplorerZip")
+        .join(format!(
+            "{:016x}",
+            crate::platform::fnv1a64(zip_path.to_string_lossy().as_bytes())
+        ));
+    let rel = safe_rel_path(&norm)?;
+    let extracted = out_dir.join(&rel);
+    if let Some(p) = extracted.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+
+    if let Ok(items) = read_central_dir(zip_path) {
+        if let Some(it) = items.into_iter().find(|i| i.name == norm) {
+            if (it.flags & 1) == 0 && matches!(it.method, 0 | 8) {
+                let dummy = JobControl::new(JobKind::Extract);
+                let did = dummy.id;
+                let done = AtomicU64::new(0);
+                let ok = File::open(zip_path)
+                    .ok()
+                    .and_then(|mut zf| extract_one_item(&mut zf, &it, &extracted, &dummy, &done).ok())
+                    .is_some();
+                ops::unregister(did);
+                if ok && extracted.exists() {
+                    return Some(extracted);
+                }
+            }
+        }
+    }
+
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let tar = find_tar_exe();
+    if tar.exists() {
+        let _ = std::process::Command::new(&tar)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-xf"])
+            .arg(zip_path)
+            .args(["-C"])
+            .arg(&out_dir)
+            .arg(inner)
+            .status();
+    }
+    extracted.exists().then_some(extracted)
+}
+
+/// Compresses `paths` into a `.zip` archive using Windows' built-in C `tar.exe -a -c -f`
+/// with live progress popup and Cancel support.
+pub fn compress_to_zip(paths: Vec<PathBuf>, dest_zip: PathBuf, notifier: Notifier) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let ctrl = JobControl::new(JobKind::Compress);
+    let id = ctrl.id;
+    std::thread::spawn(move || {
+        let Some(parent) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) else {
+            ops::unregister(id);
+            return;
+        };
+        let zip_name = dest_zip
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Archive.zip".into());
+        let title = format!("Compressing to {zip_name}");
+        let started = Instant::now();
+        notifier.send(Msg::JobProgress(JobProgress {
+            id,
+            kind: JobKind::Compress,
+            title: title.clone(),
+            current_file: zip_name.clone(),
+            done_files: 0,
+            total_files: paths.len(),
+            done_bytes: 0,
+            total_bytes: 0,
+            speed_bps: 0,
+            paused: false,
+            indeterminate: true,
+        }));
+        let tar = find_tar_exe();
+        if tar.exists() {
+            let mut cmd = std::process::Command::new(&tar);
+            cmd.creation_flags(CREATE_NO_WINDOW)
+                .current_dir(&parent)
+                .args(["-a", "-c", "-f"])
+                .arg(&dest_zip);
+            for p in &paths {
+                if let Some(name) = p.file_name() {
+                    cmd.arg(name);
+                }
+            }
+            if let Ok(mut child) = cmd.spawn() {
+                loop {
+                    if ctrl.is_cancelled() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&dest_zip);
+                        break;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) => {
+                            let cur = std::fs::metadata(&dest_zip).map(|m| m.len()).unwrap_or(0);
+                            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                            let speed = (cur as f64 / elapsed) as u64;
+                            notifier.send(Msg::JobProgress(JobProgress {
+                                id,
+                                kind: JobKind::Compress,
+                                title: title.clone(),
+                                current_file: zip_name.clone(),
+                                done_files: 0,
+                                total_files: paths.len(),
+                                done_bytes: cur,
+                                total_bytes: 0,
+                                speed_bps: speed,
+                                paused: false,
+                                indeterminate: true,
+                            }));
+                            std::thread::sleep(Duration::from_millis(90));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        let refresh_dir = dest_zip
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(parent);
+        ops::unregister(id);
+        notifier.send(Msg::JobDone {
+            id,
+            folders: vec![refresh_dir],
+            computed_sizes: Vec::new(),
+        });
+    });
+}
+
+// =================================================================================================
+// Lossless atomic in-place ZIP editor (New, Cut, Copy, Paste, Rename, Delete)
+// =================================================================================================
+
+#[derive(Clone, Debug)]
+struct RawCdEntry {
+    name: String,
+    version_made: u16,
+    version_need: u16,
+    flags: u16,
+    method: u16,
+    dos_time: u16,
+    dos_date: u16,
+    crc32: u32,
+    compressed: u64,
+    uncompressed: u64,
+    internal_attr: u16,
+    external_attr: u32,
+    local_header_off: u64,
+}
+
+fn read_raw_cd(zip_path: &Path) -> Result<Vec<RawCdEntry>, String> {
+    let mut f = File::open(zip_path).map_err(|e| e.to_string())?;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    if file_len < 22 {
+        return Err("Not a valid ZIP archive.".into());
+    }
+    let tail_len = file_len.min(65536 + 22) as usize;
+    let tail_start = file_len - tail_len as u64;
+    f.seek(SeekFrom::Start(tail_start))
+        .map_err(|e| e.to_string())?;
+    let mut tail = vec![0u8; tail_len];
+    f.read_exact(&mut tail).map_err(|e| e.to_string())?;
+
+    let mut eocd_off = None;
+    for i in (0..=tail.len().saturating_sub(22)).rev() {
+        if read_u32_le(&tail, i) == Some(SIG_EOCD) {
+            eocd_off = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd_off.ok_or_else(|| "ZIP EOCD not found.".to_string())?;
+    let mut total_entries = read_u16_le(&tail, eocd + 10).unwrap_or(0) as u64;
+    let mut cd_size = read_u32_le(&tail, eocd + 12).unwrap_or(0) as u64;
+    let mut cd_offset = read_u32_le(&tail, eocd + 16).unwrap_or(0) as u64;
+
+    if (cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF || total_entries == 0xFFFF)
+        && eocd >= 20
+    {
+        let loc = eocd - 20;
+        if read_u32_le(&tail, loc) == Some(0x0706_4b50) {
+            if let Some(eocd64_pos) = read_u64_le(&tail, loc + 8) {
+                if eocd64_pos + 56 <= file_len {
+                    let mut hdr = [0u8; 56];
+                    if f.seek(SeekFrom::Start(eocd64_pos)).is_ok()
+                        && f.read_exact(&mut hdr).is_ok()
+                        && read_u32_le(&hdr, 0) == Some(0x0606_4b50)
+                    {
+                        total_entries = read_u64_le(&hdr, 32).unwrap_or(total_entries);
+                        cd_size = read_u64_le(&hdr, 40).unwrap_or(cd_size);
+                        cd_offset = read_u64_le(&hdr, 48).unwrap_or(cd_offset);
+                    }
+                }
+            }
+        }
+    }
+    if cd_offset >= file_len || cd_size > 128 * 1024 * 1024 {
+        return Err("ZIP central directory out of bounds.".into());
+    }
+    let read_size = cd_size.min(file_len - cd_offset) as usize;
+    f.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| e.to_string())?;
+    let mut cd = vec![0u8; read_size];
+    f.read_exact(&mut cd).map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(total_entries.min(100_000) as usize);
+    let mut off = 0usize;
+    while off + 46 <= cd.len() {
+        if read_u32_le(&cd, off) != Some(SIG_CDH) {
+            break;
+        }
+        let version_made = read_u16_le(&cd, off + 4).unwrap_or(20);
+        let version_need = read_u16_le(&cd, off + 6).unwrap_or(20);
+        let flags = read_u16_le(&cd, off + 8).unwrap_or(0);
+        let method = read_u16_le(&cd, off + 10).unwrap_or(0);
+        let dos_time = read_u16_le(&cd, off + 12).unwrap_or(0);
+        let dos_date = read_u16_le(&cd, off + 14).unwrap_or(0);
+        let crc32 = read_u32_le(&cd, off + 16).unwrap_or(0);
+        let mut comp = read_u32_le(&cd, off + 20).unwrap_or(0) as u64;
+        let mut uncomp = read_u32_le(&cd, off + 24).unwrap_or(0) as u64;
+        let name_len = read_u16_le(&cd, off + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(&cd, off + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16_le(&cd, off + 32).unwrap_or(0) as usize;
+        let internal_attr = read_u16_le(&cd, off + 36).unwrap_or(0);
+        let external_attr = read_u32_le(&cd, off + 38).unwrap_or(0);
+        let mut local_off = read_u32_le(&cd, off + 42).unwrap_or(0) as u64;
+        let name_start = off + 46;
+        let name_end = name_start + name_len;
+        if name_end > cd.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&cd[name_start..name_end]).replace('\\', "/");
+        if (uncomp == 0xFFFF_FFFF || comp == 0xFFFF_FFFF || local_off == 0xFFFF_FFFF)
+            && extra_len >= 4
+        {
+            let mut ex = name_end;
+            let ex_end = (name_end + extra_len).min(cd.len());
+            while ex + 4 <= ex_end {
+                let tag = read_u16_le(&cd, ex).unwrap_or(0);
+                let sz = read_u16_le(&cd, ex + 2).unwrap_or(0) as usize;
+                if tag == 0x0001 {
+                    let mut p = ex + 4;
+                    let limit = (ex + 4 + sz).min(ex_end);
+                    if uncomp == 0xFFFF_FFFF && p + 8 <= limit {
+                        uncomp = read_u64_le(&cd, p).unwrap_or(uncomp);
+                        p += 8;
+                    }
+                    if comp == 0xFFFF_FFFF && p + 8 <= limit {
+                        comp = read_u64_le(&cd, p).unwrap_or(comp);
+                        p += 8;
+                    }
+                    if local_off == 0xFFFF_FFFF && p + 8 <= limit {
+                        local_off = read_u64_le(&cd, p).unwrap_or(local_off);
+                    }
+                    break;
+                }
+                ex += 4 + sz;
+            }
+        }
+        out.push(RawCdEntry {
+            name,
+            version_made,
+            version_need,
+            flags,
+            method,
+            dos_time,
+            dos_date,
+            crc32,
+            compressed: comp,
+            uncompressed: uncomp,
+            internal_attr,
+            external_attr,
+            local_header_off: local_off,
+        });
+        off = name_end + extra_len + comment_len;
+    }
+    Ok(out)
+}
+
+fn now_dos_datetime() -> (u16, u16) {
+    unsafe {
+        use windows::Win32::Foundation::SYSTEMTIME;
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        let st: SYSTEMTIME = GetLocalTime();
+        let year = st.wYear.saturating_sub(1980).min(127);
+        let date = (year << 9) | ((st.wMonth.clamp(1, 12)) << 5) | st.wDay.clamp(1, 31);
+        let time = ((st.wHour.min(23)) << 11) | ((st.wMinute.min(59)) << 5) | (st.wSecond.min(59) / 2);
+        (date, time)
+    }
+}
+
+fn write_lfh_and_name<W: Write>(w: &mut W, e: &RawCdEntry, name_bytes: &[u8]) -> std::io::Result<usize> {
+    let need64 = e.compressed >= 0xFFFF_FFFF || e.uncompressed >= 0xFFFF_FFFF;
+    let extra_len = if need64 { 20u16 } else { 0u16 };
+    let v_need = if need64 { e.version_need.max(45) } else { e.version_need.max(20) };
+    let mut hdr = Vec::with_capacity(30 + name_bytes.len() + extra_len as usize);
+    hdr.extend_from_slice(&SIG_LFH.to_le_bytes());
+    hdr.extend_from_slice(&v_need.to_le_bytes());
+    // Clear data descriptor flag (bit 3) since we always write exact sizes in LFH, set UTF-8 (bit 11).
+    let flags = (e.flags & !(1 << 3)) | (1 << 11);
+    hdr.extend_from_slice(&flags.to_le_bytes());
+    hdr.extend_from_slice(&e.method.to_le_bytes());
+    hdr.extend_from_slice(&e.dos_time.to_le_bytes());
+    hdr.extend_from_slice(&e.dos_date.to_le_bytes());
+    hdr.extend_from_slice(&e.crc32.to_le_bytes());
+    hdr.extend_from_slice(&(if need64 { 0xFFFF_FFFF } else { e.compressed as u32 }).to_le_bytes());
+    hdr.extend_from_slice(&(if need64 { 0xFFFF_FFFF } else { e.uncompressed as u32 }).to_le_bytes());
+    hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    hdr.extend_from_slice(&extra_len.to_le_bytes());
+    hdr.extend_from_slice(name_bytes);
+    if need64 {
+        hdr.extend_from_slice(&0x0001u16.to_le_bytes());
+        hdr.extend_from_slice(&16u16.to_le_bytes());
+        hdr.extend_from_slice(&e.uncompressed.to_le_bytes());
+        hdr.extend_from_slice(&e.compressed.to_le_bytes());
+    }
+    w.write_all(&hdr)?;
+    Ok(hdr.len())
+}
+
+fn finalize_cd_and_eocd<W: Write>(w: &mut W, entries: &[RawCdEntry], mut offset: u64) -> std::io::Result<()> {
+    let cd_start = offset;
+    for e in entries {
+        let nb = e.name.as_bytes();
+        let mut extra = Vec::new();
+        let need_u = e.uncompressed >= 0xFFFF_FFFF;
+        let need_c = e.compressed >= 0xFFFF_FFFF;
+        let need_o = e.local_header_off >= 0xFFFF_FFFF;
+        if need_u || need_c || need_o {
+            let mut z64 = Vec::new();
+            if need_u {
+                z64.extend_from_slice(&e.uncompressed.to_le_bytes());
+            }
+            if need_c {
+                z64.extend_from_slice(&e.compressed.to_le_bytes());
+            }
+            if need_o {
+                z64.extend_from_slice(&e.local_header_off.to_le_bytes());
+            }
+            extra.extend_from_slice(&0x0001u16.to_le_bytes());
+            extra.extend_from_slice(&(z64.len() as u16).to_le_bytes());
+            extra.extend_from_slice(&z64);
+        }
+        let v_need = if !extra.is_empty() { e.version_need.max(45) } else { e.version_need.max(20) };
+        let flags = (e.flags & !(1 << 3)) | (1 << 11);
+        let mut cdh = Vec::with_capacity(46 + nb.len() + extra.len());
+        cdh.extend_from_slice(&SIG_CDH.to_le_bytes());
+        cdh.extend_from_slice(&e.version_made.to_le_bytes());
+        cdh.extend_from_slice(&v_need.to_le_bytes());
+        cdh.extend_from_slice(&flags.to_le_bytes());
+        cdh.extend_from_slice(&e.method.to_le_bytes());
+        cdh.extend_from_slice(&e.dos_time.to_le_bytes());
+        cdh.extend_from_slice(&e.dos_date.to_le_bytes());
+        cdh.extend_from_slice(&e.crc32.to_le_bytes());
+        cdh.extend_from_slice(&(if need_c { 0xFFFF_FFFF } else { e.compressed as u32 }).to_le_bytes());
+        cdh.extend_from_slice(&(if need_u { 0xFFFF_FFFF } else { e.uncompressed as u32 }).to_le_bytes());
+        cdh.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        cdh.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        cdh.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        cdh.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        cdh.extend_from_slice(&e.internal_attr.to_le_bytes());
+        cdh.extend_from_slice(&e.external_attr.to_le_bytes());
+        cdh.extend_from_slice(&(if need_o { 0xFFFF_FFFF } else { e.local_header_off as u32 }).to_le_bytes());
+        cdh.extend_from_slice(nb);
+        cdh.extend_from_slice(&extra);
+        w.write_all(&cdh)?;
+        offset += cdh.len() as u64;
+    }
+    let cd_size = offset - cd_start;
+    let count = entries.len() as u64;
+    let need_z64_eocd = count >= 0xFFFF || cd_size >= 0xFFFF_FFFF || cd_start >= 0xFFFF_FFFF;
+    if need_z64_eocd {
+        let eocd64_off = offset;
+        let mut z64 = Vec::with_capacity(56);
+        z64.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+        z64.extend_from_slice(&44u64.to_le_bytes());
+        z64.extend_from_slice(&45u16.to_le_bytes());
+        z64.extend_from_slice(&45u16.to_le_bytes());
+        z64.extend_from_slice(&0u32.to_le_bytes());
+        z64.extend_from_slice(&0u32.to_le_bytes());
+        z64.extend_from_slice(&count.to_le_bytes());
+        z64.extend_from_slice(&count.to_le_bytes());
+        z64.extend_from_slice(&cd_size.to_le_bytes());
+        z64.extend_from_slice(&cd_start.to_le_bytes());
+        w.write_all(&z64)?;
+        let mut loc = Vec::with_capacity(20);
+        loc.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+        loc.extend_from_slice(&0u32.to_le_bytes());
+        loc.extend_from_slice(&eocd64_off.to_le_bytes());
+        loc.extend_from_slice(&1u32.to_le_bytes());
+        w.write_all(&loc)?;
+    }
+    let mut eocd = Vec::with_capacity(22);
+    eocd.extend_from_slice(&SIG_EOCD.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&(count.min(0xFFFF) as u16).to_le_bytes());
+    eocd.extend_from_slice(&(count.min(0xFFFF) as u16).to_le_bytes());
+    eocd.extend_from_slice(&(cd_size.min(0xFFFF_FFFF) as u32).to_le_bytes());
+    eocd.extend_from_slice(&(cd_start.min(0xFFFF_FFFF) as u32).to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    w.write_all(&eocd)?;
+    Ok(())
+}
+
+fn replace_zip_atomic(tmp: &Path, zip_path: &Path) -> std::io::Result<()> {
+    let backup = zip_path.with_extension("zip.bak_tmp");
+    let _ = std::fs::remove_file(&backup);
+    if std::fs::rename(tmp, zip_path).is_ok() {
+        return Ok(());
+    }
+    // Windows fallback when destination exists: move original to backup, swap tmp in, drop backup.
+    std::fs::rename(zip_path, &backup)?;
+    match std::fs::rename(tmp, zip_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::rename(&backup, zip_path);
+            Err(e)
+        }
+    }
+}
+
+fn norm_zip_prefix(prefix: &str) -> String {
+    let s = prefix.replace('\\', "/");
+    let s = s.trim_matches('/');
+    if s.is_empty() {
+        String::new()
+    } else {
+        format!("{s}/")
+    }
+}
+
+/// Core atomic ZIP rewriter: copies untouched entries raw (zero recompression) and invokes
+/// `add_extra` to stream any new entries (folders, text files, pasted disk files/dirs).
+fn rewrite_zip<F>(
+    zip_path: &Path,
+    mut transform: impl FnMut(&RawCdEntry) -> Option<String>,
+    add_extra: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut BufWriter<File>, &mut u64, &mut Vec<RawCdEntry>) -> Result<(), String>,
+{
+    let orig_entries = read_raw_cd(zip_path)?;
+    let mut src = File::open(zip_path).map_err(|e| e.to_string())?;
+    let tmp_path = zip_path.with_extension("zip.tmp_edit");
+    let out_file = File::create(&tmp_path).map_err(|e| e.to_string())?;
+    let mut writer = BufWriter::with_capacity(BUF_SIZE, out_file);
+
+    let mut out_entries = Vec::with_capacity(orig_entries.len());
+    let mut offset = 0u64;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+
+    let res = (|| -> Result<(), String> {
+        for orig in orig_entries {
+            let Some(new_name) = transform(&orig) else {
+                continue;
+            };
+            src.seek(SeekFrom::Start(orig.local_header_off))
+                .map_err(|e| e.to_string())?;
+            let mut lfh = [0u8; 30];
+            src.read_exact(&mut lfh).map_err(|e| e.to_string())?;
+            if read_u32_le(&lfh, 0) != Some(SIG_LFH) {
+                continue;
+            }
+            let name_len = read_u16_le(&lfh, 26).unwrap_or(0) as u64;
+            let extra_len = read_u16_le(&lfh, 28).unwrap_or(0) as u64;
+            let data_start = orig.local_header_off + 30 + name_len + extra_len;
+
+            let mut updated = orig;
+            updated.name = new_name;
+            updated.local_header_off = offset;
+            let written_hdr = write_lfh_and_name(&mut writer, &updated, updated.name.as_bytes())
+                .map_err(|e| e.to_string())?;
+            offset += written_hdr as u64;
+
+            src.seek(SeekFrom::Start(data_start))
+                .map_err(|e| e.to_string())?;
+            let mut remaining = updated.compressed;
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                let n = src.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                remaining -= n as u64;
+                offset += n as u64;
+            }
+            out_entries.push(updated);
+        }
+        add_extra(&mut writer, &mut offset, &mut out_entries)?;
+        finalize_cd_and_eocd(&mut writer, &out_entries, offset).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    drop(writer);
+    drop(src);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    replace_zip_atomic(&tmp_path, zip_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e.to_string()
+    })
+}
+
+fn write_empty_entry(
+    writer: &mut BufWriter<File>,
+    offset: &mut u64,
+    out_entries: &mut Vec<RawCdEntry>,
+    name: String,
+    is_dir: bool,
+) -> Result<(), String> {
+    let (dos_date, dos_time) = now_dos_datetime();
+    let e = RawCdEntry {
+        name,
+        version_made: 20,
+        version_need: 20,
+        flags: 1 << 11,
+        method: 0,
+        dos_time,
+        dos_date,
+        crc32: 0,
+        compressed: 0,
+        uncompressed: 0,
+        internal_attr: 0,
+        external_attr: if is_dir { 0x10 } else { 0x20 },
+        local_header_off: *offset,
+    };
+    let n = write_lfh_and_name(writer, &e, e.name.as_bytes()).map_err(|er| er.to_string())?;
+    *offset += n as u64;
+    out_entries.push(e);
+    Ok(())
+}
+
+fn write_file_entry(
+    writer: &mut BufWriter<File>,
+    offset: &mut u64,
+    out_entries: &mut Vec<RawCdEntry>,
+    entry_name: String,
+    disk_path: &Path,
+) -> Result<u64, String> {
+    use flate2::write::DeflateEncoder;
+    use flate2::{Compression, Crc};
+    let mut f = File::open(disk_path).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    let mut crc = Crc::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut compressed = Vec::new();
+    let mut enc = DeflateEncoder::new(&mut compressed, Compression::fast());
+    let mut uncomp = 0u64;
+    loop {
+        let n = f.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        crc.update(&chunk[..n]);
+        uncomp += n as u64;
+        enc.write_all(&chunk[..n]).map_err(|e| e.to_string())?;
+        if uncomp <= 64 * 1024 {
+            raw.extend_from_slice(&chunk[..n]);
+        }
+    }
+    enc.finish().map_err(|e| e.to_string())?;
+    let (method, payload): (u16, &[u8]) = if !raw.is_empty() && raw.len() <= compressed.len() {
+        (0, &raw)
+    } else {
+        (8, &compressed)
+    };
+    let (dos_date, dos_time) = now_dos_datetime();
+    let e = RawCdEntry {
+        name: entry_name,
+        version_made: 20,
+        version_need: 20,
+        flags: 1 << 11,
+        method,
+        dos_time,
+        dos_date,
+        crc32: crc.sum(),
+        compressed: payload.len() as u64,
+        uncompressed: uncomp,
+        internal_attr: 0,
+        external_attr: 0x20,
+        local_header_off: *offset,
+    };
+    let n = write_lfh_and_name(writer, &e, e.name.as_bytes()).map_err(|er| er.to_string())?;
+    writer.write_all(payload).map_err(|er| er.to_string())?;
+    *offset += n as u64 + payload.len() as u64;
+    out_entries.push(e);
+    Ok(uncomp)
+}
+
+fn collect_disk_items_for_zip(src: &Path, zip_base: &str, out: &mut Vec<(String, Option<PathBuf>)>) {
+    if src.is_dir() {
+        let dir_name = if zip_base.ends_with('/') {
+            zip_base.to_string()
+        } else {
+            format!("{zip_base}/")
+        };
+        out.push((dir_name.clone(), None));
+        if let Ok(rd) = std::fs::read_dir(src) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let child_name = format!("{dir_name}{}", ent.file_name().to_string_lossy());
+                collect_disk_items_for_zip(&p, &child_name, out);
+            }
+        }
+    } else if src.is_file() {
+        out.push((zip_base.to_string(), Some(src.to_path_buf())));
+    }
+}
+
+/// Deletes files or folder subtrees inside a ZIP archive atomically (background thread).
+pub fn zip_delete(zip_path: PathBuf, targets: Vec<String>, notifier: Notifier) {
+    let ctrl = JobControl::new(JobKind::Move);
+    let id = ctrl.id;
+    std::thread::spawn(move || {
+        let norm_targets: Vec<String> = targets
+            .into_iter()
+            .map(|t| t.replace('\\', "/").trim_matches('/').to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let name = zip_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive.zip".into());
+        notifier.send(Msg::JobProgress(JobProgress {
+            id,
+            kind: JobKind::Move,
+            title: format!("Updating {name}"),
+            current_file: "Removing selected items...".into(),
+            done_files: 0,
+            total_files: norm_targets.len(),
+            done_bytes: 0,
+            total_bytes: 0,
+            speed_bps: 0,
+            paused: false,
+            indeterminate: true,
+        }));
+        let _ = rewrite_zip(
+            &zip_path,
+            |e| {
+                let el = e.name.trim_end_matches('/').to_lowercase();
+                let drop = norm_targets
+                    .iter()
+                    .any(|t| el == *t || el.starts_with(&format!("{t}/")));
+                if drop { None } else { Some(e.name.clone()) }
+            },
+            |_, _, _| Ok(()),
+        );
+        let parent = zip_path.parent().map(Path::to_path_buf).into_iter().collect();
+        ops::unregister(id);
+        notifier.send(Msg::ZipChanged(zip_path));
+        notifier.send(Msg::JobDone {
+            id,
+            folders: parent,
+            computed_sizes: Vec::new(),
+        });
+    });
+}
+
+/// Renames a file or folder subtree inside a ZIP archive atomically (zero recompression).
+pub fn zip_rename(
+    zip_path: PathBuf,
+    old_inner: String,
+    new_name: String,
+    is_dir: bool,
+    notifier: Notifier,
+) {
+    std::thread::spawn(move || {
+        let old_clean = old_inner.replace('\\', "/").trim_matches('/').to_string();
+        let parent_prefix = old_clean
+            .rfind('/')
+            .map(|i| format!("{}/", &old_clean[..i]))
+            .unwrap_or_default();
+        let new_clean = format!("{parent_prefix}{new_name}");
+        let old_dir_prefix = format!("{old_clean}/");
+        let _ = rewrite_zip(
+            &zip_path,
+            |e| {
+                let cur = e.name.as_str();
+                if is_dir {
+                    if cur.trim_end_matches('/').eq_ignore_ascii_case(&old_clean) {
+                        Some(format!("{new_clean}/"))
+                    } else if cur.len() > old_dir_prefix.len()
+                        && cur[..old_dir_prefix.len()].eq_ignore_ascii_case(&old_dir_prefix)
+                    {
+                        Some(format!("{new_clean}/{}", &cur[old_dir_prefix.len()..]))
+                    } else {
+                        Some(e.name.clone())
+                    }
+                } else if cur.eq_ignore_ascii_case(&old_clean) {
+                    Some(new_clean.clone())
+                } else {
+                    Some(e.name.clone())
+                }
+            },
+            |_, _, _| Ok(()),
+        );
+        notifier.send(Msg::ZipChanged(zip_path));
+    });
+}
+
+/// Adds/replaces disk files and folders directly into `prefix` inside a ZIP archive.
+pub fn zip_add_paths(zip_path: PathBuf, prefix: String, srcs: Vec<PathBuf>, notifier: Notifier) {
+    let ctrl = JobControl::new(JobKind::Copy);
+    let id = ctrl.id;
+    std::thread::spawn(move || {
+        let norm_prefix = norm_zip_prefix(&prefix);
+        let mut to_add: Vec<(String, Option<PathBuf>)> = Vec::new();
+        for s in &srcs {
+            if let Some(name) = s.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                let base = format!("{norm_prefix}{name}");
+                collect_disk_items_for_zip(s, &base, &mut to_add);
+            }
+        }
+        let replace_set: HashSet<String> = to_add
+            .iter()
+            .map(|(n, _)| n.trim_end_matches('/').to_lowercase())
+            .collect();
+        let total = to_add.len();
+        let zname = zip_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive.zip".into());
+        let mut done_bytes = 0u64;
+        let _ = rewrite_zip(
+            &zip_path,
+            |e| {
+                let el = e.name.trim_end_matches('/').to_lowercase();
+                if replace_set.contains(&el) {
+                    None
+                } else {
+                    Some(e.name.clone())
+                }
+            },
+            |writer, offset, out_entries| {
+                for (idx, (entry_name, disk)) in to_add.into_iter().enumerate() {
+                    if ctrl.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    notifier.send(Msg::JobProgress(JobProgress {
+                        id,
+                        kind: JobKind::Copy,
+                        title: format!("Adding to {zname}"),
+                        current_file: entry_name.clone(),
+                        done_files: idx,
+                        total_files: total,
+                        done_bytes,
+                        total_bytes: 0,
+                        speed_bps: 0,
+                        paused: false,
+                        indeterminate: true,
+                    }));
+                    if let Some(p) = disk {
+                        done_bytes += write_file_entry(writer, offset, out_entries, entry_name, &p)?;
+                    } else {
+                        write_empty_entry(writer, offset, out_entries, entry_name, true)?;
+                    }
+                }
+                Ok(())
+            },
+        );
+        let parent = zip_path.parent().map(Path::to_path_buf).into_iter().collect();
+        ops::unregister(id);
+        notifier.send(Msg::ZipChanged(zip_path));
+        notifier.send(Msg::JobDone {
+            id,
+            folders: parent,
+            computed_sizes: Vec::new(),
+        });
+    });
+}
+
+/// Creates a new empty folder or text document inside `prefix` of a ZIP archive.
+pub fn zip_create_empty(
+    zip_path: PathBuf,
+    prefix: String,
+    is_dir: bool,
+    notifier: Notifier,
+) -> Option<String> {
+    let entries = read_central_dir(&zip_path).ok()?;
+    let norm_prefix = norm_zip_prefix(&prefix);
+    let existing: HashSet<String> = entries
+        .iter()
+        .filter_map(|it| {
+            let rel = if norm_prefix.is_empty() {
+                it.name.as_str()
+            } else {
+                it.name.strip_prefix(&norm_prefix)?
+            };
+            let first = rel.split('/').next()?;
+            (!first.is_empty()).then(|| first.to_lowercase())
+        })
+        .collect();
+    let (base, ext) = if is_dir {
+        ("New folder", "")
+    } else {
+        ("New Text Document", ".txt")
+    };
+    let mut name = format!("{base}{ext}");
+    let mut n = 2u32;
+    while existing.contains(&name.to_lowercase()) {
+        name = format!("{base} ({n}){ext}");
+        n += 1;
+    }
+    let full_name = if is_dir {
+        format!("{norm_prefix}{name}/")
+    } else {
+        format!("{norm_prefix}{name}")
+    };
+    let created = name.clone();
+    std::thread::spawn(move || {
+        let _ = rewrite_zip(
+            &zip_path,
+            |e| Some(e.name.clone()),
+            |writer, offset, out_entries| {
+                write_empty_entry(writer, offset, out_entries, full_name, is_dir)
+            },
+        );
+        notifier.send(Msg::ZipChanged(zip_path));
+    });
+    Some(created)
+}

@@ -1,0 +1,312 @@
+//! Safe per-user "Set as Default File Explorer" handler strictly under
+//! `HKEY_CURRENT_USER` (no admin elevation required, never touches `Winlogon\Shell`,
+//! `HKLM`, `explorer.exe` desktop/taskbar, or global DLL injection).
+//!
+//! Also parses Windows Explorer command-line flags (`/select,"<file>"`, file paths,
+//! folder paths, and `--background` / `--new-window`) consistently for both startup
+//! and single-instance `WM_COPYDATA` handoff.
+
+use std::path::PathBuf;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+};
+
+use crate::platform::{from_wide, wide};
+
+const KEY_FOLDER_OPEN: PCWSTR = w!(r"SOFTWARE\Classes\Folder\shell\open\command");
+const KEY_FOLDER_EXPLORE: PCWSTR = w!(r"SOFTWARE\Classes\Folder\shell\explore\command");
+const KEY_DIRECTORY_OPEN: PCWSTR = w!(r"SOFTWARE\Classes\Directory\shell\open\command");
+const KEY_DIRECTORY_EXPLORE: PCWSTR = w!(r"SOFTWARE\Classes\Directory\shell\explore\command");
+const KEY_DRIVE_OPEN: PCWSTR = w!(r"SOFTWARE\Classes\Drive\shell\open\command");
+const KEY_WINE: PCWSTR = w!(
+    r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command"
+);
+const KEY_WINE_ROOT: PCWSTR =
+    w!(r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}");
+const KEY_APP_PATHS: PCWSTR =
+    w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\T-explorer.exe");
+const KEY_REGISTERED_APPS: PCWSTR = w!(r"SOFTWARE\RegisteredApplications");
+const REG_APP_NAME: PCWSTR = w!("T-explorer");
+const KEY_CAPABILITIES: PCWSTR = w!(r"SOFTWARE\T-explorer\Capabilities");
+const KEY_CAPABILITIES_ROOT: PCWSTR = w!(r"SOFTWARE\T-explorer");
+const KEY_RUN: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE: PCWSTR = w!("T-explorer");
+
+/// Parsed launch intent from command line or single-instance IPC.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchIntent {
+    pub background: bool,
+    pub new_window: bool,
+    /// Folder to open (or parent folder when `select_file` is set).
+    pub folder: Option<PathBuf>,
+    /// File name to scroll to and highlight/select inside `folder`.
+    pub select_file: Option<String>,
+    /// Raw payload string suitable for forwarding via `WM_COPYDATA`.
+    pub raw_target: String,
+}
+
+/// Parses a single target string that may be a folder path, a file path, or `/select,"<path>"`.
+pub fn parse_target_str(raw: &str) -> (Option<PathBuf>, Option<String>) {
+    let s = raw.trim();
+    if s.is_empty() {
+        return (None, None);
+    }
+    let (force_select, cleaned) = if let Some(rest) = s
+        .strip_prefix("/select,")
+        .or_else(|| s.strip_prefix("/SELECT,"))
+        .or_else(|| s.strip_prefix("/Select,"))
+    {
+        (true, rest.trim().trim_matches('"').trim())
+    } else if let Some(rest) = s
+        .strip_prefix("/e,")
+        .or_else(|| s.strip_prefix("/E,"))
+        .or_else(|| s.strip_prefix("/root,"))
+        .or_else(|| s.strip_prefix("/ROOT,"))
+    {
+        (false, rest.trim().trim_matches('"').trim())
+    } else {
+        (false, s.trim_matches('"').trim())
+    };
+    if cleaned.is_empty() {
+        return (None, None);
+    }
+    let p = PathBuf::from(cleaned);
+    let abs = std::path::absolute(&p).unwrap_or(p);
+    if force_select || (abs.exists() && abs.is_file()) {
+        let parent = abs.parent().map(PathBuf::from);
+        let name = abs.file_name().map(|n| n.to_string_lossy().into_owned());
+        return (parent, name);
+    }
+    if abs.is_dir() {
+        return (Some(abs), None);
+    }
+    // Non-existent path: if it has a parent that exists, select if filename-like.
+    if let Some(parent) = abs.parent() {
+        if parent.is_dir() && force_select {
+            return (
+                Some(parent.to_path_buf()),
+                abs.file_name().map(|n| n.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    (Some(abs), None)
+}
+
+/// Parses process command-line arguments safely (supporting `/select,"<file>"` even when
+/// Windows splits `/select,` and the path into separate argv entries).
+pub fn parse_args() -> LaunchIntent {
+    let mut intent = LaunchIntent::default();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let mut i = 0;
+    let mut pending_select = false;
+    while i < args.len() {
+        let a = args[i].trim();
+        let lower = a.to_ascii_lowercase();
+        if lower == "--background" || lower == "--tray" {
+            intent.background = true;
+        } else if lower == "--new-window" {
+            intent.new_window = true;
+        } else if lower == "/select," || lower == "/select" {
+            pending_select = true;
+        } else if lower.starts_with("/select,") || lower.starts_with("/e,") || lower.starts_with("/root,")
+        {
+            intent.raw_target = a.to_string();
+            let (folder, select) = parse_target_str(a);
+            intent.folder = folder;
+            intent.select_file = select;
+        } else if pending_select {
+            let combined = format!("/select,\"{}\"", a.trim_matches('"'));
+            intent.raw_target = combined.clone();
+            let (folder, select) = parse_target_str(&combined);
+            intent.folder = folder;
+            intent.select_file = select;
+            pending_select = false;
+        } else if intent.folder.is_none() && !a.is_empty() && !a.starts_with("--") {
+            intent.raw_target = a.to_string();
+            let (folder, select) = parse_target_str(a);
+            intent.folder = folder;
+            intent.select_file = select;
+        }
+        i += 1;
+    }
+    intent
+}
+
+fn current_exe_str() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn read_value(subkey: PCWSTR, name: PCWSTR) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    Some(from_wide(&buf))
+}
+
+fn set_sz_value(subkey: PCWSTR, name: PCWSTR, value: &str, delete_delegate: bool) -> Result<(), String> {
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey,
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("Registry create failed (code {})", status.0));
+    }
+    let wval = wide(value);
+    let set_status = unsafe {
+        let bytes = std::slice::from_raw_parts(wval.as_ptr() as *const u8, wval.len() * 2);
+        let r = RegSetValueExW(hkey, name, None, REG_SZ, Some(bytes));
+        if delete_delegate {
+            let _ = RegDeleteValueW(hkey, w!("DelegateExecute"));
+        }
+        let _ = RegCloseKey(hkey);
+        r
+    };
+    if set_status != ERROR_SUCCESS {
+        return Err(format!("Registry write failed (code {})", set_status.0));
+    }
+    Ok(())
+}
+
+fn delete_key_tree(subkey: PCWSTR) {
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
+    }
+}
+
+fn delete_value(subkey: PCWSTR, name: PCWSTR) {
+    let mut hkey = HKEY::default();
+    unsafe {
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey,
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        ) == ERROR_SUCCESS
+        {
+            let _ = RegDeleteValueW(hkey, name);
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+/// Checks the live `HKCU\SOFTWARE\Classes` state to determine whether this
+/// executable is currently registered as the default Windows file manager.
+pub fn is_default_explorer() -> bool {
+    let Some(exe) = current_exe_str() else {
+        return false;
+    };
+    let exe_lower = exe.to_lowercase();
+    let folder_ok = read_value(KEY_FOLDER_OPEN, PCWSTR::null())
+        .is_some_and(|v| v.to_lowercase().contains(&exe_lower));
+    let wine_ok = read_value(KEY_WINE, PCWSTR::null())
+        .is_some_and(|v| v.to_lowercase().contains(&exe_lower));
+    folder_ok && wine_ok
+}
+
+/// Enables or disables the safe per-user default file manager override keys.
+pub fn set_default_explorer(enable: bool) -> Result<(), String> {
+    if enable {
+        let exe = current_exe_str()
+            .ok_or_else(|| "Unable to determine current executable path".to_string())?;
+        let open_arg = format!("\"{exe}\" \"%1\"");
+        let open_new = format!("\"{exe}\"");
+        set_sz_value(KEY_FOLDER_OPEN, PCWSTR::null(), &open_arg, true)?;
+        set_sz_value(KEY_FOLDER_EXPLORE, PCWSTR::null(), &open_arg, true)?;
+        set_sz_value(KEY_DIRECTORY_OPEN, PCWSTR::null(), &open_arg, true)?;
+        set_sz_value(KEY_DIRECTORY_EXPLORE, PCWSTR::null(), &open_arg, true)?;
+        set_sz_value(KEY_DRIVE_OPEN, PCWSTR::null(), &open_arg, true)?;
+        set_sz_value(KEY_WINE, PCWSTR::null(), &open_new, true)?;
+        // Register cleanly as a per-user application.
+        let exe_dir = std::path::Path::new(&exe)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        set_sz_value(KEY_APP_PATHS, PCWSTR::null(), &exe, false)?;
+        if !exe_dir.is_empty() {
+            set_sz_value(KEY_APP_PATHS, w!("Path"), &exe_dir, false)?;
+        }
+        set_sz_value(KEY_CAPABILITIES, w!("ApplicationName"), "T-explorer", false)?;
+        set_sz_value(
+            KEY_CAPABILITIES,
+            w!("ApplicationDescription"),
+            "Ultra-fast, lightweight native Windows file explorer in Rust",
+            false,
+        )?;
+        set_sz_value(
+            KEY_REGISTERED_APPS,
+            REG_APP_NAME,
+            r"SOFTWARE\T-explorer\Capabilities",
+            false,
+        )?;
+    } else {
+        delete_key_tree(KEY_FOLDER_OPEN);
+        delete_key_tree(KEY_FOLDER_EXPLORE);
+        delete_key_tree(KEY_DIRECTORY_OPEN);
+        delete_key_tree(KEY_DIRECTORY_EXPLORE);
+        delete_key_tree(KEY_DRIVE_OPEN);
+        delete_key_tree(KEY_WINE_ROOT);
+        delete_key_tree(KEY_APP_PATHS);
+        delete_key_tree(KEY_CAPABILITIES_ROOT);
+        delete_value(KEY_REGISTERED_APPS, REG_APP_NAME);
+    }
+    Ok(())
+}
+
+/// Checks whether T-explorer is configured to start silently in background on Windows sign-in.
+pub fn is_autostart_enabled() -> bool {
+    let Some(exe) = current_exe_str() else {
+        return false;
+    };
+    read_value(KEY_RUN, RUN_VALUE)
+        .is_some_and(|v| v.to_lowercase().contains(&exe.to_lowercase()))
+}
+
+/// Enables or disables silent background auto-start strictly under `HKCU\...\Run`.
+pub fn set_autostart(enable: bool) -> Result<(), String> {
+    if enable {
+        let exe = current_exe_str()
+            .ok_or_else(|| "Unable to determine executable path".to_string())?;
+        let val = format!("\"{exe}\" --background");
+        set_sz_value(KEY_RUN, RUN_VALUE, &val, false)
+    } else {
+        delete_value(KEY_RUN, RUN_VALUE);
+        Ok(())
+    }
+}

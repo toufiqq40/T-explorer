@@ -1,0 +1,466 @@
+//! T-explorer's own fast, self-contained Recycle Bin.
+//!
+//! Stores deleted items in a per-drive hidden bin folder (`.TExplorerBin` on non-system drives,
+//! `%LOCALAPPDATA%\T-explorer\RecycleBin` on the system drive) so deleting even huge files or
+//! folders is an instant metadata-only `rename` on the same volume with zero copying.
+//! Each trashed item gets a unique id and an entry in `manifest.tsv`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES,
+};
+
+use crate::fs::{entry_from_parts, Entry};
+use crate::msg::{Msg, Notifier};
+use crate::platform::{app_data_dir, wide};
+
+static BIN_LOCK: Mutex<()> = Mutex::new(());
+static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+pub struct TrashItem {
+    pub id: String,
+    pub original_path: PathBuf,
+    pub stored_path: PathBuf,
+    #[allow(dead_code)]
+    pub bin_dir: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub deleted_at: u64, // FILETIME
+}
+
+fn now_filetime() -> u64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    // Unix epoch to Windows FILETIME epoch offset in 100ns ticks.
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    EPOCH_DIFF + dur.as_secs() * 10_000_000 + (dur.subsec_nanos() as u64) / 100
+}
+
+fn unique_id() -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{ts:x}-{seq:x}")
+}
+
+fn system_drive_letter() -> char {
+    std::env::var("SystemDrive")
+        .ok()
+        .and_then(|s| s.chars().next())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C')
+}
+
+fn drive_letter(p: &Path) -> Option<char> {
+    let s = p.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Bin directory matching the volume of `path` so `rename` stays instant and same-volume.
+fn bin_dir_for(path: &Path) -> PathBuf {
+    let sys = system_drive_letter();
+    match drive_letter(path) {
+        Some(ch) if ch != sys => PathBuf::from(format!("{ch}:\\.TExplorerBin")),
+        _ => app_data_dir().join("RecycleBin"),
+    }
+}
+
+fn ensure_bin_dir(dir: &Path) -> std::io::Result<()> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+        if dir.file_name().is_some_and(|n| n == ".TExplorerBin") {
+            unsafe {
+                let _ = SetFileAttributesW(
+                    PCWSTR(wide(dir).as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(
+                        FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0,
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// All candidate bin directories across mounted drives + the default app-data bin.
+fn all_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![app_data_dir().join("RecycleBin")];
+    let sys = system_drive_letter();
+    let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let ch = (b'A' + i as u8) as char;
+        if ch == sys {
+            continue;
+        }
+        for name in [".TExplorerBin", ".ExplorerAppBin"] {
+            let p = PathBuf::from(format!("{ch}:\\{name}"));
+            if p.exists() {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+fn manifest_path(bin_dir: &Path) -> PathBuf {
+    bin_dir.join("manifest.tsv")
+}
+
+fn escape_field(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unescape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn read_manifest(bin_dir: &Path) -> Vec<TrashItem> {
+    let mp = manifest_path(bin_dir);
+    let Ok(text) = std::fs::read_to_string(&mp) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let id = unescape_field(parts[0]);
+        let original_path = PathBuf::from(unescape_field(parts[1]));
+        let name = unescape_field(parts[2]);
+        let is_dir = parts[3] == "1";
+        let size = parts[4].parse::<u64>().unwrap_or(0);
+        let deleted_at = parts[5].parse::<u64>().unwrap_or(0);
+        let stored_path = bin_dir.join(&id);
+        if stored_path.exists() {
+            items.push(TrashItem {
+                id,
+                original_path,
+                stored_path,
+                bin_dir: bin_dir.to_path_buf(),
+                name,
+                is_dir,
+                size,
+                deleted_at,
+            });
+        }
+    }
+    items
+}
+
+fn write_manifest(bin_dir: &Path, items: &[TrashItem]) -> std::io::Result<()> {
+    ensure_bin_dir(bin_dir)?;
+    let mut out = String::new();
+    for it in items {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            escape_field(&it.id),
+            escape_field(&it.original_path.to_string_lossy()),
+            escape_field(&it.name),
+            if it.is_dir { "1" } else { "0" },
+            it.size,
+            it.deleted_at
+        ));
+    }
+    let mp = manifest_path(bin_dir);
+    let tmp = mp.with_extension("tsv.tmp");
+    std::fs::write(&tmp, out)?;
+    let _ = std::fs::rename(&tmp, &mp);
+    Ok(())
+}
+
+fn item_size(path: &Path, is_dir: bool) -> u64 {
+    if !is_dir {
+        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    crate::fs::calc_folder_size(path, &cancel)
+}
+
+/// Moves `paths` into T-explorer's own Recycle Bin (instant same-volume rename).
+pub fn move_to_trash(paths: Vec<PathBuf>, notifier: Notifier) {
+    std::thread::spawn(move || {
+        let mut refresh_dirs = Vec::new();
+        {
+            let _g = BIN_LOCK.lock().unwrap();
+            for p in paths {
+                if !p.exists() {
+                    continue;
+                }
+                if let Some(parent) = p.parent() {
+                    refresh_dirs.push(parent.to_path_buf());
+                }
+                let bin = bin_dir_for(&p);
+                if ensure_bin_dir(&bin).is_err() {
+                    continue;
+                }
+                let is_dir = p.is_dir();
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "item".into());
+                let size = item_size(&p, is_dir);
+                let id = unique_id();
+                let dest = bin.join(&id);
+                if std::fs::rename(&p, &dest).is_err() {
+                    // Fallback copy + delete if somehow cross-volume.
+                    if is_dir {
+                        if copy_dir_all(&p, &dest).is_ok() {
+                            let _ = std::fs::remove_dir_all(&p);
+                        } else {
+                            continue;
+                        }
+                    } else if std::fs::copy(&p, &dest).is_ok() {
+                        let _ = std::fs::remove_file(&p);
+                    } else {
+                        continue;
+                    }
+                }
+                let mut manifest = read_manifest(&bin);
+                manifest.push(TrashItem {
+                    id,
+                    original_path: p,
+                    stored_path: dest,
+                    bin_dir: bin.clone(),
+                    name,
+                    is_dir,
+                    size,
+                    deleted_at: now_filetime(),
+                });
+                let _ = write_manifest(&bin, &manifest);
+            }
+        }
+        notifier.send(Msg::OpDone {
+            folders: refresh_dirs,
+        });
+        notifier.send(Msg::TrashChanged);
+    });
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dst.join(entry.file_name()))?;
+        } else {
+            std::fs::copy(entry.path(), dst.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Lists all items currently inside T-explorer's Recycle Bin across all drives.
+pub fn list_trash() -> Vec<TrashItem> {
+    let _g = BIN_LOCK.lock().unwrap();
+    let mut out = Vec::new();
+    for dir in all_bin_dirs() {
+        out.extend(read_manifest(&dir));
+    }
+    out.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+    out
+}
+
+/// Converts trashed items into UI `Entry` rows (storing `stored_path` in `entry.path`).
+pub fn list_trash_entries() -> Vec<Entry> {
+    list_trash()
+        .into_iter()
+        .map(|it| {
+            let attrs = if it.is_dir {
+                FILE_ATTRIBUTE_DIRECTORY.0
+            } else {
+                0
+            };
+            let mut e = entry_from_parts(it.stored_path, it.name, attrs, it.size, it.deleted_at);
+            e.size = it.size;
+            e.size_known = true;
+            e
+        })
+        .collect()
+}
+
+/// Total item count in the Recycle Bin (for sidebar badge / status).
+#[allow(dead_code)]
+pub fn count() -> usize {
+    let _g = BIN_LOCK.lock().unwrap();
+    all_bin_dirs().into_iter().map(|d| read_manifest(&d).len()).sum()
+}
+
+/// Original path lookup for displaying inside the Recycle Bin Folder column.
+pub fn original_folder_map() -> std::collections::HashMap<PathBuf, String> {
+    list_trash()
+        .into_iter()
+        .map(|it| {
+            let parent = it
+                .original_path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (it.stored_path, parent)
+        })
+        .collect()
+}
+
+/// Restores selected items (identified by their `stored_path`) back to their original locations.
+pub fn restore_items(stored_paths: Vec<PathBuf>, notifier: Notifier) {
+    std::thread::spawn(move || {
+        let mut refresh_dirs = Vec::new();
+        {
+            let _g = BIN_LOCK.lock().unwrap();
+            for bin in all_bin_dirs() {
+                let mut manifest = read_manifest(&bin);
+                let mut changed = false;
+                manifest.retain(|it| {
+                    if !stored_paths.contains(&it.stored_path) {
+                        return true;
+                    }
+                    let mut target = it.original_path.clone();
+                    if let Some(parent) = target.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                        refresh_dirs.push(parent.to_path_buf());
+                    }
+                    // Avoid overwriting an existing file at original location.
+                    if target.exists() {
+                        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+                        let stem = target
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "restored".into());
+                        let ext = target
+                            .extension()
+                            .map(|s| format!(".{}", s.to_string_lossy()))
+                            .unwrap_or_default();
+                        let mut n = 2;
+                        loop {
+                            let cand = parent.join(format!("{stem} (restored {n}){ext}"));
+                            if !cand.exists() {
+                                target = cand;
+                                break;
+                            }
+                            n += 1;
+                        }
+                    }
+                    let ok = if std::fs::rename(&it.stored_path, &target).is_ok() {
+                        true
+                    } else if it.is_dir {
+                        copy_dir_all(&it.stored_path, &target)
+                            .map(|_| {
+                                let _ = std::fs::remove_dir_all(&it.stored_path);
+                            })
+                            .is_ok()
+                    } else {
+                        std::fs::copy(&it.stored_path, &target)
+                            .map(|_| {
+                                let _ = std::fs::remove_file(&it.stored_path);
+                            })
+                            .is_ok()
+                    };
+                    if ok {
+                        changed = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if changed {
+                    let _ = write_manifest(&bin, &manifest);
+                }
+            }
+        }
+        notifier.send(Msg::OpDone {
+            folders: refresh_dirs,
+        });
+        notifier.send(Msg::TrashChanged);
+    });
+}
+
+/// Permanently deletes specific items from the Recycle Bin.
+pub fn delete_from_trash(stored_paths: Vec<PathBuf>, notifier: Notifier) {
+    std::thread::spawn(move || {
+        {
+            let _g = BIN_LOCK.lock().unwrap();
+            for bin in all_bin_dirs() {
+                let mut manifest = read_manifest(&bin);
+                let mut changed = false;
+                manifest.retain(|it| {
+                    if !stored_paths.contains(&it.stored_path) {
+                        return true;
+                    }
+                    if it.is_dir {
+                        let _ = std::fs::remove_dir_all(&it.stored_path);
+                    } else {
+                        let _ = std::fs::remove_file(&it.stored_path);
+                    }
+                    changed = true;
+                    false
+                });
+                if changed {
+                    let _ = write_manifest(&bin, &manifest);
+                }
+            }
+        }
+        notifier.send(Msg::TrashChanged);
+    });
+}
+
+/// Empties T-explorer's Recycle Bin across all drives permanently.
+pub fn empty_trash(notifier: Notifier) {
+    std::thread::spawn(move || {
+        {
+            let _g = BIN_LOCK.lock().unwrap();
+            for bin in all_bin_dirs() {
+                for it in read_manifest(&bin) {
+                    if it.is_dir {
+                        let _ = std::fs::remove_dir_all(&it.stored_path);
+                    } else {
+                        let _ = std::fs::remove_file(&it.stored_path);
+                    }
+                }
+                let _ = write_manifest(&bin, &[]);
+            }
+        }
+        notifier.send(Msg::TrashChanged);
+    });
+}

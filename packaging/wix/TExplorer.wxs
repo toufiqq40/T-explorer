@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Per-user MSI (no admin prompt): installs to %LOCALAPPDATA%\Programs\T-explorer, adds a Start
+     menu shortcut and "Open in T-explorer" to the context menu of folders, folder backgrounds and
+     drives. Uninstall (Settings > Apps > Installed apps) removes all of it; settings, thumbnails and
+     the clipboard history in %LOCALAPPDATA%\T-explorer are kept.
+     Built by build-msi.ps1, which passes Version, Exe and Icon. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="T-explorer"
+    Manufacturer="toufiqq40"
+    Version="$(var.Version)"
+    UpgradeCode="03361C11-4456-4DF6-9882-DD6D8341BAB0"
+    Scope="perUser"
+    Language="1033">
+
+    <SummaryInformation Description="T-explorer — ultra-fast native Windows file explorer" />
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of T-explorer is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/toufiqq40/T-explorer" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="T-explorer" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="TExplorer" Title="T-explorer">
+      <ComponentGroupRef Id="AppComponents" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="AppComponents" Directory="INSTALLFOLDER">
+      <Component Id="Executable" Guid="7704DFEC-980F-45A0-8565-26FF525978CB">
+        <File Id="AppExe" Name="T-explorer.exe" Source="$(var.Exe)" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\T-explorer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+      </Component>
+
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="3D7770D5-B40A-46CF-AE43-69802E070A96">
+        <Shortcut Id="AppShortcut" Name="T-explorer" Description="Fast, lightweight native Windows file explorer"
+                  Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\T-explorer" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <Component Id="ContextMenu" Guid="4E122431-8585-4F14-A7FD-FDF97EAA0905">
+        <RegistryValue Root="HKCU" Key="Software\T-explorer" Name="ContextMenu" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\TExplorer" ForceDeleteOnUninstall="yes">
+          <RegistryValue Type="string" Value="Open in T-explorer" />
+          <RegistryValue Name="Icon" Type="string" Value="&quot;[#AppExe]&quot;,0" />
+          <RegistryValue Key="command" Type="string" Value="&quot;[#AppExe]&quot; &quot;%V&quot;" />
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\Directory\Background\shell\TExplorer" ForceDeleteOnUninstall="yes">
+          <RegistryValue Type="string" Value="Open in T-explorer" />
+          <RegistryValue Name="Icon" Type="string" Value="&quot;[#AppExe]&quot;,0" />
+          <RegistryValue Key="command" Type="string" Value="&quot;[#AppExe]&quot; &quot;%V&quot;" />
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\Drive\shell\TExplorer" ForceDeleteOnUninstall="yes">
+          <RegistryValue Type="string" Value="Open in T-explorer" />
+          <RegistryValue Name="Icon" Type="string" Value="&quot;[#AppExe]&quot;,0" />
+          <RegistryValue Key="command" Type="string" Value="&quot;[#AppExe]&quot; &quot;%V&quot;" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

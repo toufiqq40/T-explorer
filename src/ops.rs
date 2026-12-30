@@ -1,0 +1,181 @@
+//! Shared background job control, live progress reporting, and conflict resolution
+//! for fast Copy / Move / Paste / ZIP Extract / Compress operations.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobKind {
+    Copy,
+    Move,
+    Extract,
+    Compress,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Replace,
+    Skip,
+    KeepBoth,
+}
+
+#[derive(Default)]
+struct ConflictSlot {
+    pending: bool,
+    response: Option<(ConflictChoice, bool)>,
+    remembered: Option<ConflictChoice>,
+}
+
+/// Shared synchronization handle between a background IO worker and the UI popup.
+pub struct JobControl {
+    pub id: u64,
+    pub kind: JobKind,
+    pub paused: AtomicBool,
+    pub cancelled: AtomicBool,
+    conflict: (Mutex<ConflictSlot>, Condvar),
+}
+
+impl JobControl {
+    pub fn new(kind: JobKind) -> Arc<Self> {
+        let ctrl = Arc::new(JobControl {
+            id: NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed),
+            kind,
+            paused: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            conflict: (Mutex::new(ConflictSlot::default()), Condvar::new()),
+        });
+        register(ctrl.clone());
+        ctrl
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Blocks gently while paused (returns `false` if cancelled while paused).
+    pub fn wait_if_paused(&self) -> bool {
+        while self.is_paused() {
+            if self.is_cancelled() {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        !self.is_cancelled()
+    }
+
+    /// Returns the remembered conflict decision if the user selected "Apply to all".
+    pub fn remembered_conflict(&self) -> Option<ConflictChoice> {
+        self.conflict.0.lock().unwrap().remembered
+    }
+
+    /// Blocks the worker until the UI sends a conflict resolution choice (or cancels).
+    pub fn wait_conflict(&self) -> Option<ConflictChoice> {
+        let (m, cv) = &self.conflict;
+        let mut slot = m.lock().unwrap();
+        if let Some(r) = slot.remembered {
+            return Some(r);
+        }
+        slot.pending = true;
+        slot.response = None;
+        while slot.response.is_none() {
+            if self.is_cancelled() {
+                slot.pending = false;
+                return None;
+            }
+            let (s, _) = cv
+                .wait_timeout(slot, std::time::Duration::from_millis(120))
+                .unwrap();
+            slot = s;
+        }
+        slot.pending = false;
+        let (choice, apply_all) = slot.response.take()?;
+        if apply_all {
+            slot.remembered = Some(choice);
+        }
+        Some(choice)
+    }
+
+    /// Called by the UI thread when the user picks Replace / Skip / Keep both.
+    pub fn resolve_conflict(&self, choice: ConflictChoice, apply_all: bool) {
+        let (m, cv) = &self.conflict;
+        let mut slot = m.lock().unwrap();
+        slot.response = Some((choice, apply_all));
+        if apply_all {
+            slot.remembered = Some(choice);
+        }
+        cv.notify_all();
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.paused.store(false, Ordering::Relaxed);
+        self.conflict.1.notify_all();
+    }
+
+    pub fn toggle_pause(&self) -> bool {
+        let prev = self.paused.load(Ordering::Relaxed);
+        let next = !prev;
+        self.paused.store(next, Ordering::Relaxed);
+        next
+    }
+}
+
+fn registry() -> &'static Mutex<Vec<Arc<JobControl>>> {
+    static R: std::sync::OnceLock<Mutex<Vec<Arc<JobControl>>>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+fn register(ctrl: Arc<JobControl>) {
+    registry().lock().unwrap().push(ctrl);
+}
+
+pub fn unregister(id: u64) {
+    registry().lock().unwrap().retain(|c| c.id != id);
+}
+
+pub fn get(id: u64) -> Option<Arc<JobControl>> {
+    registry()
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|c| c.id == id)
+        .cloned()
+}
+
+pub fn has_active_jobs() -> bool {
+    !registry().lock().unwrap().is_empty()
+}
+
+/// Snapshot of a running operation sent from workers to the UI popup.
+#[derive(Clone, Debug)]
+pub struct JobProgress {
+    pub id: u64,
+    pub kind: JobKind,
+    pub title: String,
+    pub current_file: String,
+    pub done_files: usize,
+    pub total_files: usize,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub paused: bool,
+    pub indeterminate: bool,
+}
+
+/// Conflict details sent when a destination file already exists.
+#[derive(Clone, Debug)]
+pub struct JobConflict {
+    pub id: u64,
+    pub file_name: String,
+    #[allow(dead_code)]
+    pub dest_path: PathBuf,
+    pub src_size: u64,
+    pub dst_size: u64,
+}
