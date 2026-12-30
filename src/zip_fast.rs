@@ -1977,7 +1977,10 @@ mod path_safety_tests {
 
     #[test]
     fn plain_nested_names_are_kept() {
-        assert_eq!(safe_rel_path("ok/file.txt"), Some(PathBuf::from(r"ok\file.txt")));
+        assert_eq!(
+            safe_rel_path("ok/file.txt"),
+            Some(PathBuf::from(r"ok\file.txt"))
+        );
         assert_eq!(safe_rel_path("./x"), Some(PathBuf::from("x")));
     }
 

@@ -703,7 +703,11 @@ mod helper_tests {
     #[test]
     fn crc32_matches_reference_value() {
         assert_eq!(crc32(&[b"123456789"]), 0xCBF4_3926);
-        assert_eq!(crc32(&[b"12345", b"6789"]), 0xCBF4_3926, "parts concatenate");
+        assert_eq!(
+            crc32(&[b"12345", b"6789"]),
+            0xCBF4_3926,
+            "parts concatenate"
+        );
     }
 
     #[test]
