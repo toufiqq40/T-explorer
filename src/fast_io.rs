@@ -16,14 +16,42 @@ use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     CopyFileExW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, COPYFILE_FLAGS, COPYPROGRESSROUTINE_PROGRESS, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
-    LPPROGRESS_ROUTINE_CALLBACK_REASON, WIN32_FIND_DATAW,
+    FindNextFileW, MoveFileExW, COPYFILE_FLAGS, COPYPROGRESSROUTINE_PROGRESS,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+    LPPROGRESS_ROUTINE_CALLBACK_REASON, MOVEFILE_REPLACE_EXISTING, WIN32_FIND_DATAW,
 };
 
 use crate::msg::{Msg, Notifier};
 use crate::ops::{self, ConflictChoice, JobConflict, JobControl, JobKind, JobProgress};
 use crate::platform::{from_wide, long_path};
+
+/// Returns true if `src` is the same path as `dst` or an ancestor directory of `dst`.
+/// Uses normalized lowercase Windows comparison with separator boundary checks so `C:\foo`
+/// does NOT match `C:\foobar`.
+fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+        let s = s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string();
+        s.trim_end_matches('\\').to_string()
+    };
+    let s = norm(src);
+    let d = norm(dst);
+    if s.is_empty() || d.is_empty() {
+        return false;
+    }
+    if s == d {
+        return true;
+    }
+    d.strip_prefix(&s)
+        .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+fn is_reparse_point(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+        .unwrap_or(false)
+}
 
 /// Picks a non-colliding copy name (`foo - Copy.txt`, `foo - Copy (2).txt`).
 fn unique_copy_dest(dst_dir: &Path, src: &Path) -> PathBuf {
@@ -48,14 +76,13 @@ fn unique_copy_dest(dst_dir: &Path, src: &Path) -> PathBuf {
     if !c1.exists() {
         return c1;
     }
-    let mut n = 2u32;
-    loop {
+    for n in 2u32..100_000 {
         let cand = dst_dir.join(format!("{stem} - Copy ({n}){ext}"));
         if !cand.exists() {
             return cand;
         }
-        n += 1;
     }
+    dst_dir.join(format!("{stem} - Copy ({}){ext}", std::process::id()))
 }
 
 fn collect_files(root_src: &Path, root_dst: &Path, out: &mut Vec<(PathBuf, PathBuf, u64)>) {
@@ -136,7 +163,7 @@ unsafe extern "system" fn copy_progress_cb(
         let delta = cur - ctx.last_reported;
         ctx.last_reported = cur;
         let done = ctx.done_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
-        let mut last = ctx.last_emit.lock().unwrap();
+        let mut last = ctx.last_emit.lock().unwrap_or_else(|e| e.into_inner());
         if last.elapsed().as_millis() >= 65 {
             *last = Instant::now();
             let elapsed = ctx.started.elapsed().as_secs_f64().max(0.05);
@@ -159,19 +186,19 @@ unsafe extern "system" fn copy_progress_cb(
     COPYPROGRESSROUTINE_PROGRESS(0) // PROGRESS_CONTINUE
 }
 
-fn copy_one_win32(
-    src: &Path,
-    dst: &Path,
-    ctrl: &Arc<JobControl>,
-    done_bytes: &Arc<AtomicU64>,
-    done_files: &Arc<AtomicUsize>,
+struct CopyBatchCtx<'a> {
+    ctrl: &'a Arc<JobControl>,
+    done_bytes: &'a Arc<AtomicU64>,
+    done_files: &'a Arc<AtomicUsize>,
     total_files: usize,
     total_bytes: u64,
-    title: &str,
+    title: &'a str,
     started: Instant,
-    notifier: &Notifier,
-) -> bool {
-    if !ctrl.wait_if_paused() {
+    notifier: &'a Notifier,
+}
+
+fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
+    if !batch.ctrl.wait_if_paused() {
         return false;
     }
     if let Some(p) = dst.parent() {
@@ -182,17 +209,17 @@ fn copy_one_win32(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut ctx = ProgressCtx {
-        ctrl: ctrl.clone(),
-        done_bytes: done_bytes.clone(),
+        ctrl: batch.ctrl.clone(),
+        done_bytes: batch.done_bytes.clone(),
         last_reported: 0,
-        total_bytes,
-        done_files: done_files.clone(),
-        total_files,
-        title: title.to_string(),
+        total_bytes: batch.total_bytes,
+        done_files: batch.done_files.clone(),
+        total_files: batch.total_files,
+        title: batch.title.to_string(),
         file_name,
-        started,
+        started: batch.started,
         last_emit: Mutex::new(Instant::now()),
-        notifier: notifier.clone(),
+        notifier: batch.notifier.clone(),
     };
     let ws = long_path(src);
     let wd = long_path(dst);
@@ -209,22 +236,22 @@ fn copy_one_win32(
         .is_ok()
     };
     if ok {
-        let df = done_files.fetch_add(1, Ordering::Relaxed) + 1;
-        let db = done_bytes.load(Ordering::Relaxed);
-        let elapsed = started.elapsed().as_secs_f64().max(0.05);
+        let df = batch.done_files.fetch_add(1, Ordering::Relaxed) + 1;
+        let db = batch.done_bytes.load(Ordering::Relaxed);
+        let elapsed = batch.started.elapsed().as_secs_f64().max(0.05);
         let speed = (db as f64 / elapsed) as u64;
-        notifier.send(Msg::JobProgress(JobProgress {
-            id: ctrl.id,
-            kind: ctrl.kind,
-            title: title.to_string(),
+        batch.notifier.send(Msg::JobProgress(JobProgress {
+            id: batch.ctrl.id,
+            kind: batch.ctrl.kind,
+            title: batch.title.to_string(),
             current_file: ctx.file_name.clone(),
             done_files: df,
-            total_files,
+            total_files: batch.total_files,
             done_bytes: db,
-            total_bytes,
+            total_bytes: batch.total_bytes,
             speed_bps: speed,
-            paused: ctrl.is_paused(),
-            indeterminate: total_bytes == 0,
+            paused: batch.ctrl.is_paused(),
+            indeterminate: batch.total_bytes == 0,
         }));
     }
     ok
@@ -255,7 +282,6 @@ fn resolve_dest_conflict(
             notifier.send(Msg::JobConflict(JobConflict {
                 id: ctrl.id,
                 file_name,
-                dest_path: dst.clone(),
                 src_size,
                 dst_size,
             }));
@@ -280,7 +306,10 @@ fn copy_pairs_parallel(
         return true;
     }
     let total_files = pairs.len();
-    let total_bytes: u64 = pairs.iter().map(|(_, _, sz)| *sz).sum();
+    let total_bytes: u64 = pairs
+        .iter()
+        .map(|(_, _, sz)| *sz)
+        .fold(0u64, u64::saturating_add);
     let done_bytes = Arc::new(AtomicU64::new(0));
     let done_files = Arc::new(AtomicUsize::new(0));
     let started = Instant::now();
@@ -303,21 +332,19 @@ fn copy_pairs_parallel(
         indeterminate: total_bytes == 0,
     }));
 
+    let batch = CopyBatchCtx {
+        ctrl,
+        done_bytes: &done_bytes,
+        done_files: &done_files,
+        total_files,
+        total_bytes,
+        title,
+        started,
+        notifier,
+    };
+
     if pairs.len() <= 2 {
-        return pairs.iter().all(|(s, d, _)| {
-            copy_one_win32(
-                s,
-                d,
-                ctrl,
-                &done_bytes,
-                &done_files,
-                total_files,
-                total_bytes,
-                title,
-                started,
-                notifier,
-            )
-        });
+        return pairs.iter().all(|(s, d, _)| copy_one_win32(s, d, &batch));
     }
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 6))
@@ -325,31 +352,19 @@ fn copy_pairs_parallel(
         .min(pairs.len());
     let queue = Arc::new(Mutex::new(pairs));
     let ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let batch_ref = &batch;
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let q = queue.clone();
             let ok = ok.clone();
-            let db = done_bytes.clone();
-            let df = done_files.clone();
             scope.spawn(move || loop {
-                if !ctrl.wait_if_paused() {
+                if !batch_ref.ctrl.wait_if_paused() {
                     ok.store(false, Ordering::Relaxed);
                     return;
                 }
-                let job = q.lock().unwrap().pop();
+                let job = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
                 let Some((s, d, _)) = job else { break };
-                if !copy_one_win32(
-                    &s,
-                    &d,
-                    ctrl,
-                    &db,
-                    &df,
-                    total_files,
-                    total_bytes,
-                    title,
-                    started,
-                    notifier,
-                ) {
+                if !copy_one_win32(&s, &d, batch_ref) {
                     ok.store(false, Ordering::Relaxed);
                 }
             });
@@ -400,9 +415,15 @@ pub fn fast_copy(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 }
             };
             if s.is_dir() {
+                if is_same_or_descendant(s, &dst_dir) || is_reparse_point(s) {
+                    continue;
+                }
                 let before = pairs.len();
                 collect_files(s, &target, &mut pairs);
-                let sz: u64 = pairs[before..].iter().map(|(_, _, b)| *b).sum();
+                let sz: u64 = pairs[before..]
+                    .iter()
+                    .map(|(_, _, b)| *b)
+                    .fold(0u64, u64::saturating_add);
                 created_dirs.push((target, sz));
             } else {
                 let sz = std::fs::metadata(s).map(|m| m.len()).unwrap_or(0);
@@ -455,6 +476,10 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 }
                 refresh.push(parent.to_path_buf());
             }
+            let is_dir = s.is_dir();
+            if is_dir && is_same_or_descendant(&s, &dst_dir) {
+                continue;
+            }
             let name = s
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -464,11 +489,25 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 Some(t) => t,
                 None => continue,
             };
-            if target.exists() && !s.is_dir() {
-                let _ = std::fs::remove_file(&target);
-            }
-            // Fast path: atomic same-volume metadata rename (0ms even for huge folders).
-            if std::fs::rename(&s, &target).is_ok() {
+            // Fast path: atomic same-volume metadata rename (never pre-delete target!).
+            let renamed = if std::fs::rename(&s, &target).is_ok() {
+                true
+            } else if !is_dir {
+                // Atomic replace on same volume when destination already exists.
+                let ws = long_path(&s);
+                let wd = long_path(&target);
+                unsafe {
+                    MoveFileExW(
+                        PCWSTR(ws.as_ptr()),
+                        PCWSTR(wd.as_ptr()),
+                        MOVEFILE_REPLACE_EXISTING,
+                    )
+                    .is_ok()
+                }
+            } else {
+                false
+            };
+            if renamed {
                 if target.is_dir() {
                     let cancel_none = std::sync::atomic::AtomicBool::new(false);
                     let sz = crate::fs::calc_folder_size(&target, &cancel_none);
@@ -476,16 +515,23 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 }
                 continue;
             }
+            // Refuse cross-volume copy+delete fallback on a directory reparse point/junction so
+            // we never silently drop its link or touch its target.
+            if is_dir && is_reparse_point(&s) {
+                continue;
+            }
             // Cross-volume fallback: parallel copy + remove source only if all copies succeeded.
             let mut pairs = Vec::new();
-            let is_dir = s.is_dir();
             if is_dir {
                 collect_files(&s, &target, &mut pairs);
             } else {
                 let sz = std::fs::metadata(&s).map(|m| m.len()).unwrap_or(0);
                 pairs.push((s.clone(), target.clone(), sz));
             }
-            let dir_sz: u64 = pairs.iter().map(|(_, _, b)| *b).sum();
+            let dir_sz: u64 = pairs
+                .iter()
+                .map(|(_, _, b)| *b)
+                .fold(0u64, u64::saturating_add);
             if copy_pairs_parallel(pairs, &ctrl, &title, &notifier) && !ctrl.is_cancelled() {
                 if is_dir {
                     computed_sizes.push((target, dir_sz));

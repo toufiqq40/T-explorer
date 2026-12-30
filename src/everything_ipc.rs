@@ -1,7 +1,7 @@
 //! Zero-DLL native Win32 IPC client for voidtools Everything (1.4 and 1.5a).
 //!
 //! Communicates directly with a running Everything instance via `WM_COPYDATA`
-//! (`EVERYTHING_IPC_COPYDATA_QUERY2W` / `EVERYTHING_IPC_COPYDATA_QUERYW`).
+//! (`EVERYTHING_IPC_COPYDATA_QUERY2W`).
 //! Uses a lightweight message-only receiver window on the calling thread so
 //! worker threads can query Everything concurrently without blocking the UI.
 
@@ -30,23 +30,13 @@ const EVERYTHING_WNDCLASS_14: PCWSTR = w!("EVERYTHING_TASKBAR_NOTIFICATION");
 const EVERYTHING_WNDCLASS_15A: PCWSTR = w!("EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)");
 
 // Everything IPC WM_COPYDATA command ids.
-#[allow(dead_code)]
-pub const EVERYTHING_IPC_COPYDATA_QUERYW: usize = 2;
 pub const EVERYTHING_IPC_COPYDATA_QUERY2W: usize = 18;
 
 // Everything IPC Query2 request flags (matching everything_ipc.h).
 pub const EVERYTHING_IPC_QUERY_REQUEST_NAME: u32 = 0x0000_0001;
-#[allow(dead_code)]
-pub const EVERYTHING_IPC_QUERY_REQUEST_PATH: u32 = 0x0000_0002;
 pub const EVERYTHING_IPC_QUERY_REQUEST_FULL_PATH_AND_NAME: u32 = 0x0000_0004;
-#[allow(dead_code)]
-pub const EVERYTHING_IPC_QUERY_REQUEST_EXTENSION: u32 = 0x0000_0008;
 pub const EVERYTHING_IPC_QUERY_REQUEST_SIZE: u32 = 0x0000_0010;
-#[allow(dead_code)]
-pub const EVERYTHING_IPC_QUERY_REQUEST_DATE_CREATED: u32 = 0x0000_0020;
 pub const EVERYTHING_IPC_QUERY_REQUEST_DATE_MODIFIED: u32 = 0x0000_0040;
-#[allow(dead_code)]
-pub const EVERYTHING_IPC_QUERY_REQUEST_DATE_ACCESSED: u32 = 0x0000_0080;
 pub const EVERYTHING_IPC_QUERY_REQUEST_ATTRIBUTES: u32 = 0x0000_0100;
 
 // Everything IPC item flags.
@@ -63,6 +53,7 @@ const REPLY_WAIT_MS: u32 = 2000;
 const HEADER_SIZE_QUERY2: usize = 28; // 7 * u32
 const HEADER_SIZE_LIST2: usize = 20; // 5 * u32
 const ITEM2_SIZE: usize = 8; // 2 * u32
+const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
 static REGISTER_ONCE: Once = Once::new();
 static NEXT_REPLY_ID: AtomicU32 = AtomicU32::new(0x4556_0001);
@@ -103,17 +94,19 @@ unsafe extern "system" fn reply_wndproc(
             let matched = REPLY_BUF.with(|cell| {
                 let mut buf = cell.borrow_mut();
                 if buf.expected_id != 0 && cds.dwData == buf.expected_id as usize {
-                    if !cds.lpData.is_null() && cds.cbData > 0 {
-                        let slice = std::slice::from_raw_parts(
-                            cds.lpData as *const u8,
-                            cds.cbData as usize,
-                        );
+                    let cb = cds.cbData as usize;
+                    if !cds.lpData.is_null() && cb > 0 && cb <= MAX_REPLY_BYTES {
+                        let slice = std::slice::from_raw_parts(cds.lpData as *const u8, cb);
                         buf.data.clear();
                         buf.data.extend_from_slice(slice);
+                        buf.received = true;
+                    } else if cb == 0 {
+                        buf.data.clear();
+                        buf.received = true;
                     } else {
+                        // Oversized/invalid reply payload: refuse to copy into RAM.
                         buf.data.clear();
                     }
-                    buf.received = true;
                     true
                 } else {
                     false
@@ -199,7 +192,10 @@ fn send_query2(
         });
 
         let q_wide = wide(query);
-        let mut payload = Vec::with_capacity(HEADER_SIZE_QUERY2 + q_wide.len() * 2);
+        let q_bytes = q_wide.len().checked_mul(2)?;
+        let total_len = HEADER_SIZE_QUERY2.checked_add(q_bytes)?;
+        let cb_data = u32::try_from(total_len).ok()?;
+        let mut payload = Vec::with_capacity(total_len);
         let header = EverythingIpcQuery2 {
             reply_hwnd: reply_hwnd.0 as usize as u32,
             reply_copydata_message: reply_id,
@@ -214,12 +210,12 @@ fn send_query2(
             HEADER_SIZE_QUERY2,
         );
         payload.extend_from_slice(header_bytes);
-        let str_bytes = std::slice::from_raw_parts(q_wide.as_ptr() as *const u8, q_wide.len() * 2);
+        let str_bytes = std::slice::from_raw_parts(q_wide.as_ptr() as *const u8, q_bytes);
         payload.extend_from_slice(str_bytes);
 
         let cds = COPYDATASTRUCT {
             dwData: EVERYTHING_IPC_COPYDATA_QUERY2W,
-            cbData: payload.len() as u32,
+            cbData: cb_data,
             lpData: payload.as_mut_ptr() as *mut _,
         };
 
@@ -302,9 +298,11 @@ fn read_wstr(buf: &[u8], off: &mut usize) -> Option<String> {
     let slice = buf.get(*off..end)?;
     *off = end;
     let units: Vec<u16> = slice
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .take(len)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     Some(from_wide(&units))
 }
@@ -350,7 +348,7 @@ fn parse_list2(buf: &[u8]) -> Option<Vec<ParsedItem>> {
         } else {
             String::new()
         };
-        if req & EVERYTHING_IPC_QUERY_REQUEST_PATH != 0 {
+        if req & 0x0000_0002 != 0 {
             let _ = read_wstr(buf, &mut d)?;
         }
         let full_path = if req & EVERYTHING_IPC_QUERY_REQUEST_FULL_PATH_AND_NAME != 0 {
@@ -358,7 +356,7 @@ fn parse_list2(buf: &[u8]) -> Option<Vec<ParsedItem>> {
         } else {
             String::new()
         };
-        if req & EVERYTHING_IPC_QUERY_REQUEST_EXTENSION != 0 {
+        if req & 0x0000_0008 != 0 {
             let _ = read_wstr(buf, &mut d)?;
         }
         let (size, size_known) = if req & EVERYTHING_IPC_QUERY_REQUEST_SIZE != 0 {
@@ -372,7 +370,7 @@ fn parse_list2(buf: &[u8]) -> Option<Vec<ParsedItem>> {
         } else {
             (0, false)
         };
-        if req & EVERYTHING_IPC_QUERY_REQUEST_DATE_CREATED != 0 {
+        if req & 0x0000_0020 != 0 {
             let _ = read_u64(buf, &mut d)?;
         }
         let modified = if req & EVERYTHING_IPC_QUERY_REQUEST_DATE_MODIFIED != 0 {
@@ -381,7 +379,7 @@ fn parse_list2(buf: &[u8]) -> Option<Vec<ParsedItem>> {
         } else {
             0
         };
-        if req & EVERYTHING_IPC_QUERY_REQUEST_DATE_ACCESSED != 0 {
+        if req & 0x0000_0080 != 0 {
             let _ = read_u64(buf, &mut d)?;
         }
         let attrs = if req & EVERYTHING_IPC_QUERY_REQUEST_ATTRIBUTES != 0 {

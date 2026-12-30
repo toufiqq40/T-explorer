@@ -106,18 +106,23 @@ impl Config {
             },
             nav_width: m
                 .get("nav_width")
-                .and_then(|v| v.parse().ok())
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(120.0, 600.0))
                 .unwrap_or(d.nav_width),
             show_preview: b(&m, "preview_pane", d.show_preview),
             index_drives: b(&m, "index_drives", d.index_drives),
             search_system_files: b(&m, "search_system_files", d.search_system_files),
             preview_width: m
                 .get("preview_width")
-                .and_then(|v| v.parse().ok())
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(180.0, 900.0))
                 .unwrap_or(d.preview_width),
             gallery_thumb_size: m
                 .get("gallery_thumb_size")
                 .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
                 .map(|v| v.clamp(80.0, 320.0))
                 .unwrap_or(d.gallery_thumb_size),
             search_all_drives: b(&m, "search_all_drives", d.search_all_drives),
@@ -126,6 +131,7 @@ impl Config {
             ui_scale: m
                 .get("ui_scale")
                 .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
                 .map(|v| v.clamp(0.8, 1.75))
                 .unwrap_or(d.ui_scale),
             clipboard_clear_on_reboot: b(&m, "clipboard_clear_on_reboot", d.clipboard_clear_on_reboot),
@@ -200,10 +206,21 @@ impl Config {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        // Write-then-rename so a crash never leaves a half-written config.
+        // Write, fsync, and rename so a crash/power loss never leaves a corrupt config.
         let tmp = p.with_extension("ini.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if write_ok.is_ok() {
+            if std::fs::rename(&tmp, &p).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

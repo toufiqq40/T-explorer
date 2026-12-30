@@ -15,7 +15,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::{
-    SHGetKnownFolderPath, StrFormatByteSizeEx, StrFormatKBSizeW, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath, StrFormatByteSizeEx, KF_FLAG_DEFAULT,
     SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT,
 };
 
@@ -37,7 +37,7 @@ pub fn path_from_wide(buf: &[u16]) -> PathBuf {
 /// Path usable with Win32 file APIs beyond MAX_PATH.
 pub fn long_path(p: &Path) -> Vec<u16> {
     let s = p.as_os_str();
-    if s.len() < 240 {
+    if s.len() < 240 || !p.is_absolute() {
         return wide(s);
     }
     let text = p.to_string_lossy();
@@ -136,16 +136,6 @@ pub fn format_date(ft: u64) -> String {
         GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&local), PCWSTR::null(), Some(&mut t));
         format!("{} {}", from_wide(&d), from_wide(&t))
     }
-}
-
-/// "1,234 KB" as in Explorer's Size column.
-#[allow(dead_code)]
-pub fn format_kb(size: u64) -> String {
-    let mut buf = [0u16; 64];
-    unsafe {
-        let _ = StrFormatKBSizeW(size as i64, &mut buf);
-    }
-    from_wide(&buf)
 }
 
 /// "2.34 MB" as in the status bar and properties.
@@ -257,16 +247,21 @@ pub fn get_clipboard_text() -> Option<String> {
         OpenClipboard(Some(main_hwnd())).ok()?;
         let r = (|| {
             let h = GetClipboardData(CF_UNICODETEXT).ok()?;
-            let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            let hg = HGLOBAL(h.0);
+            let max_u16s = GlobalSize(hg) / 2;
+            if max_u16s == 0 {
+                return None;
+            }
+            let p = GlobalLock(hg) as *const u16;
             if p.is_null() {
                 return None;
             }
-            let mut n = 0;
-            while *p.add(n) != 0 {
+            let mut n = 0usize;
+            while n < max_u16s && *p.add(n) != 0 {
                 n += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-            let _ = GlobalUnlock(HGLOBAL(h.0));
+            let _ = GlobalUnlock(hg);
             Some(s)
         })();
         let _ = CloseClipboard();

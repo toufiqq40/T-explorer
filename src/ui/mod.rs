@@ -345,6 +345,17 @@ pub enum Effect {
     TrashEmpty,
     SetClipboard { paths: Vec<PathBuf>, cut: bool },
     Paste(PathBuf),
+    ShellNewFolder(String),
+    ShellRename {
+        item: String,
+        parent: String,
+        new_name: String,
+    },
+    ShellDelete {
+        paths: Vec<PathBuf>,
+        parent: String,
+    },
+    ShellPaste(String),
     Drag(Vec<PathBuf>),
     Timer { id: usize, ms: u32 },
     KillTimer(usize),
@@ -369,8 +380,6 @@ pub const TIMER_CARET: usize = 1;
 pub const TIMER_REFRESH: usize = 2;
 pub const TIMER_LOADING: usize = 3;
 pub const TIMER_SEARCH: usize = 4;
-#[allow(dead_code)]
-pub const TIMER_TOOLTIP: usize = 5;
 pub const TIMER_PREVIEW: usize = 6;
 pub const TIMER_RENAME_CLICK: usize = 7;
 
@@ -418,6 +427,8 @@ pub struct App {
     pub cut: HashSet<PathBuf>,
     /// Tracks files Cut from inside a ZIP so they are safely removed only after Paste completes.
     pub cut_zip_pending: Option<(PathBuf, Vec<String>)>,
+    /// Tracks whether the last Cut came from a virtual shell device (fallback when MTP ignores DropEffect).
+    pub cut_shell_pending: bool,
     pub drop_target: Option<PathBuf>,
     pub typeahead: (String, Instant),
     pub dirty: bool,
@@ -489,6 +500,7 @@ impl App {
             pool,
             cut: HashSet::new(),
             cut_zip_pending: None,
+            cut_shell_pending: false,
             drop_target: None,
             typeahead: (String::new(), Instant::now()),
             dirty: true,
@@ -643,7 +655,7 @@ impl App {
 
     pub fn new_tab(&mut self, loc: Location) {
         let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1).max(1);
         let tab = Tab::new(id);
         let at = if self.tabs.is_empty() {
             0
@@ -653,6 +665,9 @@ impl App {
         self.tabs.insert(at, tab);
         self.active = at;
         self.end_editing();
+        if self.rename_pending_pos.take().is_some() {
+            self.effects.push(Effect::KillTimer(TIMER_RENAME_CLICK));
+        }
         self.load(at, loc, false);
         self.sync_title();
     }
@@ -665,12 +680,27 @@ impl App {
             self.effects.push(Effect::CloseWindow);
             return;
         }
+        let closing_active = i == self.active;
         let tab = self.tabs.remove(i);
         tab.close();
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
         self.end_editing();
+        if closing_active {
+            if self.rename_pending_pos.take().is_some() {
+                self.effects.push(Effect::KillTimer(TIMER_RENAME_CLICK));
+            }
+            if self.lightbox.open {
+                self.lightbox.open = false;
+                self.lightbox.gen += 1;
+                self.lightbox.loading = false;
+                self.lightbox.path = None;
+                self.lightbox.image = None;
+            }
+            self.ctx_menu = None;
+            self.confirm_ext = None;
+        }
         self.release_thumbnails();
         self.sync_title();
         self.request_thumbnails();
@@ -680,6 +710,11 @@ impl App {
     pub fn activate_tab(&mut self, i: usize) {
         if i < self.tabs.len() && i != self.active {
             self.end_editing();
+            if self.rename_pending_pos.take().is_some() {
+                self.effects.push(Effect::KillTimer(TIMER_RENAME_CLICK));
+            }
+            self.ctx_menu = None;
+            self.confirm_ext = None;
             self.active = i;
             self.sync_title();
             self.request_thumbnails();
@@ -709,7 +744,7 @@ impl App {
         }
     }
 
-    /// Drops decoded thumbnails no tab references any more.
+    /// Drops decoded thumbnails no tab (or preview) references any more.
     pub fn release_thumbnails(&mut self) {
         let mut keep = HashSet::new();
         for t in &self.tabs {
@@ -723,6 +758,11 @@ impl App {
             keep.insert(id);
         }
         self.images.retain_thumbs(|id| keep.contains(&id));
+        if !self.lightbox.open && self.lightbox.alpha <= 0.008 {
+            if let Some(k) = self.lightbox.image.take() {
+                self.images.remove(&k);
+            }
+        }
     }
 
     pub fn icon_key(&self, index: i32, dip: f32) -> ImageKey {

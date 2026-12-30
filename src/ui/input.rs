@@ -220,7 +220,7 @@ fn cached_app_icon(path: &Path) -> Option<crate::scene::ImageKey> {
     static CACHE: OnceLock<Mutex<HashMap<String, i32>>> = OnceLock::new();
     let key = crate::platform::folder_key(path);
     let idx = {
-        let mut g = CACHE.get_or_init(Default::default).lock().unwrap();
+        let mut g = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&i) = g.get(&key) {
             i
         } else {
@@ -321,7 +321,7 @@ impl App {
     fn on_move(&mut self, x: f32, y: f32, m: &dyn Measure) {
         self.mouse = (x, y);
         self.hover = self.hit_test(x, y);
-        if let Some(ref mut cm) = self.ctx_menu {
+        if let Some(cm) = self.ctx_menu.as_mut() {
             match self.hover {
                 Hit::CtxItem(i) => {
                     cm.hover = Some(i);
@@ -351,7 +351,11 @@ impl App {
                     let paths = self.tab().selected_paths();
                     self.drag = Drag::None;
                     self.capture(false);
-                    if !paths.is_empty() && self.tab().loc != Location::ThisPc {
+                    if !paths.is_empty()
+                        && self.tab().loc != Location::ThisPc
+                        && self.tab().loc != Location::RecycleBin
+                        && !matches!(self.tab().loc, Location::Shell(_) | Location::Zip { .. })
+                    {
                         self.effects.push(Effect::Drag(paths));
                     }
                 }
@@ -465,9 +469,13 @@ impl App {
         let t = self.tab_mut();
         t.sel.clone_from(&base);
         for pos in hits {
-            let i = t.order[pos] as usize;
-            t.sel[i] = !base[i];
-            t.focus = Some(pos);
+            if let Some(&idx) = t.order.get(pos) {
+                let i = idx as usize;
+                if i < t.sel.len() && i < base.len() {
+                    t.sel[i] = !base[i];
+                    t.focus = Some(pos);
+                }
+            }
         }
     }
 
@@ -515,8 +523,10 @@ impl App {
                         }
                     }
                     Hit::Nav(i) => {
-                        let loc = self.nav.rows[i].loc.clone();
-                        self.new_tab(loc);
+                        if let Some(row) = self.nav.rows.get(i) {
+                            let loc = row.loc.clone();
+                            self.new_tab(loc);
+                        }
                     }
                     _ => {}
                 }
@@ -539,7 +549,11 @@ impl App {
             Button::Left => {}
         }
         match hit {
-            Hit::Tab(i) => self.activate_tab(i),
+            Hit::Tab(i) => {
+                if i < self.tabs.len() {
+                    self.activate_tab(i);
+                }
+            }
             Hit::Address => {
                 self.focus = Focus::Address;
                 if self.address.is_none() {
@@ -591,8 +605,7 @@ impl App {
             Hit::HeaderEdge(i) => {
                 if double {
                     self.autofit_column(i, m);
-                } else {
-                    let w = self.tab().view.cols[i].1;
+                } else if let Some(&(_, w)) = self.tab().view.cols.get(i) {
                     self.drag = Drag::Column { col: i, x, w };
                     self.capture(true);
                 }
@@ -644,6 +657,9 @@ impl App {
             }
             Hit::Item(pos) => {
                 self.focus = Focus::Items;
+                if self.tab().order.get(pos).is_none() {
+                    return;
+                }
                 if double && !mods.ctrl && !mods.shift {
                     self.tab_mut().select_only(pos);
                     self.open_selection(mods);
@@ -732,15 +748,28 @@ impl App {
                     }
                 }
                 Hit::Nav(i) => {
-                    if let Location::Folder(p) = &self.nav.rows[i].loc {
-                        if mods.shift {
-                            self.effects.push(Effect::ItemMenu { paths: vec![p.clone()], x, y, extended: true });
-                        } else {
-                            self.open_item_ctx_menu(vec![p.clone()], x, y);
+                    if let Some(row) = self.nav.rows.get(i) {
+                        match &row.loc {
+                            Location::Folder(p) => {
+                                if mods.shift {
+                                    self.effects.push(Effect::ItemMenu { paths: vec![p.clone()], x, y, extended: true });
+                                } else {
+                                    self.open_item_ctx_menu(vec![p.clone()], x, y);
+                                }
+                            }
+                            Location::Shell(s) => {
+                                self.effects.push(Effect::ItemMenu {
+                                    paths: vec![PathBuf::from(s)],
+                                    x,
+                                    y,
+                                    extended: mods.shift,
+                                });
+                            }
+                            _ => {}
                         }
                     }
                 }
-                Hit::Tab(i) => {
+                Hit::Tab(i) if i < self.tabs.len() => {
                     let items = vec![
                         item(M_TAB_DUP, "Duplicate tab", false, true),
                         sep(),
@@ -762,17 +791,20 @@ impl App {
         }
         match drag {
             Drag::Pending { pos, select_on_up: true, .. } => {
-                let was_single = self.tab().selection_count() == 1 && self.tab().is_selected(pos);
-                self.tab_mut().select_only(pos);
-                // Slow single-click on an already-selected item starts inline rename (like Explorer).
-                let can_rename = self.tab().loc.base().is_some()
-                    || matches!(self.tab().loc, Location::Gallery | Location::Search { .. });
-                if was_single && can_rename {
-                    self.rename_pending_pos = Some(pos);
-                    self.effects.push(Effect::Timer {
-                        id: super::TIMER_RENAME_CLICK,
-                        ms: 520,
-                    });
+                if self.tab().order.get(pos).is_some() {
+                    let was_single = self.tab().selection_count() == 1 && self.tab().is_selected(pos);
+                    self.tab_mut().select_only(pos);
+                    // Slow single-click on an already-selected item starts inline rename (like Explorer).
+                    let can_rename = (self.tab().loc.base().is_some()
+                        || matches!(self.tab().loc, Location::Gallery | Location::Search { .. }))
+                        && !self.tab().selection_has_drive();
+                    if was_single && can_rename {
+                        self.rename_pending_pos = Some(pos);
+                        self.effects.push(Effect::Timer {
+                            id: super::TIMER_RENAME_CLICK,
+                            ms: 520,
+                        });
+                    }
                 }
             }
             Drag::Button(h) if h == hit => self.click(h, x, y, mods),
@@ -1116,17 +1148,20 @@ impl App {
             }
             Hit::Command(c) => self.command(c, x, y, mods),
             Hit::Nav(i) => {
-                let loc = self.nav.rows[i].loc.clone();
-                if mods.ctrl {
-                    self.new_tab(loc);
-                } else {
-                    self.navigate(loc);
+                if let Some(row) = self.nav.rows.get(i) {
+                    let loc = row.loc.clone();
+                    if mods.ctrl {
+                        self.new_tab(loc);
+                    } else {
+                        self.navigate(loc);
+                    }
                 }
             }
             Hit::NavExpand(i) => self.nav.toggle(i),
             Hit::Header(i) => {
-                let col = self.tab().view.cols[i].0;
-                self.set_sort(col, None);
+                if let Some(&(col, _)) = self.tab().view.cols.get(i) {
+                    self.set_sort(col, None);
+                }
             }
             Hit::StatusDetails => self.set_view_mode(ViewMode::Details),
             Hit::StatusTiles => self.set_view_mode(ViewMode::Large),
@@ -1138,6 +1173,18 @@ impl App {
         // Subfolders of this crumb (drives for This PC).
         let dirs: Vec<(PathBuf, String)> = match loc {
             Location::ThisPc => crate::fs::list_this_pc().into_iter().map(|e| (e.path, e.name)).collect(),
+            Location::Shell(parsing) => {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let mut v: Vec<_> = crate::shell::list_shell_folder(parsing, &cancel)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| e.is_dir && (!e.hidden() || self.cfg.show_hidden))
+                    .map(|e| (e.path, e.name))
+                    .collect();
+                v.sort_by(|a, b| crate::fs::cmp_names(&a.1, &b.1));
+                v.truncate(300);
+                v
+            }
             Location::Folder(p) => {
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 let mut v: Vec<_> = crate::fs::list_dir(p, &cancel)
@@ -1170,7 +1217,11 @@ impl App {
         let (mx, my) = anchor.map(|r| (r.l, r.b + 2.0)).unwrap_or((x, y));
         match c {
             Cmd::New => {
-                let items = vec![item(M_NEW_FOLDER, "Folder", false, true), item(M_NEW_TEXT, "Text Document", false, true)];
+                let is_shell = matches!(self.tab().loc, Location::Shell(_));
+                let mut items = vec![item(M_NEW_FOLDER, "Folder", false, true)];
+                if !is_shell {
+                    items.push(item(M_NEW_TEXT, "Text Document", false, true));
+                }
                 self.effects.push(Effect::Menu { kind: MenuKind::New, x: mx, y: my, items });
             }
             Cmd::Cut => self.copy_selection(true),
@@ -1382,9 +1433,17 @@ impl App {
     /// A menu choice (ids from our own menus; background/item menus pass ids minus OWN_BASE).
     pub fn menu_chosen(&mut self, kind: Option<MenuKind>, id: u32) {
         if let Some(MenuKind::Crumb(paths)) = &kind {
-            if let Some(p) = paths.get((id - M_CRUMB) as usize) {
-                let loc = if p.as_os_str() == "::thispc" { Location::ThisPc } else { Location::Folder(p.clone()) };
-                self.navigate(loc);
+            if let Some(idx) = id.checked_sub(M_CRUMB) {
+                if let Some(p) = paths.get(idx as usize) {
+                    let loc = if p.as_os_str() == "::thispc" {
+                        Location::ThisPc
+                    } else if crate::shell::is_shell_path(p) {
+                        Location::Shell(p.to_string_lossy().into_owned())
+                    } else {
+                        Location::Folder(p.clone())
+                    };
+                    self.navigate(loc);
+                }
             }
             return;
         }
@@ -1394,6 +1453,9 @@ impl App {
             return;
         }
         if let Some(MenuKind::TabMenu(i)) = kind {
+            if i >= self.tabs.len() {
+                return;
+            }
             match id {
                 M_TAB_CLOSE => self.close_tab(i),
                 M_TAB_OTHERS => {
@@ -1610,15 +1672,13 @@ impl App {
                 }
                 VK_RIGHT => {
                     if let Some(cm) = self.ctx_menu.as_mut() {
-                        if let Some(hi) = cm.hover {
-                            if let Some(it) = cm.items.get(hi) {
-                                if it.enabled && !it.sub.is_empty() {
-                                    cm.open_sub = Some(hi);
-                                    cm.sub_hover = it
-                                        .sub
-                                        .iter()
-                                        .position(|e| !e.sep && e.enabled);
-                                }
+                        if let Some(it) = cm.hover.and_then(|hi| cm.items.get(hi)) {
+                            if it.enabled && !it.sub.is_empty() {
+                                cm.open_sub = cm.hover;
+                                cm.sub_hover = it
+                                    .sub
+                                    .iter()
+                                    .position(|e| !e.sep && e.enabled);
                             }
                         }
                     }
@@ -1654,7 +1714,7 @@ impl App {
                                             valid[(idx + valid.len() - 1) % valid.len()]
                                         }
                                         (None, true) => valid[0],
-                                        (None, false) => *valid.last().unwrap(),
+                                        (None, false) => valid[valid.len() - 1],
                                     };
                                     cm.sub_hover = Some(next);
                                 }
@@ -1676,7 +1736,7 @@ impl App {
                                 (Some(idx), true) => valid[(idx + 1) % valid.len()],
                                 (Some(idx), false) => valid[(idx + valid.len() - 1) % valid.len()],
                                 (None, true) => valid[0],
-                                (None, false) => *valid.last().unwrap(),
+                                (None, false) => valid[valid.len() - 1],
                             };
                             cm.hover = Some(next);
                         }
@@ -1731,8 +1791,11 @@ impl App {
             (0x57, true, false, false) => return self.close_tab(self.active),    // Ctrl+W
             (VK_TAB, true, shift, false) => {
                 let n = self.tabs.len();
-                let i = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
-                return self.activate_tab(i);
+                if n > 0 {
+                    let i = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
+                    self.activate_tab(i);
+                }
+                return;
             }
             (VK_LEFT, false, false, true) => return self.go_back(),
             (VK_RIGHT, false, false, true) => return self.go_forward(),
@@ -1757,11 +1820,9 @@ impl App {
                 return self.effects.push(Effect::NewWindow(self.tab().loc.folder().map(Path::to_path_buf)));
             }
             (0x4E, true, true, false) => return self.new_folder(), // Ctrl+Shift+N
-            (VK_F5, false, false, false) | (0x52, true, false, false) => {
-                if self.focus != Focus::Rename {
-                    self.nav.refresh_drives();
-                    return self.refresh();
-                }
+            (0x52, true, false, false) | (VK_F5, false, false, false) if self.focus != Focus::Rename => {
+                self.nav.refresh_drives();
+                return self.refresh();
             }
             _ => {}
         }
@@ -1838,7 +1899,7 @@ impl App {
             }
             _ => {}
         }
-        let _ = VK_HOME;
+        let _ = (VK_HOME, TIMER_LOADING);
     }
 
     fn on_char(&mut self, c: char) {
@@ -1905,6 +1966,7 @@ impl App {
             }
             Location::Zip { path, prefix } => format!("{}\\{prefix}", path.display()),
             Location::ThisPc => "This PC".into(),
+            Location::Shell(p) => crate::shell::shell_display_name(p),
             Location::Folder(p) => p.to_string_lossy().into_owned(),
             Location::Search { root, .. } => root.to_string_lossy().into_owned(),
         }
@@ -1939,6 +2001,9 @@ impl App {
         if text.eq_ignore_ascii_case("this pc") || text.eq_ignore_ascii_case("computer") {
             return self.navigate(Location::ThisPc);
         }
+        if text.starts_with("::") {
+            return self.navigate(Location::Shell(text.to_string()));
+        }
         let expanded = expand_env(text);
         let mut p = PathBuf::from(&expanded);
         if p.is_relative() {
@@ -1972,8 +2037,8 @@ impl App {
             match &self.tab().loc {
                 Location::Folder(p) => p.clone(),
                 Location::Search { root, .. } => root.clone(),
-                // From This PC or Gallery, search every indexed drive.
-                Location::ThisPc | Location::Gallery | Location::RecycleBin => PathBuf::new(),
+                // From This PC, Gallery, Recycle Bin, or portable device, search every indexed drive.
+                Location::ThisPc | Location::Gallery | Location::RecycleBin | Location::Shell(_) => PathBuf::new(),
                 Location::Zip { path, .. } => path.parent().map(Path::to_path_buf).unwrap_or_default(),
             }
         };
@@ -2070,7 +2135,10 @@ impl App {
             super::TIMER_RENAME_CLICK => {
                 self.effects.push(Effect::KillTimer(super::TIMER_RENAME_CLICK));
                 if let Some(pos) = self.rename_pending_pos.take() {
-                    if self.tab().selection_count() == 1 && self.tab().is_selected(pos) {
+                    if self.tab().order.get(pos).is_some()
+                        && self.tab().selection_count() == 1
+                        && self.tab().is_selected(pos)
+                    {
                         self.begin_rename();
                     }
                 }
@@ -2089,17 +2157,19 @@ impl App {
     pub fn open_selection(&mut self, mods: Mods) {
         // Browsing inside a ZIP archive.
         if let Location::Zip { path: zip_path, prefix } = self.tab().loc.clone() {
-            let entries: Vec<(String, bool)> = self
+            let first = self
                 .tab()
                 .order
                 .iter()
-                .filter(|&&i| self.tab().sel[i as usize])
-                .map(|&i| {
-                    let e = &self.tab().entries[i as usize];
-                    (e.name.clone(), e.is_dir)
-                })
-                .collect();
-            for (name, is_dir) in entries {
+                .find_map(|&i| {
+                    let idx = i as usize;
+                    if !self.tab().sel.get(idx).copied().unwrap_or(false) {
+                        return None;
+                    }
+                    let e = self.tab().entries.get(idx)?;
+                    Some((e.name.clone(), e.is_dir))
+                });
+            if let Some((name, is_dir)) = first {
                 let inner = if prefix.is_empty() {
                     name
                 } else {
@@ -2107,16 +2177,15 @@ impl App {
                 };
                 if is_dir {
                     self.navigate(Location::Zip {
-                        path: zip_path.clone(),
+                        path: zip_path,
                         prefix: inner,
                     });
                 } else {
                     self.effects.push(Effect::OpenZipFile {
-                        zip: zip_path.clone(),
+                        zip: zip_path,
                         inner,
                     });
                 }
-                break;
             }
             return;
         }
@@ -2124,16 +2193,19 @@ impl App {
         let entries: Vec<(PathBuf, bool, String)> = t
             .order
             .iter()
-            .filter(|&&i| t.sel[i as usize])
-            .map(|&i| {
-                let e = &t.entries[i as usize];
-                (e.path.clone(), e.is_dir, e.ext.clone())
+            .filter_map(|&i| {
+                let idx = i as usize;
+                if !t.sel.get(idx).copied().unwrap_or(false) {
+                    return None;
+                }
+                let e = t.entries.get(idx)?;
+                Some((e.path.clone(), e.is_dir, e.ext.clone()))
             })
             .collect();
         let mut navigated = false;
         for (path, is_dir, ext) in entries {
             // Fast zero-extraction ZIP browsing!
-            if !is_dir && ext == ".zip" {
+            if !is_dir && ext == ".zip" && !crate::shell::is_shell_path(&path) {
                 let loc = Location::Zip {
                     path,
                     prefix: String::new(),
@@ -2143,6 +2215,20 @@ impl App {
                     self.navigate(loc);
                 } else {
                     self.new_tab(loc);
+                }
+                continue;
+            }
+            if crate::shell::is_shell_path(&path) {
+                if is_dir {
+                    let loc = Location::Shell(path.to_string_lossy().into_owned());
+                    if !navigated && !mods.ctrl {
+                        navigated = true;
+                        self.navigate(loc);
+                    } else {
+                        self.new_tab(loc);
+                    }
+                } else {
+                    self.effects.push(Effect::Open(path));
                 }
                 continue;
             }
@@ -2172,8 +2258,9 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, &i)| {
-                let e = &t.entries[i as usize];
-                !e.is_dir && crate::fs::is_image_ext(&e.ext)
+                t.entries
+                    .get(i as usize)
+                    .is_some_and(|e| !e.is_dir && crate::fs::is_image_ext(&e.ext))
             })
             .map(|(pos, _)| pos)
             .collect()
@@ -2219,15 +2306,20 @@ impl App {
         let notifier = self.notifier.clone();
         let path = e.path;
         std::thread::spawn(move || {
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
+            let hr = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
                     None,
                     windows::Win32::System::Com::COINIT_MULTITHREADED,
-                );
-            }
+                )
+            };
             let bmp = crate::thumbs::decode_file(&path, max_w, max_h)
                 .or_else(|| crate::thumbs::extract_any(&path, max_w.max(max_h).min(2048)));
             let dims = bmp.as_ref().map(|b| (b.w, b.h));
+            if hr.is_ok() {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
             notifier.send(crate::msg::Msg::LightboxImage { gen, bmp, dims });
         });
         self.invalidate();
@@ -2280,6 +2372,15 @@ impl App {
     // ---- Modern Windows 11 OLED context menu builder & dispatcher -----------------------------
 
     fn open_item_ctx_menu(&mut self, paths: Vec<PathBuf>, x: f32, y: f32) {
+        if paths.iter().any(|p| crate::shell::is_shell_path(p)) {
+            self.effects.push(Effect::ItemMenu {
+                paths,
+                x,
+                y,
+                extended: false,
+            });
+            return;
+        }
         use super::paint::glyph;
         use super::{ContextMenuState, CtxEntry};
         let row = |id: u32, g: char, label: &str, sc: &'static str, enabled: bool, danger: bool| {
@@ -2334,18 +2435,21 @@ impl App {
         };
         let one = paths.len() == 1;
         let all_dirs = paths.iter().all(|p| p.is_dir());
-        let first_ext = paths[0]
+        let Some(p_first) = paths.first() else {
+            return;
+        };
+        let first_ext = p_first
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         let stem = if one {
-            paths[0]
+            p_first
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Archive".into())
         } else {
-            paths[0]
+            p_first
                 .parent()
                 .and_then(|p| p.file_name())
                 .map(|s| s.to_string_lossy().into_owned())
@@ -2570,7 +2674,9 @@ impl App {
             sub: Vec::new(),
         };
         let has_folder = self.tab().loc.folder().is_some();
-        let can_paste = has_folder && crate::shell::clipboard_has_files();
+        let shell_writable = self.tab().shell_writable();
+        let can_write = has_folder || shell_writable;
+        let can_paste = can_write && crate::shell::clipboard_has_any_items();
         let cur_mode = self.tab().view.mode;
         let cur_sort = self.tab().view.sort;
         let cur_asc = self.tab().view.asc;
@@ -2594,10 +2700,12 @@ impl App {
             row(M_CTX_SORT_DESC, if !cur_asc { '\u{E73E}' } else { ' ' }, "Descending", "", true),
         ];
 
-        let new_sub = vec![
-            row(M_CTX_NEW_FOLDER, '\u{E8F4}', "Folder", "Ctrl+Shift+N", has_folder),
-            row(M_CTX_NEW_TEXT, '\u{E8A5}', "Text Document", "", has_folder),
+        let mut new_sub = vec![
+            row(M_CTX_NEW_FOLDER, '\u{E8F4}', "Folder", "Ctrl+Shift+N", can_write),
         ];
+        if has_folder {
+            new_sub.push(row(M_CTX_NEW_TEXT, '\u{E8A5}', "Text Document", "", true));
+        }
 
         let items = vec![
             row_sub('\u{F0E2}', "View", view_sub),
@@ -2612,7 +2720,7 @@ impl App {
             row(M_CTX_TERMINAL, '\u{E756}', "Open in Terminal", "", has_folder),
             row(M_CTX_SETTINGS, glyph::SETTINGS, "Settings", "Ctrl+,", true),
             srow(),
-            row(M_CTX_PROPS, glyph::PROPERTIES, "Properties", "Alt+Enter", has_folder),
+            row(M_CTX_PROPS, glyph::PROPERTIES, "Properties", "Alt+Enter", can_write),
             row(M_CTX_MORE_CLASSIC, glyph::MORE, "Show more options", "Shift+F10", has_folder),
         ];
         self.ctx_menu = Some(ContextMenuState {
@@ -2977,11 +3085,12 @@ impl App {
     pub fn begin_rename(&mut self) {
         let t = self.tab();
         let can_rename_loc = t.loc.base().is_some()
+            || t.shell_writable()
             || matches!(
                 t.loc,
                 Location::Gallery | Location::Search { .. } | Location::Zip { .. }
             );
-        if !can_rename_loc {
+        if !can_rename_loc || t.selection_has_drive() {
             return;
         }
         let sel = t.selected();
@@ -3016,9 +3125,13 @@ impl App {
         let Some(e) = self.tab().entry_at(pos).cloned() else {
             return;
         };
-        let mut new = f.text.trim().trim_end_matches('.').to_string();
+        let mut new = f.text.trim().trim_end_matches(['.', ' ']).to_string();
         if !self.cfg.show_extensions && !e.is_dir && !e.ext.is_empty() {
-            new.push_str(&e.name[e.name.len() - e.ext.len()..]);
+            if let Some(ext_start) = e.name.len().checked_sub(e.ext.len()) {
+                if e.name.is_char_boundary(ext_start) {
+                    new.push_str(&e.name[ext_start..]);
+                }
+            }
         }
         if new.is_empty() || new == e.name || new.contains(|c: char| r#"\/:*?"<>|"#.contains(c)) {
             return;
@@ -3044,6 +3157,14 @@ impl App {
                     is_dir: e.is_dir,
                 });
             }
+            return;
+        }
+        if let Location::Shell(parent) = self.tab().loc.clone() {
+            self.effects.push(Effect::ShellRename {
+                item: e.path.to_string_lossy().into_owned(),
+                parent,
+                new_name: new,
+            });
             return;
         }
         self.effects.push(Effect::FileOp(Op::Rename(e.path.clone(), new)));
@@ -3074,6 +3195,12 @@ impl App {
             self.effects.push(Effect::TrashDelete(paths));
             return;
         }
+        if let Location::Shell(parent) = self.tab().loc.clone() {
+            if self.tab().shell_writable() && !self.tab().selection_has_drive() {
+                self.effects.push(Effect::ShellDelete { paths, parent });
+            }
+            return;
+        }
         let can_del = self.tab().loc.base().is_some()
             || matches!(self.tab().loc, Location::Gallery | Location::Search { .. });
         if !can_del {
@@ -3086,15 +3213,15 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        // Optimistically remove deleted photos from Gallery immediately (0 ms) instead of
-        // waiting for the filesystem watcher or manual F5 refresh.
-        if !permanent && self.tab().loc == Location::Gallery {
-            self.remove_paths_from_views(&paths);
-        }
         if permanent {
             // Shift+Delete: bypass Recycle Bin and delete permanently via shell confirmation dialog.
             self.effects.push(Effect::FileOp(Op::Delete(paths, true)));
         } else {
+            // Optimistically remove deleted photos from Gallery immediately (0 ms) instead of
+            // waiting for the filesystem watcher or manual F5 refresh.
+            if self.tab().loc == Location::Gallery {
+                self.remove_paths_from_views(&paths);
+            }
             // Normal Delete: send instantly to T-explorer's own Recycle Bin.
             self.effects.push(Effect::TrashMove(paths));
         }
@@ -3142,6 +3269,17 @@ impl App {
         }
         self.cut_zip_pending = None;
         let paths = self.tab().selected_paths();
+        let is_shell = matches!(self.tab().loc, Location::Shell(_));
+        if is_shell {
+            if paths.is_empty() || self.tab().selection_has_drive() || (cut && !self.tab().shell_writable()) {
+                return;
+            }
+            self.cut_shell_pending = cut;
+            self.cut = if cut { paths.iter().cloned().collect() } else { Default::default() };
+            self.effects.push(Effect::SetClipboard { paths, cut });
+            return;
+        }
+        self.cut_shell_pending = false;
         let can_cut = self.tab().loc.base().is_some()
             || matches!(self.tab().loc, Location::Gallery | Location::Search { .. });
         if paths.is_empty() || (cut && !can_cut) {
@@ -3160,6 +3298,12 @@ impl App {
             });
             return;
         }
+        if let Location::Shell(parsing) = self.tab().loc.clone() {
+            if self.tab().shell_writable() {
+                self.effects.push(Effect::ShellPaste(parsing));
+            }
+            return;
+        }
         if let Some(dir) = self.tab().loc.base().map(Path::to_path_buf) {
             self.effects.push(Effect::Paste(dir));
         }
@@ -3168,6 +3312,7 @@ impl App {
     /// The host performed a paste of cut files: they're no longer "cut".
     pub fn pasted(&mut self) {
         self.cut.clear();
+        self.cut_shell_pending = false;
         if let Some((zip, targets)) = self.cut_zip_pending.take() {
             self.effects.push(Effect::ZipDelete { zip, targets });
         }
@@ -3176,8 +3321,13 @@ impl App {
     pub fn properties(&mut self) {
         let mut paths = self.tab().selected_paths();
         if paths.is_empty() {
-            if let Some(p) = self.tab().loc.base() {
-                paths.push(p.to_path_buf());
+            match &self.tab().loc {
+                Location::Shell(p) => paths.push(PathBuf::from(p)),
+                loc => {
+                    if let Some(p) = loc.base() {
+                        paths.push(p.to_path_buf());
+                    }
+                }
             }
         }
         if !paths.is_empty() {
@@ -3192,6 +3342,12 @@ impl App {
                 prefix,
                 is_dir: true,
             });
+            return;
+        }
+        if let Location::Shell(parsing) = self.tab().loc.clone() {
+            if self.tab().shell_writable() {
+                self.effects.push(Effect::ShellNewFolder(parsing));
+            }
             return;
         }
         let Some(dir) = self.tab().loc.folder().map(Path::to_path_buf) else {
@@ -3240,7 +3396,9 @@ impl App {
         let show_ext = self.cfg.show_extensions;
         let mut w: f32 = m.text_width(col.title(), Font::Ui) + 30.0;
         for &idx in t.order.iter().take(5000) {
-            let e = &t.entries[idx as usize];
+            let Some(e) = t.entries.get(idx as usize) else {
+                continue;
+            };
             let text = if col == Column::Name {
                 e.display_name(show_ext).to_string()
             } else {
@@ -3249,8 +3407,10 @@ impl App {
             let extra = if col == Column::Name { 48.0 } else { 24.0 };
             w = w.max(m.text_width(&text, Font::Ui) + extra);
         }
-        self.tab_mut().view.cols[i].1 = w.min(1200.0);
-        self.tab_mut().save_view();
+        if let Some(slot) = self.tab_mut().view.cols.get_mut(i) {
+            slot.1 = w.min(1200.0);
+            self.tab_mut().save_view();
+        }
     }
 
     /// The window's drop target asks which folder (or file) is under a client point.
@@ -3273,16 +3433,6 @@ impl App {
             Hit::Tab(i) => self.tabs.get(i)?.loc.folder().map(Path::to_path_buf),
             _ => None,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn loading_tick(&self) -> bool {
-        self.tabs.iter().any(|t| t.loading)
-    }
-
-    #[allow(dead_code)]
-    pub fn tab_icon_refresh(&mut self) {
-        let _ = TIMER_LOADING;
     }
 }
 

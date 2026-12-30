@@ -11,14 +11,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_OEM_PERIOD, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW,
-    SetForegroundWindow, SetWindowsHookExW, TrackPopupMenuEx, UnhookWindowsHookEx, HHOOK, HICON,
-    KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowsHookExW, TrackPopupMenuEx,
+    UnhookWindowsHookEx, HHOOK, HICON, KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP,
+    WM_NULL, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 20;
@@ -46,31 +47,39 @@ fn tip_buf(s: &str) -> [u16; 128] {
     buf
 }
 
+/// Registered `TaskbarCreated` message ID so we re-add the tray icon if Explorer restarts.
+pub fn taskbar_created_msg() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
 pub fn add_tray_icon(hwnd: HWND, icon: HICON) {
-    let mut nid = NOTIFYICONDATAW {
+    let nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_UID,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY_ICON,
         hIcon: icon,
-        szTip: tip_buf("T-explorer — Win+V Clipboard · Win+. Emoji"),
+        szTip: tip_buf("T-explorer"),
         ..Default::default()
     };
     unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
+        if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 }
 
 pub fn remove_tray_icon(hwnd: HWND) {
-    let mut nid = NOTIFYICONDATAW {
+    let nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_UID,
         ..Default::default()
     };
     unsafe {
-        let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 }
 
@@ -142,28 +151,26 @@ unsafe fn suppress_start_menu() {
 }
 
 unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
+    if code >= 0 && lparam.0 != 0 {
         let msg = wparam.0 as u32;
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
         let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
         if kb.vkCode == VK_LWIN.0 as u32 {
-            if is_down {
-                LWIN_DOWN.store(true, Ordering::Relaxed);
-            } else if is_up {
+            LWIN_DOWN.store(is_down && !is_up, Ordering::Relaxed);
+        } else if kb.vkCode == VK_RWIN.0 as u32 {
+            RWIN_DOWN.store(is_down && !is_up, Ordering::Relaxed);
+        } else if is_down {
+            // Rely on live hardware/OS state to avoid stuck Win flags after Win+L / UAC desktop switches.
+            let lwin_async = GetAsyncKeyState(VK_LWIN.0 as i32) < 0;
+            let rwin_async = GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
+            if !lwin_async {
                 LWIN_DOWN.store(false, Ordering::Relaxed);
             }
-        } else if kb.vkCode == VK_RWIN.0 as u32 {
-            if is_down {
-                RWIN_DOWN.store(true, Ordering::Relaxed);
-            } else if is_up {
+            if !rwin_async {
                 RWIN_DOWN.store(false, Ordering::Relaxed);
             }
-        } else if is_down {
-            let win_down = LWIN_DOWN.load(Ordering::Relaxed)
-                || RWIN_DOWN.load(Ordering::Relaxed)
-                || GetAsyncKeyState(VK_LWIN.0 as i32) < 0
-                || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
+            let win_down = lwin_async || rwin_async;
             if win_down {
                 let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
                 let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
@@ -194,6 +201,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
 /// Installs the lightweight in-process `WH_KEYBOARD_LL` hook for `Win+V` and `Win+.`.
 /// Uses zero DLL injection and 0% idle CPU.
 pub fn install_hotkeys(hwnd: HWND, instance: HINSTANCE) {
+    uninstall_hotkeys();
     TARGET_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     unsafe {
         if let Ok(hh) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook_proc), Some(instance), 0) {

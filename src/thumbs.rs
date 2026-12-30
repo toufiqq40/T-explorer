@@ -79,20 +79,20 @@ impl Pool {
     /// Replaces all pending requests (first = most urgent).
     pub fn set(&self, jobs: Vec<Req>) {
         let (m, cv) = &*self.q;
-        let mut q = m.lock().unwrap();
+        let mut q = m.lock().unwrap_or_else(|e| e.into_inner());
         q.jobs = jobs.into();
         cv.notify_all();
     }
 
     pub fn pending(&self) -> usize {
-        self.q.0.lock().unwrap().jobs.len()
+        self.q.0.lock().unwrap_or_else(|e| e.into_inner()).jobs.len()
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
         let (m, cv) = &*self.q;
-        m.lock().unwrap().quit = true;
+        m.lock().unwrap_or_else(|e| e.into_inner()).quit = true;
         cv.notify_all();
     }
 }
@@ -101,6 +101,15 @@ fn worker(q: Arc<(Mutex<Queue>, Condvar)>, notifier: Notifier, images: Arc<Image
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+    let _com = ComGuard;
     let Ok(wic) = (unsafe {
         CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
     }) else {
@@ -109,7 +118,7 @@ fn worker(q: Arc<(Mutex<Queue>, Condvar)>, notifier: Notifier, images: Arc<Image
     loop {
         let job = {
             let (m, cv) = &*q;
-            let mut g = m.lock().unwrap();
+            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if g.quit {
                     return;
@@ -117,7 +126,7 @@ fn worker(q: Arc<(Mutex<Queue>, Condvar)>, notifier: Notifier, images: Arc<Image
                 if let Some(j) = g.jobs.pop_front() {
                     break j;
                 }
-                g = cv.wait(g).unwrap();
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
             }
         };
         let bmp = thumbnail(&wic, &job);
@@ -141,7 +150,7 @@ fn shared_db(parent: &Path, loc: ThumbLocation) -> Arc<Mutex<ThumbDb>> {
     use std::sync::OnceLock;
     static DBS: OnceLock<Mutex<HashMap<String, Arc<Mutex<ThumbDb>>>>> = OnceLock::new();
     let key = format!("{:?}|{}", loc, folder_key(parent));
-    let mut map = DBS.get_or_init(Default::default).lock().unwrap();
+    let mut map = DBS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if let Some(db) = map.get(&key) {
         return db.clone();
     }
@@ -166,7 +175,7 @@ fn thumbnail(wic: &IWICImagingFactory, job: &Req) -> Option<Bitmap> {
     };
     // 1. Our cache.
     let cached = {
-        let mut db = db_arc.lock().unwrap();
+        let mut db = db_arc.lock().unwrap_or_else(|e| e.into_inner());
         match db.lookup(&job.name, job.size, job.mtime, want) {
             Some(m) if m.fmt == ThumbFmt::None => return None,
             Some(m) => db.read_blob(&m).ok(),
@@ -188,7 +197,7 @@ fn thumbnail(wic: &IWICImagingFactory, job: &Req) -> Option<Bitmap> {
     let direct_img = if crate::fs::is_image_ext(&ext) {
         decode_file(&job.path, STORE_DIM, STORE_DIM).map(|mut b| {
             if force_opaque {
-                for p in b.data.chunks_exact_mut(4) {
+                for p in b.data.as_chunks_mut::<4>().0 {
                     p[3] = 255;
                 }
             }
@@ -200,16 +209,16 @@ fn thumbnail(wic: &IWICImagingFactory, job: &Req) -> Option<Bitmap> {
     let Some((w, h, px)) = direct_img.or_else(|| extract(&job.path, STORE_DIM)) else {
         let _ = db_arc
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .put(&job.name, job.size, job.mtime, STORE_DIM as u16, 0, 0, ThumbFmt::None, &[]);
         return None;
     };
     // Verify the decoded buffer isn't all-transparent/corrupt before caching.
-    let opaque = px.chunks_exact(4).all(|p| p[3] == 255);
+    let opaque = px.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let result = scale(wic, w, h, &px, job.px);
     let fmt = if opaque { ThumbFmt::Jpeg } else { ThumbFmt::Png };
     if let Some(data) = encode(wic, w, h, &px, fmt) {
-        let _ = db_arc.lock().unwrap().put(
+        let _ = db_arc.lock().unwrap_or_else(|e| e.into_inner()).put(
             &job.name,
             job.size,
             job.mtime,
@@ -257,8 +266,9 @@ pub fn extract(path: &Path, dim: u32) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
+    let (w, h, max) = (w.max(1), h.max(1), max.max(1));
     if w <= max && h <= max {
-        return (w.max(1), h.max(1));
+        return (w, h);
     }
     let k = max as f32 / w.max(h) as f32;
     (
@@ -268,10 +278,15 @@ fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
 }
 
 fn copy_pixels(src: &IWICBitmapSource, w: u32, h: u32) -> Option<Bitmap> {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return None;
+    }
+    let stride = w.checked_mul(4)?;
+    let byte_len = (stride as usize).checked_mul(h as usize)?;
     unsafe {
         // Ensure any cached/opaque format is never saved as 0-alpha black pixels.
-        let mut data = vec![0u8; (w * h * 4) as usize];
-        src.CopyPixels(std::ptr::null(), w * 4, &mut data).ok()?;
+        let mut data = vec![0u8; byte_len];
+        src.CopyPixels(std::ptr::null(), stride, &mut data).ok()?;
         crate::icons::sanitize_pbgra(&mut data, true);
         Some(Bitmap { w, h, data })
     }
@@ -307,6 +322,9 @@ fn decode(wic: &IWICImagingFactory, data: &[u8], max: u32) -> Option<Bitmap> {
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return None;
+        }
         let (nw, nh) = fit(w, h, max);
         let source: IWICBitmapSource = if (nw, nh) != (w, h) {
             let pre_conv = wic.CreateFormatConverter().ok()?;
@@ -440,7 +458,7 @@ fn folder_is_local_writable(folder: &Path) -> bool {
         return false;
     }
     crate::platform::file_attributes(folder)
-        .map(|a| a & FILE_ATTRIBUTE_READONLY.0 == 0 || true)
+        .map(|a| a & FILE_ATTRIBUTE_READONLY.0 == 0)
         .unwrap_or(false)
 }
 
@@ -463,6 +481,9 @@ pub fn decode_file(path: &Path, max_w: u32, max_h: u32) -> Option<Bitmap> {
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return None;
+        }
         let orientation = exif_orientation(&frame);
         // Orientations 5..8 swap width and height on screen.
         let swapped = (5..=8).contains(&orientation);

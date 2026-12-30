@@ -249,10 +249,10 @@ pub struct ImageStore {
 
 impl ImageStore {
     pub fn contains(&self, key: &ImageKey) -> bool {
-        self.inner.lock().unwrap().map.contains_key(key)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).map.contains_key(key)
     }
     pub fn get(&self, key: &ImageKey) -> Option<Arc<Bitmap>> {
-        let mut s = self.inner.lock().unwrap();
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let next = s.tick + 1;
         s.tick = next;
         if let Some((bmp, last)) = s.map.get_mut(key) {
@@ -262,7 +262,7 @@ impl ImageStore {
         None
     }
     pub fn put(&self, key: ImageKey, bmp: Bitmap) {
-        let mut s = self.inner.lock().unwrap();
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let next = s.tick + 1;
         s.tick = next;
         let is_thumb = matches!(key, ImageKey::Thumb(_));
@@ -274,7 +274,7 @@ impl ImageStore {
         } else if is_thumb {
             s.thumbs += 1;
         }
-        s.thumb_bytes += added_bytes;
+        s.thumb_bytes = s.thumb_bytes.saturating_add(added_bytes);
         if s.thumbs > MAX_THUMB_CACHE || s.thumb_bytes > MAX_THUMB_BYTES {
             let target_count = MAX_THUMB_CACHE * 3 / 4;
             let target_bytes = MAX_THUMB_BYTES * 3 / 4;
@@ -297,7 +297,7 @@ impl ImageStore {
         }
     }
     pub fn remove(&self, key: &ImageKey) {
-        let mut s = self.inner.lock().unwrap();
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((old, _)) = s.map.remove(key) {
             if matches!(key, ImageKey::Thumb(_)) {
                 s.thumbs = s.thumbs.saturating_sub(1);
@@ -307,7 +307,7 @@ impl ImageStore {
     }
     /// Drops all thumbnails whose ids are not in `keep`.
     pub fn retain_thumbs(&self, keep: impl Fn(u64) -> bool) {
-        let mut s = self.inner.lock().unwrap();
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0usize;
         let mut bytes = 0usize;
         s.map.retain(|k, (b, _)| match k {

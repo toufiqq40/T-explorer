@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
-    SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES,
 };
 
 use crate::fs::{entry_from_parts, Entry};
@@ -28,12 +28,45 @@ pub struct TrashItem {
     pub id: String,
     pub original_path: PathBuf,
     pub stored_path: PathBuf,
-    #[allow(dead_code)]
-    pub bin_dir: PathBuf,
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
     pub deleted_at: u64, // FILETIME
+}
+
+fn is_safe_trash_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains(':')
+        && !id.contains("..")
+        && !id.contains('\0')
+        && id != "."
+}
+
+fn is_protected_root(p: &Path) -> bool {
+    if p.parent().is_none() || p.file_name().is_none() {
+        return true;
+    }
+    let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+    let s = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+    let trimmed = s.trim_end_matches('\\');
+    if trimmed.len() <= 2 && trimmed.ends_with(':') {
+        return true;
+    }
+    if let Ok(win) = std::env::var("SystemRoot") {
+        if trimmed == win.trim_end_matches('\\').to_lowercase() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_reparse_point(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+        .unwrap_or(false)
 }
 
 fn now_filetime() -> u64 {
@@ -51,7 +84,7 @@ fn unique_id() -> String {
         .unwrap_or_default()
         .as_millis();
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{ts:x}-{seq:x}")
+    format!("{ts:x}-{:x}-{seq:x}", std::process::id())
 }
 
 fn system_drive_letter() -> char {
@@ -167,6 +200,9 @@ fn read_manifest(bin_dir: &Path) -> Vec<TrashItem> {
             continue;
         }
         let id = unescape_field(parts[0]);
+        if !is_safe_trash_id(&id) {
+            continue;
+        }
         let original_path = PathBuf::from(unescape_field(parts[1]));
         let name = unescape_field(parts[2]);
         let is_dir = parts[3] == "1";
@@ -178,7 +214,6 @@ fn read_manifest(bin_dir: &Path) -> Vec<TrashItem> {
                 id,
                 original_path,
                 stored_path,
-                bin_dir: bin_dir.to_path_buf(),
                 name,
                 is_dir,
                 size,
@@ -205,8 +240,16 @@ fn write_manifest(bin_dir: &Path, items: &[TrashItem]) -> std::io::Result<()> {
     }
     let mp = manifest_path(bin_dir);
     let tmp = mp.with_extension("tsv.tmp");
-    std::fs::write(&tmp, out)?;
-    let _ = std::fs::rename(&tmp, &mp);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &mp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -223,9 +266,9 @@ pub fn move_to_trash(paths: Vec<PathBuf>, notifier: Notifier) {
     std::thread::spawn(move || {
         let mut refresh_dirs = Vec::new();
         {
-            let _g = BIN_LOCK.lock().unwrap();
+            let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             for p in paths {
-                if !p.exists() {
+                if !p.exists() || is_protected_root(&p) {
                     continue;
                 }
                 if let Some(parent) = p.parent() {
@@ -244,16 +287,22 @@ pub fn move_to_trash(paths: Vec<PathBuf>, notifier: Notifier) {
                 let id = unique_id();
                 let dest = bin.join(&id);
                 if std::fs::rename(&p, &dest).is_err() {
+                    // Refuse cross-volume copy+delete on a directory reparse point/junction.
+                    if is_dir && is_reparse_point(&p) {
+                        continue;
+                    }
                     // Fallback copy + delete if somehow cross-volume.
                     if is_dir {
                         if copy_dir_all(&p, &dest).is_ok() {
                             let _ = std::fs::remove_dir_all(&p);
                         } else {
+                            let _ = std::fs::remove_dir_all(&dest);
                             continue;
                         }
                     } else if std::fs::copy(&p, &dest).is_ok() {
                         let _ = std::fs::remove_file(&p);
                     } else {
+                        let _ = std::fs::remove_file(&dest);
                         continue;
                     }
                 }
@@ -262,7 +311,6 @@ pub fn move_to_trash(paths: Vec<PathBuf>, notifier: Notifier) {
                     id,
                     original_path: p,
                     stored_path: dest,
-                    bin_dir: bin.clone(),
                     name,
                     is_dir,
                     size,
@@ -279,14 +327,19 @@ pub fn move_to_trash(paths: Vec<PathBuf>, notifier: Notifier) {
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
-            copy_dir_all(&entry.path(), &dst.join(entry.file_name()))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir_all(&path, &dst.join(entry.file_name()))?;
         } else {
-            std::fs::copy(entry.path(), dst.join(entry.file_name()))?;
+            std::fs::copy(&path, dst.join(entry.file_name()))?;
         }
     }
     Ok(())
@@ -294,12 +347,12 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Lists all items currently inside T-explorer's Recycle Bin across all drives.
 pub fn list_trash() -> Vec<TrashItem> {
-    let _g = BIN_LOCK.lock().unwrap();
+    let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for dir in all_bin_dirs() {
         out.extend(read_manifest(&dir));
     }
-    out.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+    out.sort_by_key(|it| std::cmp::Reverse(it.deleted_at));
     out
 }
 
@@ -319,13 +372,6 @@ pub fn list_trash_entries() -> Vec<Entry> {
             e
         })
         .collect()
-}
-
-/// Total item count in the Recycle Bin (for sidebar badge / status).
-#[allow(dead_code)]
-pub fn count() -> usize {
-    let _g = BIN_LOCK.lock().unwrap();
-    all_bin_dirs().into_iter().map(|d| read_manifest(&d).len()).sum()
 }
 
 /// Original path lookup for displaying inside the Recycle Bin Folder column.
@@ -348,7 +394,7 @@ pub fn restore_items(stored_paths: Vec<PathBuf>, notifier: Notifier) {
     std::thread::spawn(move || {
         let mut refresh_dirs = Vec::new();
         {
-            let _g = BIN_LOCK.lock().unwrap();
+            let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             for bin in all_bin_dirs() {
                 let mut manifest = read_manifest(&bin);
                 let mut changed = false;
@@ -357,8 +403,13 @@ pub fn restore_items(stored_paths: Vec<PathBuf>, notifier: Notifier) {
                         return true;
                     }
                     let mut target = it.original_path.clone();
+                    if is_protected_root(&target) {
+                        return true;
+                    }
                     if let Some(parent) = target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                        if std::fs::create_dir_all(parent).is_err() {
+                            return true;
+                        }
                         refresh_dirs.push(parent.to_path_buf());
                     }
                     // Avoid overwriting an existing file at original location.
@@ -372,24 +423,31 @@ pub fn restore_items(stored_paths: Vec<PathBuf>, notifier: Notifier) {
                             .extension()
                             .map(|s| format!(".{}", s.to_string_lossy()))
                             .unwrap_or_default();
-                        let mut n = 2;
-                        loop {
+                        let mut found = None;
+                        for n in 2u32..100_000 {
                             let cand = parent.join(format!("{stem} (restored {n}){ext}"));
                             if !cand.exists() {
-                                target = cand;
+                                found = Some(cand);
                                 break;
                             }
-                            n += 1;
                         }
+                        let Some(cand) = found else {
+                            return true;
+                        };
+                        target = cand;
                     }
                     let ok = if std::fs::rename(&it.stored_path, &target).is_ok() {
                         true
                     } else if it.is_dir {
-                        copy_dir_all(&it.stored_path, &target)
-                            .map(|_| {
-                                let _ = std::fs::remove_dir_all(&it.stored_path);
-                            })
-                            .is_ok()
+                        if is_reparse_point(&it.stored_path) {
+                            false
+                        } else {
+                            copy_dir_all(&it.stored_path, &target)
+                                .map(|_| {
+                                    let _ = std::fs::remove_dir_all(&it.stored_path);
+                                })
+                                .is_ok()
+                        }
                     } else {
                         std::fs::copy(&it.stored_path, &target)
                             .map(|_| {

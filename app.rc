@@ -13,7 +13,7 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "CompanyName", "toufiqq40"
-      VALUE "FileDescription", "T-explorer — Fast Native Windows File Explorer"
+      VALUE "FileDescription", "T-explorer"
       VALUE "ProductName", "T-explorer"
       VALUE "FileVersion", VERSION_STR
       VALUE "ProductVersion", VERSION_STR

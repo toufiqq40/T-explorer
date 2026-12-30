@@ -34,16 +34,26 @@ pub enum FieldAction {
     Tab,
 }
 
+fn clamp_boundary(s: &str, i: usize) -> usize {
+    let mut j = i.min(s.len());
+    while j > 0 && !s.is_char_boundary(j) {
+        j -= 1;
+    }
+    j
+}
+
 fn prev_boundary(s: &str, i: usize) -> usize {
+    let i = clamp_boundary(s, i);
     s[..i].char_indices().next_back().map(|(j, _)| j).unwrap_or(0)
 }
 
 fn next_boundary(s: &str, i: usize) -> usize {
+    let i = clamp_boundary(s, i);
     s[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(s.len())
 }
 
 fn word_left(s: &str, i: usize) -> usize {
-    let mut j = i;
+    let mut j = clamp_boundary(s, i);
     while j > 0 && s[..j].ends_with(|c: char| !c.is_alphanumeric()) {
         j = prev_boundary(s, j);
     }
@@ -54,7 +64,7 @@ fn word_left(s: &str, i: usize) -> usize {
 }
 
 fn word_right(s: &str, i: usize) -> usize {
-    let mut j = i;
+    let mut j = clamp_boundary(s, i);
     while j < s.len() && s[j..].starts_with(|c: char| c.is_alphanumeric()) {
         j = next_boundary(s, j);
     }
@@ -84,12 +94,14 @@ impl TextField {
     }
 
     pub fn select(&mut self, start: usize, end: usize) {
-        self.anchor = start.min(self.text.len());
-        self.caret = end.min(self.text.len());
+        self.anchor = clamp_boundary(&self.text, start);
+        self.caret = clamp_boundary(&self.text, end);
     }
 
     pub fn selection(&self) -> (usize, usize) {
-        (self.caret.min(self.anchor), self.caret.max(self.anchor))
+        let a = clamp_boundary(&self.text, self.caret);
+        let b = clamp_boundary(&self.text, self.anchor);
+        (a.min(b), a.max(b))
     }
 
     fn delete_selection(&mut self) -> bool {
@@ -189,18 +201,18 @@ impl TextField {
                 }
                 FieldAction::Changed
             }
-            0x41 if m.ctrl => {
+            0x41 if m.ctrl && !m.alt => {
                 self.select_all();
                 FieldAction::Moved
             }
-            0x43 if m.ctrl => {
+            0x43 if m.ctrl && !m.alt => {
                 let (a, b) = self.selection();
                 if a != b {
                     crate::platform::set_clipboard_text(&self.text[a..b]);
                 }
                 FieldAction::None
             }
-            0x58 if m.ctrl => {
+            0x58 if m.ctrl && !m.alt => {
                 let (a, b) = self.selection();
                 if a != b {
                     crate::platform::set_clipboard_text(&self.text[a..b]);
@@ -209,7 +221,7 @@ impl TextField {
                 }
                 FieldAction::None
             }
-            0x56 if m.ctrl => {
+            0x56 if m.ctrl && !m.alt => {
                 if let Some(t) = crate::platform::get_clipboard_text() {
                     let line = t.lines().next().unwrap_or("").to_string();
                     self.insert(&line);
@@ -247,13 +259,32 @@ impl TextField {
     }
 
     pub fn select_word_at(&mut self, x: f32, m: &dyn Measure, font: Font) {
-        let i = self.index_at(x, m, font);
-        self.anchor = word_left(&self.text, i.min(self.text.len()));
-        let mut j = i;
-        while j < self.text.len() && self.text[j..].starts_with(|c: char| c.is_alphanumeric()) {
-            j = next_boundary(&self.text, j);
+        let i = clamp_boundary(&self.text, self.index_at(x, m, font));
+        let is_word_right = i < self.text.len() && self.text[i..].starts_with(|c: char| c.is_alphanumeric());
+        let is_word_left = i > 0 && self.text[..i].ends_with(|c: char| c.is_alphanumeric());
+        if is_word_right || is_word_left {
+            let mut a = i;
+            while a > 0 && self.text[..a].ends_with(|c: char| c.is_alphanumeric()) {
+                a = prev_boundary(&self.text, a);
+            }
+            let mut b = i;
+            while b < self.text.len() && self.text[b..].starts_with(|c: char| c.is_alphanumeric()) {
+                b = next_boundary(&self.text, b);
+            }
+            self.anchor = a;
+            self.caret = b;
+        } else {
+            let mut a = i;
+            while a > 0 && self.text[..a].ends_with(|c: char| !c.is_alphanumeric()) {
+                a = prev_boundary(&self.text, a);
+            }
+            let mut b = i;
+            while b < self.text.len() && self.text[b..].starts_with(|c: char| !c.is_alphanumeric()) {
+                b = next_boundary(&self.text, b);
+            }
+            self.anchor = a;
+            self.caret = b;
         }
-        self.caret = j;
     }
 
     /// Draws text, selection and caret inside `r` (the text area; no background).
@@ -268,9 +299,11 @@ impl TextField {
         focused: bool,
         caret_on: bool,
     ) {
+        self.caret = clamp_boundary(&self.text, self.caret);
+        self.anchor = clamp_boundary(&self.text, self.anchor);
         let caret_x = m.text_width(&self.text[..self.caret], font);
         // Keep the caret in view.
-        let w = r.w() - 2.0;
+        let w = (r.w() - 2.0).max(0.0);
         if caret_x - self.scroll > w {
             self.scroll = caret_x - w;
         } else if caret_x < self.scroll {

@@ -133,10 +133,12 @@ const EMOJIS: &[EmojiDef] = &[
 pub struct EmojiPicker {
     cat: Category,
     search: String,
+    pending_surrogate: Option<u16>,
     recent: Vec<String>,
     selected: usize,
     hover: Option<usize>,
     scroll: i32,
+    max_scroll: i32,
     popup_hwnd: HWND,
     prev_hwnd: HWND,
     theme: Theme,
@@ -205,10 +207,12 @@ impl EmojiPicker {
         Box::new(EmojiPicker {
             cat: Category::Smileys,
             search: String::new(),
+            pending_surrogate: None,
             recent: vec!["👍".into(), "😂".into(), "❤️".into(), "🔥".into(), "✨".into()],
             selected: 0,
             hover: None,
             scroll: 0,
+            max_scroll: 0,
             popup_hwnd: HWND::default(),
             prev_hwnd: HWND::default(),
             theme,
@@ -230,8 +234,10 @@ impl EmojiPicker {
     }
 
     pub fn shutdown(&mut self) {
+        self.rt = None;
         if !self.popup_hwnd.0.is_null() {
             unsafe {
+                SetWindowLongPtrW(self.popup_hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.popup_hwnd);
                 self.popup_hwnd = HWND::default();
             }
@@ -243,12 +249,16 @@ impl EmojiPicker {
             self.hide();
             return;
         }
-        self.prev_hwnd = unsafe { GetForegroundWindow() };
+        let fg = unsafe { GetForegroundWindow() };
+        if fg != self.popup_hwnd {
+            self.prev_hwnd = fg;
+        }
         self.ensure_popup_window();
         if self.popup_hwnd.0.is_null() {
             return;
         }
         self.search.clear();
+        self.pending_surrogate = None;
         self.selected = 0;
         self.hover = None;
         self.scroll = 0;
@@ -368,9 +378,20 @@ impl EmojiPicker {
             if !target.0.is_null() && IsWindow(Some(target)).as_bool() {
                 let _ = SetForegroundWindow(target);
                 std::thread::sleep(std::time::Duration::from_millis(30));
+                if GetForegroundWindow() == target {
+                    // Wait briefly if Win is still held down after Win+.
+                    for _ in 0..6 {
+                        if GetAsyncKeyState(VK_LWIN.0 as i32) >= 0
+                            && GetAsyncKeyState(VK_RWIN.0 as i32) >= 0
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    send_unicode_text(&text);
+                }
             }
         }
-        send_unicode_text(&text);
     }
 
     fn paint(&mut self, hwnd: HWND) {
@@ -582,6 +603,11 @@ impl EmojiPicker {
             let gap = 4.0 * s;
             let cell_w = (wf - pad * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32;
             let cell_h = if is_kao { 40.0 * s } else { 44.0 * s };
+            let rows = items.len().div_ceil(cols);
+            let total_h = rows as f32 * (cell_h + gap);
+            let view_h = (grid_bottom - grid_top).max(1.0);
+            self.max_scroll = ((total_h - view_h).max(0.0) / s).ceil() as i32;
+            self.scroll = self.scroll.clamp(0, self.max_scroll);
 
             for (i, text) in items.into_iter().enumerate() {
                 let row = i / cols;
@@ -636,6 +662,12 @@ impl EmojiPicker {
     }
 }
 
+impl Drop for EmojiPicker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 fn pt_in(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
@@ -664,7 +696,7 @@ unsafe extern "system" fn popup_wndproc(
         }
         WM_MOUSEWHEEL => {
             let d = ((wparam.0 >> 16) & 0xffff) as i16;
-            ep.scroll = (ep.scroll - (d as i32 / 120) * 44).max(0);
+            ep.scroll = (ep.scroll - (d as i32 / 120) * 44).clamp(0, ep.max_scroll);
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
@@ -685,6 +717,7 @@ unsafe extern "system" fn popup_wndproc(
                 if pt_in(r, x, y) {
                     ep.cat = c;
                     ep.search.clear();
+                    ep.pending_surrogate = None;
                     ep.selected = 0;
                     ep.scroll = 0;
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -701,13 +734,31 @@ unsafe extern "system" fn popup_wndproc(
         }
         WM_CHAR => {
             let u = wparam.0 as u16;
+            if (0xD800..=0xDBFF).contains(&u) {
+                ep.pending_surrogate = Some(u);
+                return LRESULT(0);
+            }
+            if (0xDC00..=0xDFFF).contains(&u) {
+                if let Some(hi) = ep.pending_surrogate.take() {
+                    if let Some(Ok(ch)) = char::decode_utf16([hi, u]).next() {
+                        if !ch.is_control() && ep.search.len() < 128 {
+                            ep.search.push(ch);
+                            ep.selected = 0;
+                            ep.scroll = 0;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            ep.pending_surrogate = None;
             if u == 8 {
                 ep.search.pop();
                 ep.selected = 0;
                 ep.scroll = 0;
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else if let Some(ch) = char::from_u32(u as u32) {
-                if !ch.is_control() {
+                if !ch.is_control() && ep.search.len() < 128 {
                     ep.search.push(ch);
                     ep.selected = 0;
                     ep.scroll = 0;
@@ -750,6 +801,10 @@ unsafe extern "system" fn popup_wndproc(
                 _ => {}
             }
             LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }

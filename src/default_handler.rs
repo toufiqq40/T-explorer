@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_REG_SZ,
 };
 
 use crate::platform::{from_wide, wide};
@@ -33,8 +34,19 @@ const KEY_REGISTERED_APPS: PCWSTR = w!(r"SOFTWARE\RegisteredApplications");
 const REG_APP_NAME: PCWSTR = w!("T-explorer");
 const KEY_CAPABILITIES: PCWSTR = w!(r"SOFTWARE\T-explorer\Capabilities");
 const KEY_CAPABILITIES_ROOT: PCWSTR = w!(r"SOFTWARE\T-explorer");
+const KEY_BACKUP: PCWSTR = w!(r"SOFTWARE\T-explorer\Backup");
 const KEY_RUN: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("T-explorer");
+
+/// `(subkey, backup_prefix, is_wine_root)` for the HKCU default-explorer override keys.
+const DEFAULT_KEYS: [(PCWSTR, &str, bool); 6] = [
+    (KEY_FOLDER_OPEN, "FolderOpen", false),
+    (KEY_FOLDER_EXPLORE, "FolderExplore", false),
+    (KEY_DIRECTORY_OPEN, "DirectoryOpen", false),
+    (KEY_DIRECTORY_EXPLORE, "DirectoryExplore", false),
+    (KEY_DRIVE_OPEN, "DriveOpen", false),
+    (KEY_WINE, "WinE", true),
+];
 
 /// Parsed launch intent from command line or single-instance IPC.
 #[derive(Clone, Debug, Default)]
@@ -146,8 +158,24 @@ fn current_exe_str() -> Option<String> {
 }
 
 fn read_value(subkey: PCWSTR, name: PCWSTR) -> Option<String> {
-    let mut buf = [0u16; 1024];
-    let mut size = std::mem::size_of_val(&buf) as u32;
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    if status != ERROR_SUCCESS || size == 0 || size > 65_536 {
+        return None;
+    }
+    let count = (size as usize).div_ceil(2);
+    let mut buf = vec![0u16; count];
+    let mut actual = (count * 2) as u32;
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -156,13 +184,14 @@ fn read_value(subkey: PCWSTR, name: PCWSTR) -> Option<String> {
             RRF_RT_REG_SZ,
             None,
             Some(buf.as_mut_ptr() as *mut _),
-            Some(&mut size),
+            Some(&mut actual),
         )
     };
     if status != ERROR_SUCCESS {
         return None;
     }
-    Some(from_wide(&buf))
+    let valid_u16 = (actual as usize / 2).min(buf.len());
+    Some(from_wide(&buf[..valid_u16]))
 }
 
 fn set_sz_value(subkey: PCWSTR, name: PCWSTR, value: &str, delete_delegate: bool) -> Result<(), String> {
@@ -208,20 +237,56 @@ fn delete_key_tree(subkey: PCWSTR) {
 fn delete_value(subkey: PCWSTR, name: PCWSTR) {
     let mut hkey = HKEY::default();
     unsafe {
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey,
-            None,
-            None,
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut hkey,
-            None,
-        ) == ERROR_SUCCESS
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, None, KEY_SET_VALUE, &mut hkey) == ERROR_SUCCESS
         {
             let _ = RegDeleteValueW(hkey, name);
             let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+fn value_matches_exe(value: &str, exe_lower: &str) -> bool {
+    let v = value.trim().to_lowercase();
+    let quoted = format!("\"{exe_lower}\"");
+    v == quoted || v.starts_with(&format!("{quoted} ")) || v == exe_lower || v.starts_with(&format!("{exe_lower} "))
+}
+
+fn backup_previous_values(exe_lower: &str) {
+    for (subkey, prefix, _) in DEFAULT_KEYS {
+        if let Some(prev) = read_value(subkey, PCWSTR::null()) {
+            if !value_matches_exe(&prev, exe_lower) {
+                let name = wide(format!("{prefix}_Default"));
+                let _ = set_sz_value(KEY_BACKUP, PCWSTR(name.as_ptr()), &prev, false);
+            }
+        }
+        if let Some(prev_del) = read_value(subkey, w!("DelegateExecute")) {
+            let name = wide(format!("{prefix}_DelegateExecute"));
+            let _ = set_sz_value(KEY_BACKUP, PCWSTR(name.as_ptr()), &prev_del, false);
+        }
+    }
+}
+
+fn restore_or_delete_default_keys() {
+    for (subkey, prefix, is_wine) in DEFAULT_KEYS {
+        let def_name = wide(format!("{prefix}_Default"));
+        let del_name = wide(format!("{prefix}_DelegateExecute"));
+        let prev_def = read_value(KEY_BACKUP, PCWSTR(def_name.as_ptr()));
+        let prev_del = read_value(KEY_BACKUP, PCWSTR(del_name.as_ptr()));
+        if prev_def.is_some() || prev_del.is_some() {
+            if let Some(v) = prev_def {
+                let _ = set_sz_value(subkey, PCWSTR::null(), &v, false);
+            } else {
+                delete_value(subkey, PCWSTR::null());
+            }
+            if let Some(d) = prev_del {
+                let _ = set_sz_value(subkey, w!("DelegateExecute"), &d, false);
+            } else {
+                delete_value(subkey, w!("DelegateExecute"));
+            }
+        } else if is_wine {
+            delete_key_tree(KEY_WINE_ROOT);
+        } else {
+            delete_key_tree(subkey);
         }
     }
 }
@@ -234,9 +299,9 @@ pub fn is_default_explorer() -> bool {
     };
     let exe_lower = exe.to_lowercase();
     let folder_ok = read_value(KEY_FOLDER_OPEN, PCWSTR::null())
-        .is_some_and(|v| v.to_lowercase().contains(&exe_lower));
+        .is_some_and(|v| value_matches_exe(&v, &exe_lower));
     let wine_ok = read_value(KEY_WINE, PCWSTR::null())
-        .is_some_and(|v| v.to_lowercase().contains(&exe_lower));
+        .is_some_and(|v| value_matches_exe(&v, &exe_lower));
     folder_ok && wine_ok
 }
 
@@ -245,48 +310,60 @@ pub fn set_default_explorer(enable: bool) -> Result<(), String> {
     if enable {
         let exe = current_exe_str()
             .ok_or_else(|| "Unable to determine current executable path".to_string())?;
+        if exe.contains('"') || exe.chars().any(char::is_control) {
+            return Err("Current executable path contains invalid characters".to_string());
+        }
+        let exe_lower = exe.to_lowercase();
+        // Preserve any prior non-T-explorer HKCU handlers before overwriting.
+        backup_previous_values(&exe_lower);
         let open_arg = format!("\"{exe}\" \"%1\"");
         let open_new = format!("\"{exe}\"");
-        set_sz_value(KEY_FOLDER_OPEN, PCWSTR::null(), &open_arg, true)?;
-        set_sz_value(KEY_FOLDER_EXPLORE, PCWSTR::null(), &open_arg, true)?;
-        set_sz_value(KEY_DIRECTORY_OPEN, PCWSTR::null(), &open_arg, true)?;
-        set_sz_value(KEY_DIRECTORY_EXPLORE, PCWSTR::null(), &open_arg, true)?;
-        set_sz_value(KEY_DRIVE_OPEN, PCWSTR::null(), &open_arg, true)?;
-        set_sz_value(KEY_WINE, PCWSTR::null(), &open_new, true)?;
-        // Register cleanly as a per-user application.
         let exe_dir = std::path::Path::new(&exe)
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        set_sz_value(KEY_APP_PATHS, PCWSTR::null(), &exe, false)?;
-        if !exe_dir.is_empty() {
-            set_sz_value(KEY_APP_PATHS, w!("Path"), &exe_dir, false)?;
+        let res = (|| -> Result<(), String> {
+            set_sz_value(KEY_FOLDER_OPEN, PCWSTR::null(), &open_arg, true)?;
+            set_sz_value(KEY_FOLDER_EXPLORE, PCWSTR::null(), &open_arg, true)?;
+            set_sz_value(KEY_DIRECTORY_OPEN, PCWSTR::null(), &open_arg, true)?;
+            set_sz_value(KEY_DIRECTORY_EXPLORE, PCWSTR::null(), &open_arg, true)?;
+            set_sz_value(KEY_DRIVE_OPEN, PCWSTR::null(), &open_arg, true)?;
+            set_sz_value(KEY_WINE, PCWSTR::null(), &open_new, true)?;
+            // Register cleanly as a per-user application.
+            set_sz_value(KEY_APP_PATHS, PCWSTR::null(), &exe, false)?;
+            if !exe_dir.is_empty() {
+                set_sz_value(KEY_APP_PATHS, w!("Path"), &exe_dir, false)?;
+            }
+            set_sz_value(KEY_CAPABILITIES, w!("ApplicationName"), "T-explorer", false)?;
+            set_sz_value(
+                KEY_CAPABILITIES,
+                w!("ApplicationDescription"),
+                "Ultra-fast, lightweight native Windows file explorer in Rust",
+                false,
+            )?;
+            set_sz_value(
+                KEY_REGISTERED_APPS,
+                REG_APP_NAME,
+                r"SOFTWARE\T-explorer\Capabilities",
+                false,
+            )?;
+            Ok(())
+        })();
+        if res.is_err() {
+            // Roll back partial writes so the registry is never left half-configured.
+            restore_or_delete_default_keys();
+            delete_key_tree(KEY_APP_PATHS);
+            delete_key_tree(KEY_CAPABILITIES);
+            delete_value(KEY_REGISTERED_APPS, REG_APP_NAME);
         }
-        set_sz_value(KEY_CAPABILITIES, w!("ApplicationName"), "T-explorer", false)?;
-        set_sz_value(
-            KEY_CAPABILITIES,
-            w!("ApplicationDescription"),
-            "Ultra-fast, lightweight native Windows file explorer in Rust",
-            false,
-        )?;
-        set_sz_value(
-            KEY_REGISTERED_APPS,
-            REG_APP_NAME,
-            r"SOFTWARE\T-explorer\Capabilities",
-            false,
-        )?;
+        res
     } else {
-        delete_key_tree(KEY_FOLDER_OPEN);
-        delete_key_tree(KEY_FOLDER_EXPLORE);
-        delete_key_tree(KEY_DIRECTORY_OPEN);
-        delete_key_tree(KEY_DIRECTORY_EXPLORE);
-        delete_key_tree(KEY_DRIVE_OPEN);
-        delete_key_tree(KEY_WINE_ROOT);
+        restore_or_delete_default_keys();
         delete_key_tree(KEY_APP_PATHS);
         delete_key_tree(KEY_CAPABILITIES_ROOT);
         delete_value(KEY_REGISTERED_APPS, REG_APP_NAME);
+        Ok(())
     }
-    Ok(())
 }
 
 /// Checks whether T-explorer is configured to start silently in background on Windows sign-in.
@@ -294,8 +371,8 @@ pub fn is_autostart_enabled() -> bool {
     let Some(exe) = current_exe_str() else {
         return false;
     };
-    read_value(KEY_RUN, RUN_VALUE)
-        .is_some_and(|v| v.to_lowercase().contains(&exe.to_lowercase()))
+    let exe_lower = exe.to_lowercase();
+    read_value(KEY_RUN, RUN_VALUE).is_some_and(|v| value_matches_exe(&v, &exe_lower))
 }
 
 /// Enables or disables silent background auto-start strictly under `HKCU\...\Run`.
@@ -303,6 +380,9 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
     if enable {
         let exe = current_exe_str()
             .ok_or_else(|| "Unable to determine executable path".to_string())?;
+        if exe.contains('"') || exe.chars().any(char::is_control) {
+            return Err("Current executable path contains invalid characters".to_string());
+        }
         let val = format!("\"{exe}\" --background");
         set_sz_value(KEY_RUN, RUN_VALUE, &val, false)
     } else {

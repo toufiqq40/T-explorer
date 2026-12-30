@@ -68,8 +68,10 @@ impl Entry {
         if show_ext || self.is_dir || self.drive.is_some() || self.ext.is_empty() {
             return &self.name;
         }
-        let stem_len = self.name.len() - self.ext.len();
-        if stem_len == 0 {
+        let Some(stem_len) = self.name.len().checked_sub(self.ext.len()) else {
+            return &self.name;
+        };
+        if stem_len == 0 || !self.name.is_char_boundary(stem_len) {
             &self.name
         } else {
             &self.name[..stem_len]
@@ -186,7 +188,7 @@ pub fn scan_gallery_folders(cancel: &AtomicBool) -> Vec<Entry> {
             }
         }
     }
-    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out.sort_by_key(|e| std::cmp::Reverse(e.modified));
     out
 }
 
@@ -340,7 +342,7 @@ pub fn list_dir(dir: &Path, cancel: &AtomicBool) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
-/// Drives for This PC, with display names ("Local Disk (C:)") and capacity.
+/// Drives and connected portable devices (MTP/WPD phones, cameras, etc.) for This PC.
 pub fn list_this_pc() -> Vec<Entry> {
     let mut out = Vec::new();
     let mask = unsafe { GetLogicalDrives() };
@@ -376,6 +378,7 @@ pub fn list_this_pc() -> Vec<Entry> {
             ext: String::new(),
         });
     }
+    out.extend(crate::shell::list_portable_devices());
     out
 }
 
@@ -903,23 +906,24 @@ fn date_range(f: DateFilter) -> (u64, u64) {
     let now = unsafe { GetLocalTime() };
     let today = midnight(now.wYear, now.wMonth, now.wDay);
     let since_monday = (now.wDayOfWeek as u64 + 6) % 7;
-    let week = today - since_monday * DAY;
+    let week = today.saturating_sub(since_monday * DAY);
     let month = midnight(now.wYear, now.wMonth, 1);
+    let prev_year = now.wYear.saturating_sub(1);
     let (py, pm) = if now.wMonth == 1 {
-        (now.wYear - 1, 12)
+        (prev_year, 12)
     } else {
         (now.wYear, now.wMonth - 1)
     };
     let year = midnight(now.wYear, 1, 1);
     match f {
         DateFilter::Today => (today, u64::MAX),
-        DateFilter::Yesterday => (today - DAY, today),
+        DateFilter::Yesterday => (today.saturating_sub(DAY), today),
         DateFilter::ThisWeek => (week, u64::MAX),
-        DateFilter::LastWeek => (week - 7 * DAY, week),
+        DateFilter::LastWeek => (week.saturating_sub(7 * DAY), week),
         DateFilter::ThisMonth => (month, u64::MAX),
         DateFilter::LastMonth => (midnight(py, pm, 1), month),
         DateFilter::ThisYear => (year, u64::MAX),
-        DateFilter::LastYear => (midnight(now.wYear - 1, 1, 1), year),
+        DateFilter::LastYear => (midnight(prev_year, 1, 1), year),
     }
 }
 

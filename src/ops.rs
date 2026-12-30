@@ -1,7 +1,6 @@
 //! Shared background job control, live progress reporting, and conflict resolution
 //! for fast Copy / Move / Paste / ZIP Extract / Compress operations.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -72,13 +71,17 @@ impl JobControl {
 
     /// Returns the remembered conflict decision if the user selected "Apply to all".
     pub fn remembered_conflict(&self) -> Option<ConflictChoice> {
-        self.conflict.0.lock().unwrap().remembered
+        self.conflict
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remembered
     }
 
     /// Blocks the worker until the UI sends a conflict resolution choice (or cancels).
     pub fn wait_conflict(&self) -> Option<ConflictChoice> {
         let (m, cv) = &self.conflict;
-        let mut slot = m.lock().unwrap();
+        let mut slot = m.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = slot.remembered {
             return Some(r);
         }
@@ -91,7 +94,7 @@ impl JobControl {
             }
             let (s, _) = cv
                 .wait_timeout(slot, std::time::Duration::from_millis(120))
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             slot = s;
         }
         slot.pending = false;
@@ -105,7 +108,7 @@ impl JobControl {
     /// Called by the UI thread when the user picks Replace / Skip / Keep both.
     pub fn resolve_conflict(&self, choice: ConflictChoice, apply_all: bool) {
         let (m, cv) = &self.conflict;
-        let mut slot = m.lock().unwrap();
+        let mut slot = m.lock().unwrap_or_else(|e| e.into_inner());
         slot.response = Some((choice, apply_all));
         if apply_all {
             slot.remembered = Some(choice);
@@ -133,24 +136,33 @@ fn registry() -> &'static Mutex<Vec<Arc<JobControl>>> {
 }
 
 fn register(ctrl: Arc<JobControl>) {
-    registry().lock().unwrap().push(ctrl);
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(ctrl);
 }
 
 pub fn unregister(id: u64) {
-    registry().lock().unwrap().retain(|c| c.id != id);
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|c| c.id != id);
 }
 
 pub fn get(id: u64) -> Option<Arc<JobControl>> {
     registry()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|c| c.id == id)
         .cloned()
 }
 
 pub fn has_active_jobs() -> bool {
-    !registry().lock().unwrap().is_empty()
+    !registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
 }
 
 /// Snapshot of a running operation sent from workers to the UI popup.
@@ -174,8 +186,6 @@ pub struct JobProgress {
 pub struct JobConflict {
     pub id: u64,
     pub file_name: String,
-    #[allow(dead_code)]
-    pub dest_path: PathBuf,
     pub src_size: u64,
     pub dst_size: u64,
 }

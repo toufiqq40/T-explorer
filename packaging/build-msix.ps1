@@ -1,10 +1,10 @@
-# Builds the MSIX package (Microsoft Store / sideloading) from target\release\explorer-app.exe.
+# Builds the MSIX package (Microsoft Store / sideloading) from target\release\T-explorer.exe.
 # Needs the Windows SDK (makeappx.exe, makepri.exe). The package is unsigned: the Store signs it on
 # submission; to sideload it yourself, sign it with signtool and a certificate matching -Publisher.
 #
 #   cargo build --release
-#   .\packaging\build-msix.ps1                               # dist\explorer-app-<version>-x64.msix
-#   .\packaging\build-msix.ps1 -IdentityName 12345Sid.ExplorerApp -Publisher "CN=ABCD-..." -PublisherDisplayName "Sid"
+#   .\packaging\build-msix.ps1                               # dist\T-explorer-<version>-x64.msix
+#   .\packaging\build-msix.ps1 -IdentityName 12345toufiqq40.TExplorer -Publisher "CN=ABCD-..." -PublisherDisplayName "toufiqq40"
 param(
     # Store builds: use the Package/Identity values from Partner Center > Product identity.
     [string]$IdentityName = "toufiqq40.TExplorer",

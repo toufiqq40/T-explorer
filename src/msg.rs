@@ -80,6 +80,8 @@ pub enum Msg {
     TrashChanged,
     /// A ZIP archive was modified in-place; refresh any tab browsing this archive.
     ZipChanged(std::path::PathBuf),
+    /// A virtual shell folder (e.g. MTP/WPD phone storage) changed; refresh any tab showing it.
+    ShellChanged(String),
     /// A new screenshot was written to Pictures\Screenshots (e.g. Win+PrtSc).
     ClipboardScreenshot(std::path::PathBuf),
     /// Preview pane content loaded for generation `gen`.
@@ -118,13 +120,16 @@ impl Notifier {
     fn wake(&self) {
         let h = self.hwnd.load(Ordering::Acquire);
         if h != 0 && !self.pending.swap(true, Ordering::AcqRel) {
-            unsafe {
-                let _ = PostMessageW(
+            let posted = unsafe {
+                PostMessageW(
                     Some(HWND(h as *mut _)),
                     WM_APP_MSG,
                     WPARAM(0),
                     LPARAM(0),
-                );
+                )
+            };
+            if posted.is_err() {
+                self.pending.store(false, Ordering::Release);
             }
         }
     }

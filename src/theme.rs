@@ -341,6 +341,7 @@ pub fn apply_to_window(hwnd: HWND, theme: &Theme) {
                 };
                 let _ = f(hwnd, sub, windows::core::PCWSTR::null());
             }
+            let _ = windows::Win32::Foundation::FreeLibrary(ux);
         }
         if mica_supported() {
             let kind = if theme.mica {

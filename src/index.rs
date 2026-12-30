@@ -94,24 +94,37 @@ impl Volume {
     }
 
     fn name(&self, id: u32) -> &str {
-        let n = &self.nodes[id as usize];
-        &self.names[n.name_off as usize..n.name_off as usize + n.name_len as usize]
+        let Some(n) = self.nodes.get(id as usize) else {
+            return "";
+        };
+        let start = n.name_off as usize;
+        let Some(end) = start.checked_add(n.name_len as usize) else {
+            return "";
+        };
+        self.names.get(start..end).unwrap_or("")
     }
 
     fn add(&mut self, parent: u32, f: &Found) -> u32 {
-        let id = self.nodes.len() as u32;
+        let Some(id) = u32::try_from(self.nodes.len()).ok().filter(|&v| v < NONE) else {
+            return NONE;
+        };
+        let Some(name_off) = u32::try_from(self.names.len()).ok() else {
+            return NONE;
+        };
+        let name_len = truncate_utf8(&f.name, u16::MAX as usize);
+        let stored_name = &f.name[..name_len];
         let node = Node {
             parent,
             first_child: NONE,
             next_sibling: self.nodes[parent as usize].first_child,
-            name_off: self.names.len() as u32,
-            name_len: f.name.len().min(u16::MAX as usize) as u16,
+            name_off,
+            name_len: name_len as u16,
             attrs: f.attrs,
-            _pad: (!f.name.is_ascii()) as u16,
+            _pad: (!stored_name.is_ascii()) as u16,
             size: f.size,
             mtime: f.mtime,
         };
-        self.names.push_str(&f.name);
+        self.names.push_str(stored_name);
         self.nodes[parent as usize].first_child = id;
         self.nodes.push(node);
         id
@@ -214,8 +227,32 @@ impl Volume {
     }
 
     fn live(&self) -> usize {
-        self.nodes.len() - 1 - self.deleted
+        self.nodes.len().saturating_sub(1).saturating_sub(self.deleted)
     }
+}
+
+/// Largest UTF-8 char boundary `<= max_bytes`.
+fn truncate_utf8(s: &str, max_bytes: usize) -> usize {
+    if s.len() <= max_bytes {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_unpoisoned<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_unpoisoned<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(|e| e.into_inner())
 }
 
 // ---- crawling -----------------------------------------------------------------------------------
@@ -242,7 +279,7 @@ fn list_raw(dir: &Path) -> Option<Vec<Found>> {
         )
         .ok()?;
         loop {
-            let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(260);
+            let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
             let name = &d.cFileName[..len];
             if !(name == [46] || name == [46, 46]) {
                 out.push(Found {
@@ -277,7 +314,7 @@ fn crawl(root: &str, serial: u32, progress: &AtomicUsize) -> Volume {
         for _ in 0..threads {
             s.spawn(|| loop {
                 let (id, path) = {
-                    let mut q = queue.lock().unwrap();
+                    let mut q = lock_unpoisoned(&queue);
                     loop {
                         if let Some(job) = q.0.pop() {
                             q.1 += 1;
@@ -287,29 +324,29 @@ fn crawl(root: &str, serial: u32, progress: &AtomicUsize) -> Volume {
                             cv.notify_all();
                             return;
                         }
-                        q = cv.wait(q).unwrap();
+                        q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
                 };
                 let found = list_raw(&path).unwrap_or_default();
                 let mut dirs = Vec::new();
                 {
-                    let mut v = vol.lock().unwrap();
+                    let mut v = lock_unpoisoned(&vol);
                     for f in &found {
                         let child = v.add(id, f);
-                        if descend(f) {
+                        if child != NONE && descend(f) {
                             dirs.push((child, path.join(&f.name)));
                         }
                     }
                 }
                 progress.fetch_add(found.len(), Ordering::Relaxed);
-                let mut q = queue.lock().unwrap();
+                let mut q = lock_unpoisoned(&queue);
                 q.0.extend(dirs);
-                q.1 -= 1;
+                q.1 = q.1.saturating_sub(1);
                 cv.notify_all();
             });
         }
     });
-    vol.into_inner().unwrap()
+    vol.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Brings one folder's children in line with the disk (live updates).
@@ -332,11 +369,15 @@ fn rescan(v: &mut Volume, id: u32, path: &Path) {
                 n.mtime = f.mtime;
                 // Renamed with different case: keep the node, refresh its display name.
                 if v.name(c) != f.name {
-                    let off = v.names.len() as u32;
-                    v.names.push_str(&f.name);
-                    let n = &mut v.nodes[c as usize];
-                    n.name_off = off;
-                    n.name_len = f.name.len().min(u16::MAX as usize) as u16;
+                    if let Ok(off) = u32::try_from(v.names.len()) {
+                        let name_len = truncate_utf8(&f.name, u16::MAX as usize);
+                        let stored = &f.name[..name_len];
+                        v.names.push_str(stored);
+                        let n = &mut v.nodes[c as usize];
+                        n.name_off = off;
+                        n.name_len = name_len as u16;
+                        n._pad = (!stored.is_ascii()) as u16;
+                    }
                 }
             }
             other => {
@@ -344,7 +385,7 @@ fn rescan(v: &mut Volume, id: u32, path: &Path) {
                     v.remove(c);
                 }
                 let c = v.add(id, f);
-                if descend(f) {
+                if c != NONE && descend(f) {
                     add_subtree(v, c, &path.join(&f.name));
                 }
             }
@@ -360,7 +401,7 @@ fn add_subtree(v: &mut Volume, id: u32, path: &Path) {
     while let Some((id, p)) = stack.pop() {
         for f in list_raw(&p).unwrap_or_default() {
             let c = v.add(id, &f);
-            if descend(&f) {
+            if c != NONE && descend(&f) {
                 stack.push((c, p.join(&f.name)));
             }
         }
@@ -423,7 +464,7 @@ fn load(serial: u32) -> Option<Volume> {
         *h = u32::from_le_bytes(b);
     }
     let [version, ser, n, names_len, _, deleted, root_len] = hdr;
-    if version != VERSION || ser != serial || n == 0 {
+    if version != VERSION || ser != serial || n == 0 || root_len > 64 || (n as usize) > 50_000_000 || (names_len as usize) > 1024 * 1024 * 1024 {
         return None;
     }
     let mut root = vec![0u8; root_len as usize];
@@ -432,7 +473,7 @@ fn load(serial: u32) -> Option<Volume> {
     let bytes = unsafe {
         std::slice::from_raw_parts_mut(
             nodes.as_mut_ptr() as *mut u8,
-            nodes.len() * std::mem::size_of::<Node>(),
+            nodes.len().checked_mul(std::mem::size_of::<Node>())?,
         )
     };
     f.read_exact(bytes).ok()?;
@@ -445,12 +486,19 @@ fn load(serial: u32) -> Option<Volume> {
         names: String::from_utf8(names).ok()?,
         deleted: deleted as usize,
     };
-    // Reject anything inconsistent rather than index out of bounds later.
+    // Reject anything inconsistent rather than index out of bounds or loop later.
+    let node_count = v.nodes.len();
     let ok = v.nodes.iter().all(|n| {
-        (n.name_off as usize + n.name_len as usize) <= v.names.len()
-            && v.names.is_char_boundary(n.name_off as usize)
-            && v.names.is_char_boundary(n.name_off as usize + n.name_len as usize)
-            && (n.parent == NONE || (n.parent as usize) < v.nodes.len())
+        let start = n.name_off as usize;
+        let Some(end) = start.checked_add(n.name_len as usize) else {
+            return false;
+        };
+        end <= v.names.len()
+            && v.names.is_char_boundary(start)
+            && v.names.is_char_boundary(end)
+            && (n.parent == NONE || (n.parent as usize) < node_count)
+            && (n.first_child == NONE || (n.first_child as usize) < node_count)
+            && (n.next_sibling == NONE || (n.next_sibling as usize) < node_count)
     });
     ok.then_some(v)
 }
@@ -527,7 +575,7 @@ fn run_drive(d: Arc<Drive>, serial: u32) {
     std::thread::spawn(move || watch_drive(d2));
     if let Some(v) = load(serial) {
         d.progress.store(v.live(), Ordering::Relaxed);
-        *d.volume.write().unwrap() = Some(v);
+        *write_unpoisoned(&d.volume) = Some(v);
     }
     loop {
         // Full (re)crawl: initially, after a watcher overflow, or to catch up with a cached index.
@@ -536,7 +584,7 @@ fn run_drive(d: Arc<Drive>, serial: u32) {
         let fresh = crawl(&d.root, serial, &d.progress);
         d.overflow.store(false, Ordering::Relaxed);
         let _ = save(&fresh);
-        *d.volume.write().unwrap() = Some(fresh);
+        *write_unpoisoned(&d.volume) = Some(fresh);
         d.crawling.store(false, Ordering::Relaxed);
         let mut last_save = Instant::now();
         // Apply live changes until a full rescan is needed.
@@ -545,13 +593,13 @@ fn run_drive(d: Arc<Drive>, serial: u32) {
             if d.overflow.load(Ordering::Relaxed) {
                 break;
             }
-            let dirs: Vec<PathBuf> = std::mem::take(&mut *d.pending.lock().unwrap()).into_iter().collect();
+            let dirs: Vec<PathBuf> = std::mem::take(&mut *lock_unpoisoned(&d.pending)).into_iter().collect();
             if !dirs.is_empty() {
                 apply(&d, dirs);
                 d.dirty.store(true, Ordering::Relaxed);
             }
             if d.dirty.load(Ordering::Relaxed) && last_save.elapsed() > Duration::from_secs(300) {
-                if let Some(v) = d.volume.read().unwrap().as_ref() {
+                if let Some(v) = read_unpoisoned(&d.volume).as_ref() {
                     let _ = save(v);
                 }
                 d.dirty.store(false, Ordering::Relaxed);
@@ -572,8 +620,7 @@ fn lower_priority() {
 }
 
 fn apply(d: &Drive, dirs: Vec<PathBuf>) {
-    // List outside the write lock where possible: resolve under a read lock first.
-    let mut guard = d.volume.write().unwrap();
+    let mut guard = write_unpoisoned(&d.volume);
     let Some(v) = guard.as_mut() else { return };
     let mut done = HashSet::new();
     for dir in dirs {
@@ -639,11 +686,25 @@ fn watch_drive(d: Arc<Drive>) {
                 continue;
             }
             let base = buf.as_ptr() as *const u8;
+            let bytes_ret = (n as usize).min(buf.len() * 4);
             let mut off = 0usize;
-            let mut pending = d.pending.lock().unwrap();
+            let mut pending = lock_unpoisoned(&d.pending);
+            let header_size = std::mem::size_of::<FILE_NOTIFY_INFORMATION>();
             loop {
+                if off.checked_add(header_size).is_none_or(|end| end > bytes_ret) {
+                    break;
+                }
                 let info = &*(base.add(off) as *const FILE_NOTIFY_INFORMATION);
-                let len = info.FileNameLength as usize / 2;
+                let name_bytes = info.FileNameLength as usize;
+                let name_off = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+                if off
+                    .checked_add(name_off)
+                    .and_then(|s| s.checked_add(name_bytes))
+                    .is_none_or(|end| end > bytes_ret)
+                {
+                    break;
+                }
+                let len = name_bytes / 2;
                 let rel = String::from_utf16_lossy(std::slice::from_raw_parts(info.FileName.as_ptr(), len));
                 let full = PathBuf::from(&d.root).join(&rel);
                 // Our own cache/index writes would otherwise keep the indexer busy.
@@ -655,7 +716,13 @@ fn watch_drive(d: Arc<Drive>) {
                 if info.NextEntryOffset == 0 {
                     break;
                 }
-                off += info.NextEntryOffset as usize;
+                let Some(next) = off.checked_add(info.NextEntryOffset as usize) else {
+                    break;
+                };
+                if next <= off || next >= bytes_ret {
+                    break;
+                }
+                off = next;
             }
         }
         let _ = CloseHandle(h);
@@ -779,12 +846,12 @@ pub fn search(scope: &Path, query: &str, cancel: &AtomicBool, emit: &mut dyn FnM
         return false;
     }
     // Every drive in scope must have an index (a cached one counts while it refreshes).
-    if drives.iter().any(|d| d.volume.read().unwrap().is_none()) {
+    if drives.iter().any(|d| read_unpoisoned(&d.volume).is_none()) {
         return false;
     }
     let mut total = 0usize;
     for d in drives {
-        let guard = d.volume.read().unwrap();
+        let guard = read_unpoisoned(&d.volume);
         let Some(v) = guard.as_ref() else { continue };
         let scope_id = if all {
             None
@@ -821,7 +888,7 @@ pub fn status() -> Option<String> {
     let busy: Vec<String> = ix
         .drives
         .iter()
-        .filter(|d| d.crawling.load(Ordering::Relaxed) && d.volume.read().unwrap().is_none())
+        .filter(|d| d.crawling.load(Ordering::Relaxed) && read_unpoisoned(&d.volume).is_none())
         .map(|d| format!("{} ({} items)", d.root, group(d.progress.load(Ordering::Relaxed))))
         .collect();
     (!busy.is_empty()).then(|| format!("Indexing {}", busy.join(", ")))
@@ -831,7 +898,7 @@ fn group(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -979,31 +1046,6 @@ mod wild_tests {
         assert!(!super::contains_fold(b"Report[Final", b"report{", &m("report{")));
         assert!(super::contains_fold(b"A_B", b"a_b", &m("a_b")));
     }
-}
-
-/// Case-insensitive substring test against a lowercase needle, without allocating for ASCII
-/// names (nearly all of them).
-#[allow(dead_code)]
-fn contains_ci(hay: &str, needle: &str) -> bool {
-    let (h, n) = (hay.as_bytes(), needle.as_bytes());
-    if n.is_empty() {
-        return true;
-    }
-    if !hay.is_ascii() {
-        return hay.to_lowercase().contains(needle);
-    }
-    if n.len() > h.len() {
-        return false;
-    }
-    let (first, first_up) = (n[0], n[0].to_ascii_uppercase());
-    (0..=h.len() - n.len()).any(|i| {
-        let c = h[i];
-        (c == first || c == first_up)
-            && h[i + 1..i + n.len()]
-                .iter()
-                .zip(&n[1..])
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
-    })
 }
 
 /// ASCII case-insensitive substring search: `(byte | mask) == needle` folds letters only.

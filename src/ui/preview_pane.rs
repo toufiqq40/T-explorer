@@ -21,7 +21,7 @@ impl App {
             _ => return None,
         };
         let e = t.entry_at(pos)?;
-        if e.drive.is_some() {
+        if e.drive.is_some() || crate::shell::is_shell_path(&e.path) {
             return None;
         }
         Some((e.path.clone(), e.ext.clone(), e.is_dir))
@@ -34,6 +34,7 @@ impl App {
             return;
         }
         self.preview.gen += 1;
+        self.effects.push(Effect::KillTimer(TIMER_PREVIEW));
         self.preview.scroll = 0.0;
         self.preview.scroll_target = 0.0;
         if let Some(ImageKey::Thumb(id)) = self.preview.image.take() {
@@ -64,7 +65,8 @@ impl App {
         };
         let gen = self.preview.gen;
         let r = self.geo.preview;
-        let (w, h) = (((r.w() - 32.0) * self.scale) as u32, ((r.h() - 32.0) * self.scale) as u32);
+        let w = ((r.w() - 32.0).max(0.0) * self.scale.max(0.5)) as u32;
+        let h = ((r.h() - 32.0).max(0.0) * self.scale.max(0.5)) as u32;
         let notifier = self.notifier.clone();
         std::thread::spawn(move || {
             unsafe {
@@ -107,6 +109,16 @@ impl App {
 
     pub fn toggle_preview(&mut self) {
         self.cfg.show_preview = !self.cfg.show_preview;
+        if !self.cfg.show_preview {
+            self.preview.gen += 1;
+            self.effects.push(Effect::KillTimer(TIMER_PREVIEW));
+            if let Some(ImageKey::Thumb(id)) = self.preview.image.take() {
+                self.images.remove(&ImageKey::Thumb(id));
+            }
+            self.preview.target = None;
+            self.preview.view = PreviewView::Message("Select a file to preview.");
+            self.want_native(None);
+        }
         self.effects.push(Effect::SaveConfig);
         self.invalidate();
     }
@@ -150,8 +162,8 @@ impl App {
                 let max = (content_h - inner.h()).max(0.0);
                 self.preview.scroll_target = self.preview.scroll_target.clamp(0.0, max);
                 self.preview.scroll = self.preview.scroll.clamp(0.0, max);
-                let first = (self.preview.scroll / LINE_H) as usize;
-                let visible = (inner.h() / LINE_H) as usize + 2;
+                let first = (self.preview.scroll / LINE_H).max(0.0) as usize;
+                let visible = (inner.h().max(0.0) / LINE_H) as usize + 2;
                 s.clip(inner);
                 for (i, line) in lines.iter().enumerate().skip(first).take(visible) {
                     let y = inner.t + 12.0 + i as f32 * LINE_H - self.preview.scroll;

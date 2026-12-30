@@ -64,7 +64,7 @@ fn file_info(path: &str, attrs: u32, flags: SHGFI_FLAGS) -> Option<SHFILEINFOW> 
 
 /// Icon for files of this extension (no disk access).
 pub fn ext_icon(ext: &str) -> i32 {
-    if let Some(i) = cache().lock().unwrap().ext_icon.get(ext) {
+    if let Some(i) = cache().lock().unwrap_or_else(|e| e.into_inner()).ext_icon.get(ext) {
         return *i;
     }
     let probe = if ext.is_empty() {
@@ -81,7 +81,7 @@ pub fn ext_icon(ext: &str) -> i32 {
     .unwrap_or(-1);
     cache()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .ext_icon
         .insert(ext.to_string(), icon);
     icon
@@ -118,7 +118,7 @@ pub fn folder_type_name() -> Arc<str> {
 
 /// "JPEG File", "Text Document", ... as registered on this PC.
 pub fn type_name(ext: &str) -> Arc<str> {
-    if let Some(t) = cache().lock().unwrap().type_name.get(ext) {
+    if let Some(t) = cache().lock().unwrap_or_else(|e| e.into_inner()).type_name.get(ext) {
         return t.clone();
     }
     let probe = format!("file{ext}");
@@ -139,7 +139,7 @@ pub fn type_name(ext: &str) -> Arc<str> {
     let name: Arc<str> = name.into();
     cache()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .type_name
         .insert(ext.to_string(), name.clone());
     name
@@ -285,16 +285,16 @@ pub fn hicon_to_bitmap(hicon: HICON) -> Option<Bitmap> {
                 return None;
             }
             let (w, h, mut px) = hbitmap_pixels(color)?;
-            if px.chunks_exact(4).all(|p| p[3] == 0) {
+            if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
                 // No alpha channel: opaque where the AND mask is 0.
                 if let Some((mw, mh, m)) = hbitmap_pixels(mask) {
                     if mw == w && mh >= h {
-                        for (i, p) in px.chunks_exact_mut(4).enumerate() {
+                        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                             p[3] = if m[i * 4] == 0 { 255 } else { 0 };
                         }
                     }
                 } else {
-                    px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+                    px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
                 }
             }
             premultiply(&mut px);
@@ -327,7 +327,8 @@ pub fn hbitmap_pixels(hbm: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
         if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
             return None;
         }
-        let stride = (w as usize) * 4;
+        let stride = (w as usize).checked_mul(4)?;
+        let byte_len = stride.checked_mul(h as usize)?;
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -336,12 +337,12 @@ pub fn hbitmap_pixels(hbm: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
-                biSizeImage: (stride * h as usize) as u32,
+                biSizeImage: u32::try_from(byte_len).ok()?,
                 ..Default::default()
             },
             ..Default::default()
         };
-        let mut px = vec![0u8; stride * h as usize];
+        let mut px = vec![0u8; byte_len];
         let dc = CreateCompatibleDC(None);
         if dc.is_invalid() {
             return None;
@@ -371,7 +372,7 @@ pub fn sanitize_pbgra(px: &mut [u8], force_opaque_if_mixed_zero: bool) {
     let mut zero_alpha = 0usize;
     let mut opaque_alpha = 0usize;
     let mut needs_premul = false;
-    for p in px.chunks_exact(4) {
+    for p in px.as_chunks::<4>().0 {
         let a = p[3];
         if a == 0 {
             zero_alpha += 1;
@@ -383,7 +384,7 @@ pub fn sanitize_pbgra(px: &mut [u8], force_opaque_if_mixed_zero: bool) {
     }
     if zero_alpha == total {
         // Provider returned 32-bit RGBX with all alpha bytes zeroed -> opaque.
-        for p in px.chunks_exact_mut(4) {
+        for p in px.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
         return;
@@ -391,9 +392,9 @@ pub fn sanitize_pbgra(px: &mut [u8], force_opaque_if_mixed_zero: bool) {
     if force_opaque_if_mixed_zero && zero_alpha > 0 && opaque_alpha == 0 && !needs_premul {
         // Some video/shell thumbnail providers return sparse garbage alpha values without
         // genuine transparency; treat as opaque if there is no RGB > A transparency signature.
-        let max_a = px.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+        let max_a = px.as_chunks::<4>().0.iter().map(|p| p[3]).max().unwrap_or(0);
         if max_a < 16 {
-            for p in px.chunks_exact_mut(4) {
+            for p in px.as_chunks_mut::<4>().0 {
                 p[3] = 255;
             }
             return;
@@ -402,7 +403,7 @@ pub fn sanitize_pbgra(px: &mut [u8], force_opaque_if_mixed_zero: bool) {
     if needs_premul {
         premultiply(px);
     } else {
-        for p in px.chunks_exact_mut(4) {
+        for p in px.as_chunks_mut::<4>().0 {
             let a = p[3];
             if a < 255 {
                 p[0] = p[0].min(a);
@@ -414,7 +415,7 @@ pub fn sanitize_pbgra(px: &mut [u8], force_opaque_if_mixed_zero: bool) {
 }
 
 pub fn premultiply(px: &mut [u8]) {
-    for p in px.chunks_exact_mut(4) {
+    for p in px.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;
         if a < 255 {
             p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
@@ -441,18 +442,6 @@ pub fn known_folder_icon(id: &windows::core::GUID) -> i32 {
         );
         windows::Win32::System::Com::CoTaskMemFree(Some(pidl as _));
         if r != 0 { sfi.iIcon } else { folder_icon() }
-    }
-}
-
-/// A system image list icon as an HICON (caller destroys it), e.g. for the window/taskbar icon.
-#[allow(dead_code)]
-pub fn hicon(index: i32, list: u8) -> Option<HICON> {
-    if index < 0 {
-        return None;
-    }
-    unsafe {
-        let il: IImageList = SHGetImageList(list as i32).ok()?;
-        il.GetIcon(index & 0x00FF_FFFF, ILD_TRANSPARENT.0).ok()
     }
 }
 

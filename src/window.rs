@@ -30,6 +30,7 @@ use crate::ui::{App, Button, Cursor, Effect, Hit, Input, Location, Mods};
 
 const TIMER_THEME: usize = 50;
 const TIMER_IDLE_TRIM: usize = 51;
+const TIMER_DEVICES: usize = 52;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
@@ -198,6 +199,9 @@ pub fn run(intent: crate::default_handler::LaunchIntent) -> Result<()> {
         theme::apply_to_window(hwnd, &theme);
         theme::apply_to_menus(&theme);
 
+        let mut gfx = Gfx::new()?;
+        gfx.set_text_scale(theme.text_scale);
+
         // Install system tray icon & global Win+V / Win+. keyboard hook (0% idle CPU).
         crate::tray::add_tray_icon(hwnd, app_icon(instance.into(), SM_CXSMICON));
         crate::tray::install_hotkeys(hwnd, instance.into());
@@ -208,9 +212,6 @@ pub fn run(intent: crate::default_handler::LaunchIntent) -> Result<()> {
         );
         crate::clipboard::spawn_screenshot_watcher(notifier.clone());
         let emoji = crate::emoji_picker::EmojiPicker::new(theme.clone());
-
-        let mut gfx = Gfx::new()?;
-        gfx.set_text_scale(theme.text_scale);
         let ui_scale = cfg.ui_scale;
         let mut app = App::new(cfg, theme, notifier.clone(), rx, images, loc);
         app.scale = (GetDpiForWindow(hwnd) as f32 / 96.0) * ui_scale;
@@ -311,9 +312,16 @@ pub fn run(intent: crate::default_handler::LaunchIntent) -> Result<()> {
 
 unsafe fn app_icon(instance: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
     let size = GetSystemMetrics(metric);
-    LoadImageW(Some(instance), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
-        .map(|h| HICON(h.0))
-        .unwrap_or_default()
+    LoadImageW(
+        Some(instance),
+        PCWSTR(1 as _),
+        IMAGE_ICON,
+        size,
+        size,
+        LR_DEFAULTCOLOR | LR_SHARED,
+    )
+    .map(|h| HICON(h.0))
+    .unwrap_or_default()
 }
 
 /// Saved placement if it's still on a connected monitor, else 80% of the work area, centered.
@@ -331,8 +339,8 @@ unsafe fn initial_placement(cfg: &Config) -> (i32, i32, i32, i32, bool) {
         Some(&mut work as *mut _ as _),
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
     );
-    let (ww, wh) = (work.right - work.left, work.bottom - work.top);
-    let (w, h) = (ww * 4 / 5, wh * 4 / 5);
+    let (ww, wh) = ((work.right - work.left).max(800), (work.bottom - work.top).max(600));
+    let (w, h) = ((ww * 4 / 5).max(560), (wh * 4 / 5).max(360));
     (work.left + (ww - w) / 2, work.top + (wh - h) / 2, w, h, false)
 }
 
@@ -391,14 +399,15 @@ unsafe fn paint(h: &mut Host) {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    unsafe {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         if let Some(r) = shell::forward_menu_msg(msg, wparam, lparam) {
             return r;
         }
         let r = handle(hwnd, msg, wparam, lparam);
         flush(hwnd);
         r
-    }
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
 fn to_input_point(h: &Host, l: LPARAM) -> (f32, f32) {
@@ -407,7 +416,7 @@ fn to_input_point(h: &Host, l: LPARAM) -> (f32, f32) {
 
 unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // Remove the standard caption but keep the resize borders; the tab strip is the title bar.
-    if msg == WM_NCCALCSIZE {
+    if msg == WM_NCCALCSIZE && lparam.0 != 0 {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         if style & WS_CAPTION.0 == WS_CAPTION.0 {
             let r = if wparam.0 != 0 {
@@ -428,9 +437,37 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             return LRESULT(0);
         }
     }
+    if msg == WM_DESTROY {
+        let _ = KillTimer(Some(hwnd), TIMER_THEME);
+        let _ = KillTimer(Some(hwnd), TIMER_IDLE_TRIM);
+        let _ = KillTimer(Some(hwnd), TIMER_DEVICES);
+        crate::tray::uninstall_hotkeys();
+        crate::tray::remove_tray_icon(hwnd);
+        let _ = windows::Win32::System::Ole::RevokeDragDrop(hwnd);
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Host;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if !ptr.is_null() {
+            let mut owned = Box::from_raw(ptr);
+            save_placement(hwnd, &mut owned.app.cfg);
+            owned.app.cfg.save();
+            owned.clipboard.shutdown(hwnd);
+            owned.emoji.shutdown();
+            for t in owned.app.tabs {
+                t.close();
+            }
+        }
+        PostQuitMessage(0);
+        return LRESULT(0);
+    }
     let Some(h) = host(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
+    if msg == crate::tray::taskbar_created_msg() && msg != 0 {
+        if let Ok(inst) = GetModuleHandleW(None) {
+            crate::tray::add_tray_icon(hwnd, app_icon(inst.into(), SM_CXSMICON));
+        }
+        return LRESULT(0);
+    }
     match msg {
         WM_PAINT => {
             let _ = ValidateRect(Some(hwnd), None);
@@ -440,13 +477,14 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
             let (w, ht) = ((lparam.0 & 0xffff) as u32, ((lparam.0 >> 16) & 0xffff) as u32);
-            if wparam.0 == SIZE_MINIMIZED as usize {
+            if wparam.0 == SIZE_MINIMIZED as usize || w == 0 || ht == 0 {
                 h.gfx.trim_bitmaps();
                 crate::platform::trim_working_set();
                 return LRESULT(0);
             }
+            let s = h.app.scale.max(0.25);
             h.gfx.resize(w, ht);
-            h.app.size = (w as f32 / h.app.scale, ht as f32 / h.app.scale);
+            h.app.size = (w as f32 / s, ht as f32 / s);
             h.app.maximized = IsZoomed(hwnd).as_bool();
             h.app.request_thumbnails();
             h.app.invalidate();
@@ -533,10 +571,17 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                save_placement(hwnd, &mut h.app.cfg);
+                h.app.cfg.save();
+            }
+            LRESULT(0)
+        }
         WM_COPYDATA => {
             let cds = lparam.0 as *const COPYDATASTRUCT;
             if !cds.is_null() && (*cds).dwData == COPYDATA_OPEN_TAB {
-                let raw = if !(*cds).lpData.is_null() && (*cds).cbData >= 2 {
+                let raw = if !(*cds).lpData.is_null() && (*cds).cbData >= 2 && (*cds).cbData <= 65_536 {
                     let units = std::slice::from_raw_parts(
                         (*cds).lpData as *const u16,
                         ((*cds).cbData as usize) / 2,
@@ -709,6 +754,7 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                     .and_then(|hs| char::decode_utf16([hs, u]).next())
                     .and_then(|r| r.ok())
             } else {
+                h.high_surrogate = None;
                 char::from_u32(u as u32)
             };
             if let Some(c) = c.filter(|c| !c.is_control()) {
@@ -722,6 +768,18 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 apply_theme(h);
             } else if wparam.0 == crate::clipboard::TIMER_CLIPBOARD_RETRY {
                 h.clipboard.retry_capture(hwnd);
+            } else if wparam.0 == TIMER_DEVICES {
+                let _ = KillTimer(Some(hwnd), TIMER_DEVICES);
+                h.app.nav.refresh_drives();
+                for i in 0..h.app.tabs.len() {
+                    if h.app.tabs[i].loc == Location::ThisPc
+                        || matches!(h.app.tabs[i].loc, Location::Shell(_))
+                    {
+                        let loc = h.app.tabs[i].loc.clone();
+                        h.app.load(i, loc, true);
+                    }
+                }
+                h.app.invalidate();
             } else if wparam.0 == TIMER_IDLE_TRIM {
                 if !h.app.is_animating() && h.app.pool.pending() == 0 {
                     h.app.release_thumbnails();
@@ -823,57 +881,39 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DEVICECHANGE => {
-            // DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE: drives came or went.
-            if matches!(wparam.0, 0x8000 | 0x8004) {
-                h.app.nav.refresh_drives();
-                for i in 0..h.app.tabs.len() {
-                    if h.app.tabs[i].loc == Location::ThisPc {
-                        h.app.load(i, Location::ThisPc, true);
-                    }
-                }
-                h.app.invalidate();
+            // DBT_DEVICEARRIVAL (0x8000), DBT_DEVICEREMOVECOMPLETE (0x8004), and
+            // DBT_DEVNODES_CHANGED (0x0007 — fired by Windows when MTP/WPD phones connect).
+            if matches!(wparam.0, 0x8000 | 0x8004 | 0x0007) {
+                SetTimer(Some(hwnd), TIMER_DEVICES, 450, None);
             }
             LRESULT(1)
         }
         WM_DPICHANGED => {
-            h.app.scale = (((wparam.0 >> 16) & 0xffff) as f32 / 96.0) * h.app.cfg.ui_scale;
-            let r = &*(lparam.0 as *const RECT);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            h.app.scale = ((((wparam.0 >> 16) & 0xffff) as f32 / 96.0) * h.app.cfg.ui_scale).max(0.25);
+            if lparam.0 != 0 {
+                let r = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             h.app.invalidate();
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
-            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            let s = h.app.scale;
-            let mut r = RECT { left: 0, top: 0, right: (560.0 * s) as i32, bottom: (360.0 * s) as i32 };
-            let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
-            let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE::default(), (s * 96.0) as u32);
-            mmi.ptMinTrackSize = POINT { x: r.right - r.left, y: r.bottom - r.top };
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            crate::tray::uninstall_hotkeys();
-            crate::tray::remove_tray_icon(hwnd);
-            let _ = windows::Win32::System::Ole::RevokeDragDrop(hwnd);
-            save_placement(hwnd, &mut h.app.cfg);
-            h.app.cfg.save();
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Host;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let mut host = Box::from_raw(ptr);
-            host.clipboard.shutdown(hwnd);
-            host.emoji.shutdown();
-            for t in host.app.tabs {
-                t.close();
+            if lparam.0 != 0 {
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                let s = h.app.scale.max(0.25);
+                let mut r = RECT { left: 0, top: 0, right: (560.0 * s) as i32, bottom: (360.0 * s) as i32 };
+                let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+                let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE::default(), (s * 96.0) as u32);
+                mmi.ptMinTrackSize = POINT { x: r.right - r.left, y: r.bottom - r.top };
             }
-            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -910,7 +950,7 @@ unsafe fn nc_hit_test(h: &Host, sx: i32, sy: i32) -> u32 {
     let (x, y) = (pt.x as f32 / h.app.scale, pt.y as f32 / h.app.scale);
     let w = rc.right as f32 / h.app.scale;
     // Always give Close / Maximize / Minimize buttons top priority (even if modal/lightbox is open).
-    if y >= 0.0 && y < TAB_H && x >= w - crate::ui::layout::CAPTION_W * 3.0 && x <= w {
+    if (0.0..TAB_H).contains(&y) && x >= w - crate::ui::layout::CAPTION_W * 3.0 && x <= w {
         if !IsZoomed(h.hwnd).as_bool() && pt.y < 3 {
             return if pt.x > rc.right - frame * 2 {
                 HTTOPRIGHT
@@ -1052,8 +1092,10 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
         Effect::ItemMenu { paths, x, y, extended } => {
             theme::apply_to_menus(&h.app.theme);
             let pt = client_to_screen(hwnd, scale, x, y);
-            let all_dirs = paths.iter().all(|p| p.is_dir());
-            let is_single_archive = paths.len() == 1
+            let is_shell = paths.iter().any(|p| shell::is_shell_path(p));
+            let all_dirs = !is_shell && paths.iter().all(|p| p.is_dir());
+            let is_single_archive = !is_shell
+                && paths.len() == 1
                 && paths[0]
                     .extension()
                     .and_then(|e| e.to_str())
@@ -1092,10 +1134,15 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
                         h.app.menu_chosen(None, id - OWN_BASE);
                     }
                 }
-                // The shell menu has "Pin to / Unpin from Quick access" among its verbs.
+                // The shell menu has "Pin to / Unpin from Quick access" among its verbs,
+                // and MTP delete/rename happens directly inside the shell verb.
                 MenuResult::Changed => {
                     if let Some(h) = host(hwnd) {
                         h.app.refresh_quick_access();
+                        if is_shell {
+                            h.app.refresh();
+                            h.app.nav.refresh_drives();
+                        }
                     }
                 }
                 _ => {}
@@ -1118,7 +1165,13 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
                 }
             }
         }
-        Effect::Open(p) => shell::open(hwnd, &p),
+        Effect::Open(p) => {
+            if shell::is_shell_path(&p) {
+                shell::open_shell_item(hwnd, &p.to_string_lossy());
+            } else {
+                shell::open(hwnd, &p);
+            }
+        }
         Effect::OpenWith(p) => shell::open_with(hwnd, &p),
         Effect::RunAsAdmin(p) => shell::run_as_admin(hwnd, &p),
         Effect::OpenApp { app, target } => {
@@ -1200,7 +1253,11 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
             crate::trash::empty_trash(h.app.notifier.clone());
         }
         Effect::SetClipboard { paths, cut } => {
-            shell::set_clipboard_files(hwnd, &paths, cut);
+            if paths.iter().any(|p| shell::is_shell_path(p)) {
+                shell::set_clipboard_shell_items(hwnd, &paths, cut);
+            } else {
+                shell::set_clipboard_files(hwnd, &paths, cut);
+            }
         }
         Effect::Paste(dir) => {
             if let Some((files, cut)) = shell::get_clipboard_files(hwnd) {
@@ -1219,7 +1276,46 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
                 } else {
                     shell::run_op(hwnd, Op::Copy(files, dir), notifier);
                 }
+            } else if shell::clipboard_has_any_items() {
+                // Files were copied from a virtual shell device (e.g. MTP phone).
+                let cut_hint = h.app.cut_shell_pending;
+                let notifier = h.app.notifier.clone();
+                h.app.pasted();
+                shell::paste_from_ole_clipboard(hwnd, dir, cut_hint, notifier);
             }
+        }
+        Effect::ShellNewFolder(parent) => {
+            let existing: Vec<String> = h
+                .app
+                .tab()
+                .entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            let mut name = "New folder".to_string();
+            let mut n = 2;
+            while existing.iter().any(|e| e.eq_ignore_ascii_case(&name)) {
+                name = format!("New folder ({n})");
+                n += 1;
+            }
+            h.app.tab_mut().pending_select = Some((name, true));
+            shell::shell_new_folder(hwnd, parent, existing, h.app.notifier.clone());
+        }
+        Effect::ShellRename {
+            item,
+            parent,
+            new_name,
+        } => {
+            shell::shell_rename(hwnd, item, parent, new_name, h.app.notifier.clone());
+        }
+        Effect::ShellDelete { paths, parent } => {
+            shell::shell_delete(hwnd, paths, parent, h.app.notifier.clone());
+        }
+        Effect::ShellPaste(dest) => {
+            let cut_hint = h.app.cut_shell_pending;
+            let notifier = h.app.notifier.clone();
+            h.app.pasted();
+            shell::shell_paste(hwnd, dest, cut_hint, notifier);
         }
         Effect::Drag(paths) => {
             shell::drag(hwnd, &paths);

@@ -7,19 +7,21 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use windows::core::{implement, w, Interface, Ref, Result, BOOL, PCSTR, PCWSTR, PSTR};
+use windows::core::{implement, w, Interface, Ref, Result, PCSTR, PCWSTR, PSTR};
 use windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, POINTL, WPARAM,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IDataObject, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Ole::{
     IDropTarget, IDropTarget_Impl, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
     DROPEFFECT_MOVE, DROPEFFECT_NONE,
@@ -32,6 +34,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::msg::{Msg, Notifier};
 use crate::platform::{path_from_wide, wide};
 
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 /// Shell item for a filesystem path.
 pub fn item(path: &Path) -> Result<IShellItem> {
     unsafe { SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()), None) }
@@ -40,17 +54,33 @@ pub fn item(path: &Path) -> Result<IShellItem> {
 /// Shell item array for paths (must share a parent folder for context menus).
 pub fn item_array(paths: &[PathBuf]) -> Result<IShellItemArray> {
     unsafe {
+        let mut owned: Vec<Vec<u8>> = Vec::new();
         let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+        let mut to_free: Vec<*mut ITEMIDLIST> = Vec::new();
         for p in paths {
+            let ps = p.to_string_lossy();
+            if ps.starts_with("::") {
+                if let Some(bytes) = cached_shell_pidl(&ps) {
+                    owned.push(bytes);
+                    continue;
+                }
+            }
             let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
             if SHParseDisplayName(PCWSTR(wide(p).as_ptr()), None, &mut pidl, 0, None).is_ok()
                 && !pidl.is_null()
             {
                 pidls.push(pidl);
+                to_free.push(pidl);
             }
         }
+        for b in &owned {
+            pidls.push(b.as_ptr() as *const ITEMIDLIST);
+        }
+        if pidls.is_empty() {
+            return Err(windows::core::Error::empty());
+        }
         let r = SHCreateShellItemArrayFromIDLists(&pidls);
-        for p in pidls {
+        for p in to_free {
             CoTaskMemFree(Some(p as _));
         }
         r
@@ -109,8 +139,14 @@ pub fn open_with(hwnd: HWND, path: &Path) {
 }
 
 pub fn open_terminal(dir: &Path) {
-    let d = dir.to_string_lossy().trim_end_matches('\\').to_string();
-    let args = wide(format!("-d \"{d}\\\""));
+    let cleaned = dir.to_string_lossy().replace('"', "");
+    let d = cleaned.trim_end_matches('\\');
+    let d = if d.ends_with(':') {
+        format!("{d}\\\\")
+    } else {
+        d.to_string()
+    };
+    let args = wide(format!("-d \"{d}\""));
     let dirw = wide(dir);
     unsafe {
         let r = ShellExecuteW(
@@ -150,7 +186,7 @@ pub fn resolve_link(path: &Path) -> Option<PathBuf> {
 
 pub fn properties(hwnd: HWND, paths: &[PathBuf]) {
     unsafe {
-        if paths.len() == 1 {
+        if paths.len() == 1 && !is_shell_path(&paths[0]) {
             let _ = SHObjectProperties(
                 Some(hwnd),
                 SHOP_FILEPATH,
@@ -158,6 +194,22 @@ pub fn properties(hwnd: HWND, paths: &[PathBuf]) {
                 PCWSTR::null(),
             );
         } else if let Ok(arr) = item_array(paths) {
+            if paths.len() == 1 && is_shell_path(&paths[0]) {
+                if let Ok(cm) = arr.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) {
+                    let info = CMINVOKECOMMANDINFOEX {
+                        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                        fMask: SEE_MASK_UNICODE,
+                        hwnd,
+                        lpVerb: PCSTR(c"properties".as_ptr() as *const u8),
+                        lpVerbW: w!("properties"),
+                        nShow: SW_SHOWNORMAL.0,
+                        ..Default::default()
+                    };
+                    if cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO).is_ok() {
+                        return;
+                    }
+                }
+            }
             if let Ok(data) = arr.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) {
                 let _ = SHMultiFileProperties(&data, 0);
             }
@@ -181,23 +233,20 @@ pub fn forward_menu_msg(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRES
     ) {
         return None;
     }
-    ACTIVE_MENU.with(|m| {
-        let m = m.borrow();
-        let cm = m.as_ref()?;
-        unsafe {
-            if let Ok(cm3) = cm.cast::<IContextMenu3>() {
-                let mut result = LRESULT(0);
-                if cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut result)).is_ok() {
-                    return Some(result);
-                }
-            } else if let Ok(cm2) = cm.cast::<IContextMenu2>() {
-                if cm2.HandleMenuMsg(msg, wparam, lparam).is_ok() {
-                    return Some(LRESULT(0));
-                }
+    let cm = ACTIVE_MENU.with(|m| m.borrow().clone())?;
+    unsafe {
+        if let Ok(cm3) = cm.cast::<IContextMenu3>() {
+            let mut result = LRESULT(0);
+            if cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut result)).is_ok() {
+                return Some(result);
+            }
+        } else if let Ok(cm2) = cm.cast::<IContextMenu2>() {
+            if cm2.HandleMenuMsg(msg, wparam, lparam).is_ok() {
+                return Some(LRESULT(0));
             }
         }
-        None
-    })
+    }
+    None
 }
 
 fn verb_of(cm: &IContextMenu, id: u32) -> String {
@@ -256,7 +305,7 @@ fn invoke(cm: &IContextMenu, hwnd: HWND, id: u32, pt: POINT, dir: Option<&Path>)
 }
 
 fn track(menu: HMENU, cm: Option<&IContextMenu>, hwnd: HWND, pt: POINT) -> u32 {
-    ACTIVE_MENU.with(|m| *m.borrow_mut() = cm.cloned());
+    let prev = ACTIVE_MENU.with(|m| m.replace(cm.cloned()));
     let id = unsafe {
         let _ = SetForegroundWindow(hwnd);
         let r = TrackPopupMenuEx(
@@ -270,7 +319,7 @@ fn track(menu: HMENU, cm: Option<&IContextMenu>, hwnd: HWND, pt: POINT) -> u32 {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         r
     };
-    ACTIVE_MENU.with(|m| *m.borrow_mut() = None);
+    ACTIVE_MENU.with(|m| *m.borrow_mut() = prev);
     id.0 as u32
 }
 
@@ -324,14 +373,15 @@ pub fn item_menu(
             }
             let _ = InsertMenuW(menu, pos, MF_BYPOSITION | MF_SEPARATOR, 0, None);
         }
+        let is_shell = paths.first().is_some_and(|p| is_shell_path(p));
         let id = track(menu, Some(&cm), hwnd, pt);
         let result = if id >= OWN_BASE {
             MenuResult::Own(id)
         } else if id >= 1 {
             let verb = verb_of(&cm, id - 1);
-            if verb == "rename" {
+            if !is_shell && verb == "rename" {
                 MenuResult::Rename
-            } else if verb == "delete" {
+            } else if !is_shell && verb == "delete" {
                 let shift_now = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
                     windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
                 ) < 0;
@@ -339,7 +389,11 @@ pub fn item_menu(
                     permanent: extended || shift_now,
                 }
             } else {
-                let dir = paths.first().and_then(|p| p.parent());
+                let dir = if is_shell {
+                    None
+                } else {
+                    paths.first().and_then(|p| p.parent())
+                };
                 invoke(&cm, hwnd, id - 1, pt, dir);
                 MenuResult::Changed
             }
@@ -395,7 +449,9 @@ pub fn background_menu(
                     let _ = AppendMenuW(sub, flags, *id as usize, PCWSTR(t.as_ptr()));
                 }
                 let l = wide(label);
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(l.as_ptr()));
+                if AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(l.as_ptr())).is_err() {
+                    let _ = DestroyMenu(sub);
+                }
             }
         }
         append_own(menu, own, false);
@@ -436,7 +492,9 @@ pub fn popup(hwnd: HWND, pt: POINT, items: &[(u32, String, bool, bool)]) -> Opti
         let root = CreatePopupMenu().ok()?;
         let mut stack = vec![root];
         for (id, text, checked, enabled) in items {
-            let menu = *stack.last().unwrap();
+            let Some(&menu) = stack.last() else {
+                break;
+            };
             if text == "-" {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                 continue;
@@ -444,8 +502,11 @@ pub fn popup(hwnd: HWND, pt: POINT, items: &[(u32, String, bool, bool)]) -> Opti
             if let Some(title) = text.strip_prefix('>') {
                 if let Ok(sub) = CreatePopupMenu() {
                     let t = wide(title);
-                    let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
-                    stack.push(sub);
+                    if AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr())).is_ok() {
+                        stack.push(sub);
+                    } else {
+                        let _ = DestroyMenu(sub);
+                    }
                 }
                 continue;
             }
@@ -496,7 +557,7 @@ pub fn run_op(hwnd: HWND, op: Op, notifier: Notifier) {
     }
     let h = hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let hwnd = HWND(h as *mut _);
         let mut folders: Vec<PathBuf> = Vec::new();
         let r = (|| -> Result<()> {
@@ -595,6 +656,9 @@ fn open_clipboard(hwnd: HWND) -> bool {
 
 /// Puts files on the clipboard (CF_HDROP + Preferred DropEffect), as Explorer's Copy/Cut do.
 pub fn set_clipboard_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
     // DROPFILES header (20 bytes) followed by double-null-terminated UTF-16 paths.
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
@@ -626,7 +690,8 @@ pub fn set_clipboard_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
         if !ok {
             let _ = GlobalFree(Some(hdrop));
         }
-        if SetClipboardData(drop_effect_format(), Some(HANDLE(heffect.0))).is_err() {
+        let eff_fmt = drop_effect_format();
+        if eff_fmt == 0 || SetClipboardData(eff_fmt, Some(HANDLE(heffect.0))).is_err() {
             let _ = GlobalFree(Some(heffect));
         }
         let _ = CloseClipboard();
@@ -638,6 +703,109 @@ pub fn clipboard_has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
 }
 
+fn shell_idlist_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("Shell IDList Array")) }
+}
+
+/// True when the clipboard holds filesystem files (`CF_HDROP`) OR virtual shell items
+/// (e.g. files copied from an MTP phone via `Shell IDList Array`).
+pub fn clipboard_has_any_items() -> bool {
+    clipboard_has_files()
+        || unsafe { IsClipboardFormatAvailable(shell_idlist_format()).is_ok() }
+}
+
+/// Reads the `Preferred DropEffect` from an OLE `IDataObject` (copy vs move/cut).
+unsafe fn data_object_is_cut(data: &IDataObject) -> Option<bool> {
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    let fmt = FORMATETC {
+        cfFormat: drop_effect_format() as u16,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    let mut med = data.GetData(&fmt).ok()?;
+    let mut is_cut = None;
+    if med.tymed == TYMED_HGLOBAL.0 as u32 {
+        let h = HGLOBAL(med.u.hGlobal.0);
+        if !h.0.is_null() && GlobalSize(h) >= std::mem::size_of::<u32>() {
+            let p = GlobalLock(h) as *const u32;
+            if !p.is_null() {
+                is_cut = Some((*p & DROPEFFECT_MOVE.0) != 0);
+                let _ = GlobalUnlock(h);
+            }
+        }
+    }
+    windows::Win32::System::Ole::ReleaseStgMedium(&mut med);
+    is_cut
+}
+
+/// Puts virtual shell items (e.g. MTP phone files/folders) on the OLE clipboard using the
+/// shell's own `IDataObject` — matching default Windows Explorer exactly.
+pub fn set_clipboard_shell_items(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
+    let _ = hwnd;
+    let Ok(arr) = item_array(paths) else {
+        return false;
+    };
+    unsafe {
+        let Ok(data) = arr.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else {
+            return false;
+        };
+        // Best-effort hint for Cut vs Copy; some MTP providers ignore SetData so callers also
+        // keep a local fallback flag.
+        let effect = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
+        if let Some(heffect) = global_from(&effect.to_le_bytes()) {
+            use windows::Win32::System::Com::{
+                DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+            };
+            let fmt = FORMATETC {
+                cfFormat: drop_effect_format() as u16,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            let med = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: heffect },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            };
+            if data.SetData(&fmt, &med, true).is_err() {
+                let _ = GlobalFree(Some(heffect));
+            }
+        }
+        windows::Win32::System::Ole::OleSetClipboard(&data).is_ok()
+    }
+}
+
+/// Pastes OLE clipboard items (e.g. files copied from an MTP phone) into a normal PC folder.
+pub fn paste_from_ole_clipboard(hwnd: HWND, dest_dir: PathBuf, cut_hint: bool, notifier: Notifier) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+        let hwnd = HWND(h as *mut _);
+        let r = (|| -> Result<()> {
+            let data = windows::Win32::System::Ole::OleGetClipboard()?;
+            let is_cut = data_object_is_cut(&data).unwrap_or(cut_hint);
+            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            fo.SetOwnerWindow(hwnd)?;
+            fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
+            let dest = item(&dest_dir)?;
+            if is_cut {
+                fo.MoveItems(&data, &dest)?;
+            } else {
+                fo.CopyItems(&data, &dest)?;
+            }
+            fo.PerformOperations()?;
+            Ok(())
+        })();
+        let _ = r;
+        notifier.send(Msg::OpDone {
+            folders: vec![dest_dir],
+        });
+    });
+}
+
 /// Files on the clipboard and whether they were cut.
 pub fn get_clipboard_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
     if !clipboard_has_files() || !open_clipboard(hwnd) {
@@ -647,7 +815,7 @@ pub fn get_clipboard_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
         (|| {
             let h = GetClipboardData(CF_HDROP.0 as u32).ok()?;
             let hdrop = HDROP(h.0);
-            let n = DragQueryFileW(hdrop, u32::MAX, None);
+            let n = DragQueryFileW(hdrop, u32::MAX, None).min(100_000);
             let mut files = Vec::with_capacity(n as usize);
             for i in 0..n {
                 let len = DragQueryFileW(hdrop, i, None);
@@ -657,10 +825,13 @@ pub fn get_clipboard_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
             }
             let mut cut = false;
             if let Ok(he) = GetClipboardData(drop_effect_format()) {
-                let p = GlobalLock(HGLOBAL(he.0)) as *const u32;
-                if !p.is_null() {
-                    cut = *p & DROPEFFECT_MOVE.0 != 0;
-                    let _ = GlobalUnlock(HGLOBAL(he.0));
+                let hg = HGLOBAL(he.0);
+                if GlobalSize(hg) >= std::mem::size_of::<u32>() {
+                    let p = GlobalLock(hg) as *const u32;
+                    if !p.is_null() {
+                        cut = *p & DROPEFFECT_MOVE.0 != 0;
+                        let _ = GlobalUnlock(hg);
+                    }
                 }
             }
             Some((files, cut))
@@ -748,33 +919,42 @@ fn shell_drop_target(hwnd: HWND, path: &Path) -> Option<IDropTarget> {
 impl DropTarget_Impl {
     /// Switches the delegate when the cursor moves onto a different folder.
     fn retarget(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) {
+        if effect.is_null() {
+            return;
+        }
         let p = POINT { x: pt.x, y: pt.y };
         let path = self.host.target_at(p);
-        let mut st = self.state.borrow_mut();
-        if st.path != path {
-            if let Some(t) = st.target.take() {
-                unsafe {
-                    let _ = t.DragLeave();
-                }
-            }
-            st.path = path.clone();
-            if let (Some(path), Some(data)) = (&path, st.data.clone()) {
-                if let Some(t) = shell_drop_target(self.hwnd, path) {
-                    let mut e = unsafe { *effect };
+        let mut highlight_update: Option<Option<PathBuf>> = None;
+        {
+            let mut st = self.state.borrow_mut();
+            if st.path != path {
+                if let Some(t) = st.target.take() {
                     unsafe {
-                        let _ = t.DragEnter(&data, keys, *pt, &mut e);
+                        let _ = t.DragLeave();
                     }
-                    st.target = Some(t);
+                }
+                st.path = path.clone();
+                if let (Some(path), Some(data)) = (&path, st.data.clone()) {
+                    if let Some(t) = shell_drop_target(self.hwnd, path) {
+                        let mut e = unsafe { *effect };
+                        unsafe {
+                            let _ = t.DragEnter(&data, keys, *pt, &mut e);
+                        }
+                        st.target = Some(t);
+                    }
+                }
+                highlight_update = Some(path);
+            }
+            unsafe {
+                if let Some(t) = &st.target {
+                    let _ = t.DragOver(keys, *pt, effect);
+                } else {
+                    *effect = DROPEFFECT_NONE;
                 }
             }
-            self.host.set_drop_highlight(path.as_deref());
         }
-        unsafe {
-            if let Some(t) = &st.target {
-                let _ = t.DragOver(keys, *pt, effect);
-            } else {
-                *effect = DROPEFFECT_NONE;
-            }
+        if let Some(hp) = highlight_update {
+            self.host.set_drop_highlight(hp.as_deref());
         }
     }
 }
@@ -787,6 +967,9 @@ impl IDropTarget_Impl for DropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
+        if pdweffect.is_null() {
+            return Ok(());
+        }
         let data = pdataobj.ok()?.clone();
         {
             let mut st = self.state.borrow_mut();
@@ -798,9 +981,9 @@ impl IDropTarget_Impl for DropTarget_Impl {
         let allowed = unsafe { *pdweffect };
         self.retarget(grfkeystate, pt, pdweffect);
         if let Some(h) = &self.helper {
-            let mut p = POINT { x: pt.x, y: pt.y };
+            let p = POINT { x: pt.x, y: pt.y };
             unsafe {
-                let _ = h.DragEnter(self.hwnd, &data, &mut p, *pdweffect);
+                let _ = h.DragEnter(self.hwnd, &data, &p, *pdweffect);
             }
         }
         let _ = allowed;
@@ -813,11 +996,14 @@ impl IDropTarget_Impl for DropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
+        if pdweffect.is_null() {
+            return Ok(());
+        }
         self.retarget(grfkeystate, pt, pdweffect);
         if let Some(h) = &self.helper {
-            let mut p = POINT { x: pt.x, y: pt.y };
+            let p = POINT { x: pt.x, y: pt.y };
             unsafe {
-                let _ = h.DragOver(&mut p, *pdweffect);
+                let _ = h.DragOver(&p, *pdweffect);
             }
         }
         Ok(())
@@ -848,13 +1034,16 @@ impl IDropTarget_Impl for DropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
+        if pdweffect.is_null() {
+            return Ok(());
+        }
         self.retarget(grfkeystate, pt, pdweffect);
         let target = self.state.borrow_mut().target.take();
         if let Some(h) = &self.helper {
             if let Ok(data) = pdataobj.ok() {
-                let mut p = POINT { x: pt.x, y: pt.y };
+                let p = POINT { x: pt.x, y: pt.y };
                 unsafe {
-                    let _ = h.Drop(data, &mut p, *pdweffect);
+                    let _ = h.Drop(data, &p, *pdweffect);
                 }
             }
         }
@@ -877,9 +1066,6 @@ pub fn register_drop_target(hwnd: HWND, host: Box<dyn DropHost>) {
         let _ = windows::Win32::System::Ole::RegisterDragDrop(hwnd, &target);
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: BOOL) {}
 
 // ---- Quick access -------------------------------------------------------------------------------
 
@@ -1064,4 +1250,608 @@ fn unpin_from_home_namespace(hwnd: HWND, target: &Path) -> bool {
         }
     }
     false
+}
+
+// ---- portable devices (MTP / WPD / virtual This PC namespace items) ---------------------------
+
+pub const THIS_PC_PARSING: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+
+#[derive(Default)]
+struct ShellMetaCache {
+    names: std::collections::HashMap<String, String>,
+    parents: std::collections::HashMap<String, Option<String>>,
+    icons: std::collections::HashMap<String, i32>,
+    /// Exact binary PIDLs from enumeration — required because Windows WPD/MTP fails
+    /// `SHCreateItemFromParsingName` on deep `SID-{...}` and child object paths.
+    pidls: std::collections::HashMap<String, Vec<u8>>,
+}
+
+fn shell_meta() -> &'static std::sync::Mutex<ShellMetaCache> {
+    static C: std::sync::OnceLock<std::sync::Mutex<ShellMetaCache>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+unsafe fn pidl_to_bytes(pidl: *const ITEMIDLIST) -> Vec<u8> {
+    if pidl.is_null() {
+        return Vec::new();
+    }
+    let mut cur = pidl as *const u8;
+    let mut total = 0usize;
+    loop {
+        let cb = u16::from_le_bytes([*cur, *cur.add(1)]) as usize;
+        if cb == 0 {
+            total += 2;
+            break;
+        }
+        if cb < 2 || total + cb > 65_536 {
+            return Vec::new();
+        }
+        total += cb;
+        cur = cur.add(cb);
+    }
+    std::slice::from_raw_parts(pidl as *const u8, total).to_vec()
+}
+
+fn cached_shell_pidl(parsing: &str) -> Option<Vec<u8>> {
+    shell_meta()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pidls
+        .get(parsing)
+        .cloned()
+}
+
+/// Resolves an `IShellItem` from a shell parsing path, preferring the cached exact PIDL
+/// so MTP/WPD storage volumes (`SID-{...}`) and nested phone folders always bind reliably.
+fn resolve_shell_item(parsing: &str) -> std::result::Result<IShellItem, ()> {
+    unsafe {
+        if let Some(bytes) = cached_shell_pidl(parsing) {
+            if let Ok(it) = SHCreateItemFromIDList::<IShellItem>(bytes.as_ptr() as *const ITEMIDLIST) {
+                return Ok(it);
+            }
+        }
+        let pw = wide(parsing);
+        SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(pw.as_ptr()), None).map_err(|_| ())
+    }
+}
+
+/// True for Windows Shell namespace parsing paths (such as MTP phones under This PC).
+pub fn is_shell_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.starts_with("::")
+}
+
+/// True when `parsing` refers to the This PC root namespace.
+pub fn is_this_pc_parsing(parsing: &str) -> bool {
+    parsing.eq_ignore_ascii_case(THIS_PC_PARSING)
+}
+
+fn cache_shell_meta(parsing: &str, name: &str, parent: Option<String>, icon: i32, pidl: Option<Vec<u8>>) {
+    let mut c = shell_meta().lock().unwrap_or_else(|e| e.into_inner());
+    if !name.is_empty() {
+        c.names.insert(parsing.to_string(), name.to_string());
+    }
+    c.parents.insert(parsing.to_string(), parent);
+    if icon >= 0 {
+        c.icons.insert(parsing.to_string(), icon);
+    }
+    if let Some(b) = pidl {
+        if !b.is_empty() {
+            c.pidls.insert(parsing.to_string(), b);
+        }
+    }
+}
+
+fn item_display_name(it: &IShellItem, form: SIGDN) -> Option<String> {
+    unsafe {
+        let p = it.GetDisplayName(form).ok()?;
+        let s = String::from_utf16_lossy(p.as_wide());
+        CoTaskMemFree(Some(p.0 as _));
+        Some(s)
+    }
+}
+
+fn item_pidl_icon_type(it: &IShellItem) -> (i32, String, Option<Vec<u8>>) {
+    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    unsafe {
+        let Ok(pidl) = SHGetIDListFromObject(it) else {
+            return (crate::icons::folder_icon(), String::new(), None);
+        };
+        let bytes = pidl_to_bytes(pidl);
+        let mut sfi = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(
+            PCWSTR(pidl as *const u16),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_TYPENAME,
+        );
+        CoTaskMemFree(Some(pidl as _));
+        let pidl_opt = (!bytes.is_empty()).then_some(bytes);
+        if ok != 0 {
+            let ty = crate::platform::from_wide(&sfi.szTypeName);
+            (sfi.iIcon, ty, pidl_opt)
+        } else {
+            (crate::icons::folder_icon(), String::new(), pidl_opt)
+        }
+    }
+}
+
+fn item_storage_space(it: &IShellItem) -> Option<(u64, u64)> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
+    unsafe {
+        let i2: IShellItem2 = it.cast().ok()?;
+        let mut cap_key = PROPERTYKEY::default();
+        let mut free_key = PROPERTYKEY::default();
+        if PSGetPropertyKeyFromName(w!("System.Capacity"), &mut cap_key).is_err()
+            || PSGetPropertyKeyFromName(w!("System.FreeSpace"), &mut free_key).is_err()
+        {
+            return None;
+        }
+        let total = i2.GetUInt64(&cap_key).ok()?;
+        if total == 0 {
+            return None;
+        }
+        let free = i2.GetUInt64(&free_key).unwrap_or(0).min(total);
+        Some((total, free))
+    }
+}
+
+fn item_size_and_mtime(it: &IShellItem) -> (u64, u64) {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
+    unsafe {
+        let Ok(i2) = it.cast::<IShellItem2>() else {
+            return (0, 0);
+        };
+        let mut sz_key = PROPERTYKEY::default();
+        let size = if PSGetPropertyKeyFromName(w!("System.Size"), &mut sz_key).is_ok() {
+            i2.GetUInt64(&sz_key).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut dt_key = PROPERTYKEY::default();
+        let mtime = if PSGetPropertyKeyFromName(w!("System.DateModified"), &mut dt_key).is_ok() {
+            match i2.GetFileTime(&dt_key) {
+                Ok(ft) => {
+                    let v = (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64;
+                    // MTP often reports 1899-12-30 (or 0) for folders/items without timestamps.
+                    if v < 94_354_848_000_000_000 { 0 } else { v }
+                }
+                Err(_) => 0,
+            }
+        } else {
+            0
+        };
+        (size, mtime)
+    }
+}
+
+fn entry_from_shell_item(
+    it: &IShellItem,
+    parent_parsing: Option<String>,
+) -> Option<crate::fs::Entry> {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    use windows::Win32::System::SystemServices::{
+        SFGAO_FOLDER, SFGAO_HIDDEN, SFGAO_NONENUMERATED, SFGAO_STREAM,
+    };
+    unsafe {
+        let mask = SFGAO_FOLDER | SFGAO_STREAM | SFGAO_HIDDEN | SFGAO_NONENUMERATED;
+        let attrs = it.GetAttributes(mask).unwrap_or_default();
+        if attrs.0 & SFGAO_NONENUMERATED.0 != 0 {
+            return None;
+        }
+        let parsing = item_display_name(it, SIGDN_DESKTOPABSOLUTEPARSING)?;
+        if !parsing.starts_with("::") {
+            return None;
+        }
+        let name = item_display_name(it, SIGDN_NORMALDISPLAY).unwrap_or_else(|| parsing.clone());
+        let is_dir = (attrs.0 & SFGAO_FOLDER.0 != 0) && (attrs.0 & SFGAO_STREAM.0 == 0);
+        let (icon, mut type_name, pidl_bytes) = item_pidl_icon_type(it);
+        if type_name.is_empty() {
+            type_name = if is_dir {
+                "File folder".into()
+            } else {
+                "File".into()
+            };
+        }
+        let drive = if is_dir { item_storage_space(it) } else { None };
+        let (raw_size, modified) = item_size_and_mtime(it);
+        let size = drive.map(|(t, _)| t).unwrap_or(raw_size);
+        let ext = if is_dir {
+            String::new()
+        } else {
+            match name.rfind('.') {
+                Some(i) if i > 0 || name.len() > 1 => name[i..].to_lowercase(),
+                _ => String::new(),
+            }
+        };
+        cache_shell_meta(&parsing, &name, parent_parsing, icon, pidl_bytes);
+        let fs_attrs = if is_dir { FILE_ATTRIBUTE_DIRECTORY.0 } else { 0 }
+            | if attrs.0 & SFGAO_HIDDEN.0 != 0 {
+                windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN.0
+            } else {
+                0
+            };
+        Some(crate::fs::Entry {
+            name,
+            path: PathBuf::from(parsing),
+            is_dir,
+            size,
+            size_known: !is_dir || drive.is_some(),
+            modified,
+            attrs: fs_attrs,
+            type_name: type_name.into(),
+            icon,
+            is_admin: false,
+            aspect: 1.55,
+            thumb: crate::fs::Thumb::Unknown,
+            drive,
+            ext,
+        })
+    }
+}
+
+/// Non-filesystem devices under This PC (MTP phones, PTP cameras, tablets, etc.).
+pub fn list_portable_devices() -> Vec<crate::fs::Entry> {
+    use windows::Win32::System::SystemServices::SFGAO_FILESYSTEM;
+    unsafe {
+        let Ok(pc) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+            w!("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+            None,
+        ) else {
+            return Vec::new();
+        };
+        let Ok(items) = pc.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        loop {
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            if items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(it) = batch[0].take() else { break };
+            let attrs = it.GetAttributes(SFGAO_FILESYSTEM).unwrap_or_default();
+            // Skip normal drive letters (C:\, D:\, ...) — those come from GetLogicalDrives.
+            if attrs.0 & SFGAO_FILESYSTEM.0 != 0 {
+                continue;
+            }
+            if let Some(entry) = entry_from_shell_item(&it, None) {
+                if !entry.hidden() {
+                    out.push(entry);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Lists children of a virtual shell folder (portable device, storage volume, or subfolder).
+pub fn list_shell_folder(
+    parsing: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::result::Result<Vec<crate::fs::Entry>, String> {
+    unsafe {
+        let folder = resolve_shell_item(parsing)
+            .map_err(|_| "This device is no longer available.".to_string())?;
+        // Ensure the folder itself is cached with its real name/icon/parent/pidl.
+        let self_name = item_display_name(&folder, SIGDN_NORMALDISPLAY).unwrap_or_default();
+        let self_parent = folder
+            .GetParent()
+            .ok()
+            .and_then(|p| item_display_name(&p, SIGDN_DESKTOPABSOLUTEPARSING))
+            .filter(|s| !is_this_pc_parsing(s) && s.starts_with("::"));
+        let (self_icon, _, self_pidl) = item_pidl_icon_type(&folder);
+        cache_shell_meta(parsing, &self_name, self_parent, self_icon, self_pidl);
+
+        let items = folder
+            .BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems)
+            .map_err(|_| "This device cannot be opened right now. Make sure it is unlocked and set to File Transfer mode.".to_string())?;
+        let mut out = Vec::new();
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            if items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(it) = batch[0].take() else { break };
+            if let Some(entry) = entry_from_shell_item(&it, Some(parsing.to_string())) {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Cached (or queried) display name for a shell parsing path.
+pub fn shell_display_name(parsing: &str) -> String {
+    if let Some(n) = shell_meta()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .names
+        .get(parsing)
+        .cloned()
+    {
+        return n;
+    }
+    unsafe {
+        if let Ok(it) = resolve_shell_item(parsing) {
+            if let Some(n) = item_display_name(&it, SIGDN_NORMALDISPLAY) {
+                let (ic, _, pidl) = item_pidl_icon_type(&it);
+                let par = it
+                    .GetParent()
+                    .ok()
+                    .and_then(|p| item_display_name(&p, SIGDN_DESKTOPABSOLUTEPARSING))
+                    .filter(|s| !is_this_pc_parsing(s) && s.starts_with("::"));
+                cache_shell_meta(parsing, &n, par, ic, pidl);
+                return n;
+            }
+        }
+    }
+    "Device".into()
+}
+
+/// Cached (or queried) system image list icon index for a shell parsing path.
+pub fn shell_icon(parsing: &str) -> i32 {
+    if let Some(&ic) = shell_meta()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .icons
+        .get(parsing)
+    {
+        return ic;
+    }
+    unsafe {
+        if let Ok(it) = resolve_shell_item(parsing) {
+            let (ic, _, pidl) = item_pidl_icon_type(&it);
+            let n = item_display_name(&it, SIGDN_NORMALDISPLAY).unwrap_or_default();
+            let par = it
+                .GetParent()
+                .ok()
+                .and_then(|p| item_display_name(&p, SIGDN_DESKTOPABSOLUTEPARSING))
+                .filter(|s| !is_this_pc_parsing(s) && s.starts_with("::"));
+            cache_shell_meta(parsing, &n, par, ic, pidl);
+            return ic;
+        }
+    }
+    crate::icons::folder_icon()
+}
+
+/// Parent parsing path inside the shell namespace, or `None` when directly under This PC.
+pub fn shell_parent(parsing: &str) -> Option<String> {
+    if let Some(par) = shell_meta()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .parents
+        .get(parsing)
+        .cloned()
+    {
+        return par;
+    }
+    unsafe {
+        let it = resolve_shell_item(parsing).ok()?;
+        let par = it
+            .GetParent()
+            .ok()
+            .and_then(|p| item_display_name(&p, SIGDN_DESKTOPABSOLUTEPARSING))
+            .filter(|s| !is_this_pc_parsing(s) && s.starts_with("::"));
+        let n = item_display_name(&it, SIGDN_NORMALDISPLAY).unwrap_or_default();
+        cache_shell_meta(parsing, &n, par.clone(), -1, None);
+        par
+    }
+}
+
+/// Ancestor chain `[(parsing, display_name), ...]` from the top portable device down to `parsing`.
+pub fn shell_ancestors(parsing: &str) -> Vec<(String, String)> {
+    let mut chain = Vec::new();
+    let mut cur = Some(parsing.to_string());
+    let mut seen = 0usize;
+    while let Some(p) = cur {
+        if seen >= 32 {
+            break;
+        }
+        seen += 1;
+        let name = shell_display_name(&p);
+        let par = shell_parent(&p);
+        chain.push((p, name));
+        cur = par;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Opens a file stored inside a non-filesystem shell location (e.g. an MTP phone).
+pub fn open_shell_item(hwnd: HWND, parsing: &str) {
+    unsafe {
+        if let Some(bytes) = cached_shell_pidl(parsing) {
+            let mut sei = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_IDLIST | SEE_MASK_INVOKEIDLIST,
+                hwnd,
+                lpIDList: bytes.as_ptr() as _,
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            let _ = ShellExecuteExW(&mut sei);
+            return;
+        }
+        let pw = wide(parsing);
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(pw.as_ptr()), None, &mut pidl, 0, None).is_ok()
+            && !pidl.is_null()
+        {
+            let mut sei = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_IDLIST | SEE_MASK_INVOKEIDLIST,
+                hwnd,
+                lpIDList: pidl as _,
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            let _ = ShellExecuteExW(&mut sei);
+            CoTaskMemFree(Some(pidl as _));
+        }
+    }
+}
+
+/// Creates a new folder inside a virtual shell folder (e.g. MTP phone storage) using
+/// Windows' native `IFileOperation::NewItem`.
+pub fn shell_new_folder(
+    hwnd: HWND,
+    parent_parsing: String,
+    existing_names: Vec<String>,
+    notifier: Notifier,
+) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+        let hwnd = HWND(h as *mut _);
+        let mut name = "New folder".to_string();
+        let mut n = 2;
+        while existing_names.iter().any(|e| e.eq_ignore_ascii_case(&name)) {
+            name = format!("New folder ({n})");
+            n += 1;
+        }
+        let r = (|| -> Result<()> {
+            let parent = resolve_shell_item(&parent_parsing)
+                .map_err(|_| windows::core::Error::empty())?;
+            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            fo.SetOwnerWindow(hwnd)?;
+            fo.SetOperationFlags(FOF_NOCONFIRMMKDIR)?;
+            fo.NewItem(
+                &parent,
+                windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0,
+                PCWSTR(wide(&name).as_ptr()),
+                PCWSTR::null(),
+                None,
+            )?;
+            fo.PerformOperations()?;
+            Ok(())
+        })();
+        let _ = r;
+        notifier.send(Msg::ShellChanged(parent_parsing));
+    });
+}
+
+/// Renames an item inside a virtual shell folder (e.g. MTP phone storage).
+pub fn shell_rename(
+    hwnd: HWND,
+    item_parsing: String,
+    parent_parsing: String,
+    new_name: String,
+    notifier: Notifier,
+) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+        let hwnd = HWND(h as *mut _);
+        let r = (|| -> Result<()> {
+            let it = resolve_shell_item(&item_parsing)
+                .map_err(|_| windows::core::Error::empty())?;
+            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            fo.SetOwnerWindow(hwnd)?;
+            fo.SetOperationFlags(FOF_NOCONFIRMMKDIR)?;
+            fo.RenameItem(&it, PCWSTR(wide(&new_name).as_ptr()), None)?;
+            fo.PerformOperations()?;
+            Ok(())
+        })();
+        let _ = r;
+        notifier.send(Msg::ShellChanged(parent_parsing));
+    });
+}
+
+/// Deletes items inside a virtual shell folder (MTP devices have no Recycle Bin, so Windows
+/// displays its native permanent-delete confirmation dialog just like File Explorer).
+pub fn shell_delete(hwnd: HWND, paths: Vec<PathBuf>, parent_parsing: String, notifier: Notifier) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+        let hwnd = HWND(h as *mut _);
+        let r = (|| -> Result<()> {
+            let arr = item_array(&paths)?;
+            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            fo.SetOwnerWindow(hwnd)?;
+            fo.SetOperationFlags(FOF_NOCONFIRMMKDIR)?;
+            fo.DeleteItems(&arr)?;
+            fo.PerformOperations()?;
+            Ok(())
+        })();
+        let _ = r;
+        notifier.send(Msg::ShellChanged(parent_parsing));
+    });
+}
+
+/// Pastes clipboard items (PC files or MTP items) into a virtual shell folder via `IFileOperation`.
+pub fn shell_paste(hwnd: HWND, dest_parsing: String, cut_hint: bool, notifier: Notifier) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+        let hwnd = HWND(h as *mut _);
+        let r = (|| -> Result<()> {
+            let data = windows::Win32::System::Ole::OleGetClipboard()?;
+            let is_cut = data_object_is_cut(&data).unwrap_or(cut_hint);
+            let dest = resolve_shell_item(&dest_parsing)
+                .map_err(|_| windows::core::Error::empty())?;
+            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            fo.SetOwnerWindow(hwnd)?;
+            fo.SetOperationFlags(FOF_NOCONFIRMMKDIR)?;
+            if is_cut {
+                fo.MoveItems(&data, &dest)?;
+            } else {
+                fo.CopyItems(&data, &dest)?;
+            }
+            fo.PerformOperations()?;
+            Ok(())
+        })();
+        let _ = r;
+        notifier.send(Msg::ShellChanged(dest_parsing));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn live_portable_devices() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let devs = list_portable_devices();
+        println!("Portable devices: {}", devs.len());
+        for d in &devs {
+            let p = d.path.to_string_lossy();
+            println!("  DEV: {} | type={} | icon={} | path={p}", d.name, d.type_name, d.icon);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let children = list_shell_folder(&p, &cancel).expect("list device");
+            for c in &children {
+                let cp = c.path.to_string_lossy();
+                println!(
+                    "    CHILD: {} | type={} | icon={} | drive={:?} | path={cp}",
+                    c.name, c.type_name, c.icon, c.drive
+                );
+                match list_shell_folder(&cp, &cancel) {
+                    Ok(sub) => {
+                        println!("      OPENED OK: {} items", sub.len());
+                        if let Some(first_dir) = sub.iter().find(|e| e.is_dir) {
+                            let fp = first_dir.path.to_string_lossy();
+                            match list_shell_folder(&fp, &cancel) {
+                                Ok(deep) => println!("        DEEP '{}' OK: {} items", first_dir.name, deep.len()),
+                                Err(e) => println!("        DEEP '{}' ERR: {e}", first_dir.name),
+                            }
+                        }
+                    }
+                    Err(e) => println!("      OPENED ERR: {e}"),
+                }
+            }
+        }
+        assert!(!devs.is_empty(), "Expected at least one connected portable device");
+    }
 }

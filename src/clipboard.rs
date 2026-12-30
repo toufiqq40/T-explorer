@@ -1,8 +1,9 @@
 //! Lightweight global `Win+V` Clipboard History overlay (replaces `TextInputHost.exe`).
 //!
 //! * Monitors `WM_CLIPBOARDUPDATE` via `AddClipboardFormatListener` (0% idle CPU).
-//! * Stores recent **text**, **images/screenshots** (`PNG` / `CF_DIB` / `CF_BITMAP`) with bounded
-//!   small BGRA thumbnails, and **file paths** (`CF_HDROP`).
+//! * Stores recent **text** and **images/screenshots** (`PNG` / `CF_DIB` / `CF_BITMAP`) with
+//!   bounded lossless PNG data + small BGRA thumbnails; strictly excludes files/folders and
+//!   password-manager / privacy-excluded clipboard formats.
 //! * Supports **All / Images / Text** filters, **pinning**, **delete / clear unpinned**, and
 //!   **clear unpinned on reboot** persistence.
 //! * Selecting an item restores it to the clipboard, hides the popup, returns focus to the
@@ -24,6 +25,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -40,6 +42,10 @@ const MAX_ITEMS: usize = 25;
 const MAX_RAW_IMAGE_BYTES: usize = 48 * 1024 * 1024;
 /// Keep stored compressed PNG screenshots strictly under 8 MB total in RAM.
 const MAX_TOTAL_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Reject absurd image dimensions (e.g. PNG decompression bombs).
+const MAX_IMAGE_DIM: u32 = 16_384;
+/// Cap persisted clipboard history file read size.
+const MAX_HISTORY_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const THUMB_W: u32 = 160;
 const THUMB_H: u32 = 90;
 const POPUP_W: i32 = 368;
@@ -106,9 +112,10 @@ pub struct ClipboardManager {
     selected: usize,
     scroll: i32,
     hover: Option<usize>,
-    ignore_next: bool,
+    ignore_seq: Option<u32>,
     last_seq: u32,
     retry_left: u8,
+    listener_registered: bool,
     host_hwnd: HWND,
     clear_on_reboot: bool,
     popup_hwnd: HWND,
@@ -133,6 +140,88 @@ fn popup_ptr(hwnd: HWND) -> Option<&'static mut ClipboardManager> {
 fn png_format() -> u32 {
     static F: OnceLock<u32> = OnceLock::new();
     *F.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) })
+}
+
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+struct GlobalLockGuard(HGLOBAL);
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = GlobalUnlock(self.0);
+        }
+    }
+}
+
+/// Allocates moveable global memory, copies `data`, and transfers ownership to the clipboard.
+/// Frees the allocation if locking or `SetClipboardData` fails.
+unsafe fn set_clipboard_bytes(fmt: u32, data: &[u8]) -> bool {
+    if fmt == 0 || data.is_empty() {
+        return false;
+    }
+    let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else {
+        return false;
+    };
+    let dst = GlobalLock(mem) as *mut u8;
+    if dst.is_null() {
+        let _ = GlobalFree(Some(mem));
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+    let _ = GlobalUnlock(mem);
+    if SetClipboardData(fmt, Some(HANDLE(mem.0))).is_err() {
+        let _ = GlobalFree(Some(mem));
+        return false;
+    }
+    true
+}
+
+/// Returns true if the currently open clipboard carries privacy/exclusion formats set by
+/// password managers, incognito browsers, or Windows (`ExcludeClipboardContentFromMonitorProcessing`,
+/// `Clipboard Viewer Ignore`, or `CanIncludeInClipboardHistory == 0`).
+unsafe fn clipboard_is_excluded() -> bool {
+    static FORMATS: OnceLock<[u32; 3]> = OnceLock::new();
+    let &[exclude_monitor, viewer_ignore, can_history] = FORMATS.get_or_init(|| {
+        [
+            RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
+            RegisterClipboardFormatW(w!("Clipboard Viewer Ignore")),
+            RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
+        ]
+    });
+    if (exclude_monitor != 0 && IsClipboardFormatAvailable(exclude_monitor).is_ok())
+        || (viewer_ignore != 0 && IsClipboardFormatAvailable(viewer_ignore).is_ok())
+    {
+        return true;
+    }
+    if can_history != 0 && IsClipboardFormatAvailable(can_history).is_ok() {
+        let Ok(h) = GetClipboardData(can_history) else {
+            return true;
+        };
+        let hg = HGLOBAL(h.0);
+        let sz = GlobalSize(hg);
+        if sz < 4 {
+            return true;
+        }
+        let ptr = GlobalLock(hg) as *const u8;
+        if ptr.is_null() {
+            return true;
+        }
+        let _unlock = GlobalLockGuard(hg);
+        let raw = std::slice::from_raw_parts(ptr, 4);
+        if u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns true if the currently open clipboard represents a copied file or folder
@@ -330,6 +419,14 @@ fn encode_pbgra_to_png(
     px: &[u8],
 ) -> Option<Vec<u8>> {
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return None;
+    }
+    let stride = w.checked_mul(4)?;
+    let expected = (stride as usize).checked_mul(h as usize)?;
+    if px.len() < expected {
+        return None;
+    }
     unsafe {
         let stream: IStream = SHCreateMemStream(None)?;
         let enc = wic
@@ -343,7 +440,7 @@ fn encode_pbgra_to_png(
         frame.Initialize(props.as_ref()).ok()?;
         frame.SetSize(w, h).ok()?;
         let src = wic
-            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, px)
+            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, stride, &px[..expected])
             .ok()?;
         let target = GUID_WICPixelFormat32bppBGRA;
         let conv = wic.CreateFormatConverter().ok()?;
@@ -363,10 +460,10 @@ fn encode_pbgra_to_png(
         enc.Commit().ok()?;
         let mut stat = STATSTG::default();
         stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
-        let len = stat.cbSize as usize;
-        if len == 0 || len > MAX_TOTAL_IMAGE_BYTES {
+        if stat.cbSize == 0 || stat.cbSize > MAX_TOTAL_IMAGE_BYTES as u64 {
             return None;
         }
+        let len = stat.cbSize as usize;
         stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
         let mut out = vec![0u8; len];
         let mut read = 0u32;
@@ -379,7 +476,7 @@ fn encode_pbgra_to_png(
     }
 }
 
-/// Decodes a PNG byte slice to a raw bottom-up `CF_DIB` buffer (for universal app paste).
+/// Decodes a PNG byte slice to a raw top-down `CF_DIB` buffer (for universal app paste).
 fn png_to_cf_dib(png: &[u8]) -> Option<Vec<u8>> {
     unsafe {
         let wic: IWICImagingFactory =
@@ -391,9 +488,16 @@ fn png_to_cf_dib(png: &[u8]) -> Option<Vec<u8>> {
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 || (w as u64) * (h as u64) * 4 > MAX_RAW_IMAGE_BYTES as u64 {
+        if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
             return None;
         }
+        let stride = (w as usize).checked_mul(4)?;
+        let img_bytes = stride.checked_mul(h as usize)?;
+        if img_bytes > MAX_RAW_IMAGE_BYTES {
+            return None;
+        }
+        let stride_u32 = u32::try_from(stride).ok()?;
+        let img_bytes_u32 = u32::try_from(img_bytes).ok()?;
         let conv = wic.CreateFormatConverter().ok()?;
         conv.Initialize(
             &frame,
@@ -404,30 +508,25 @@ fn png_to_cf_dib(png: &[u8]) -> Option<Vec<u8>> {
             WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-        let stride = (w as usize) * 4;
-        let img_bytes = stride * (h as usize);
-        let mut out = vec![0u8; std::mem::size_of::<BITMAPINFOHEADER>() + img_bytes];
+        let hdr_len = std::mem::size_of::<BITMAPINFOHEADER>();
+        let mut out = vec![0u8; hdr_len.checked_add(img_bytes)?];
         let bi = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biSize: hdr_len as u32,
             biWidth: w as i32,
             biHeight: -(h as i32), // top-down DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
-            biSizeImage: img_bytes as u32,
+            biSizeImage: img_bytes_u32,
             ..Default::default()
         };
         std::ptr::copy_nonoverlapping(
             &bi as *const _ as *const u8,
             out.as_mut_ptr(),
-            std::mem::size_of::<BITMAPINFOHEADER>(),
+            hdr_len,
         );
-        conv.CopyPixels(
-            std::ptr::null(),
-            w * 4,
-            &mut out[std::mem::size_of::<BITMAPINFOHEADER>()..],
-        )
-        .ok()?;
+        conv.CopyPixels(std::ptr::null(), stride_u32, &mut out[hdr_len..])
+            .ok()?;
         Some(out)
     }
 }
@@ -445,20 +544,24 @@ fn capture_image_from_encoded(bytes: &[u8], is_png: bool) -> Option<ClipData> {
                 return None;
             }
             let hdr_sz = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+            if hdr_sz < 40 || (hdr_sz as usize) > bytes.len() {
+                return None;
+            }
             let bpp = u16::from_le_bytes(bytes[14..16].try_into().ok()?);
             let compression = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
             let clr_used = u32::from_le_bytes(bytes[32..36].try_into().ok()?);
-            let mut palette = if bpp <= 8 {
-                (if clr_used == 0 { 1u32 << bpp } else { clr_used }) * 4
+            let mut palette = if bpp > 0 && bpp <= 8 {
+                let entries = if clr_used == 0 { 1u32 << bpp } else { clr_used };
+                entries.checked_mul(4)?
             } else {
                 0
             };
             // BI_BITFIELDS (3) on BITMAPINFOHEADER carries 3 extra DWORD color masks (12 bytes).
             if hdr_sz == 40 && compression == 3 {
-                palette += 12;
+                palette = palette.checked_add(12)?;
             }
-            let pixel_off = 14 + hdr_sz + palette;
-            let file_sz = (14 + bytes.len()) as u32;
+            let pixel_off = 14u32.checked_add(hdr_sz)?.checked_add(palette)?;
+            let file_sz = u32::try_from(14usize.checked_add(bytes.len())?).ok()?;
             let mut bmp_file = Vec::with_capacity(file_sz as usize);
             bmp_file.extend_from_slice(b"BM");
             bmp_file.extend_from_slice(&file_sz.to_le_bytes());
@@ -474,7 +577,12 @@ fn capture_image_from_encoded(bytes: &[u8], is_png: bool) -> Option<ClipData> {
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+            return None;
+        }
+        let full_stride = (w as usize).checked_mul(4)?;
+        let full_bytes = full_stride.checked_mul(h as usize)?;
+        if full_bytes > MAX_RAW_IMAGE_BYTES {
             return None;
         }
         // Build compact thumbnail.
@@ -498,7 +606,7 @@ fn capture_image_from_encoded(bytes: &[u8], is_png: bool) -> Option<ClipData> {
         scaler
             .Initialize(&conv_full, nw, nh, WICBitmapInterpolationModeFant)
             .ok()?;
-        let mut px = vec![0u8; (nw * nh * 4) as usize];
+        let mut px = vec![0u8; (nw as usize).checked_mul(nh as usize)?.checked_mul(4)?];
         scaler.CopyPixels(std::ptr::null(), nw * 4, &mut px).ok()?;
         sanitize_pbgra(&mut px, true);
         let thumb = Arc::new(Bitmap { w: nw, h: nh, data: px });
@@ -507,8 +615,10 @@ fn capture_image_from_encoded(bytes: &[u8], is_png: bool) -> Option<ClipData> {
         let png_bytes = if is_png && bytes.len() <= MAX_TOTAL_IMAGE_BYTES {
             bytes.to_vec()
         } else {
-            let mut full_px = vec![0u8; (w as usize) * (h as usize) * 4];
-            conv_full.CopyPixels(std::ptr::null(), w * 4, &mut full_px).ok()?;
+            let mut full_px = vec![0u8; full_bytes];
+            conv_full
+                .CopyPixels(std::ptr::null(), u32::try_from(full_stride).ok()?, &mut full_px)
+                .ok()?;
             sanitize_pbgra(&mut full_px, true);
             encode_pbgra_to_png(&wic, w, h, &full_px)?
         };
@@ -523,16 +633,22 @@ fn capture_image_from_encoded(bytes: &[u8], is_png: bool) -> Option<ClipData> {
 }
 
 fn capture_image_from_pbgra(w: u32, h: u32, mut full_px: Vec<u8>) -> Option<ClipData> {
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
         return None;
     }
+    let stride = w.checked_mul(4)?;
+    let expected = (stride as usize).checked_mul(h as usize)?;
+    if expected > MAX_RAW_IMAGE_BYTES || full_px.len() < expected {
+        return None;
+    }
+    full_px.truncate(expected);
     sanitize_pbgra(&mut full_px, true);
     unsafe {
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let png_bytes = encode_pbgra_to_png(&wic, w, h, &full_px)?;
         let src = wic
-            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &full_px)
+            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, stride, &full_px)
             .ok()?;
         let k = (THUMB_W as f32 / w as f32)
             .min(THUMB_H as f32 / h as f32)
@@ -543,7 +659,7 @@ fn capture_image_from_pbgra(w: u32, h: u32, mut full_px: Vec<u8>) -> Option<Clip
         scaler
             .Initialize(&src, nw, nh, WICBitmapInterpolationModeFant)
             .ok()?;
-        let mut px = vec![0u8; (nw * nh * 4) as usize];
+        let mut px = vec![0u8; (nw as usize).checked_mul(nh as usize)?.checked_mul(4)?];
         scaler.CopyPixels(std::ptr::null(), nw * 4, &mut px).ok()?;
         sanitize_pbgra(&mut px, true);
         Some(ClipData::Image {
@@ -558,6 +674,13 @@ fn capture_image_from_pbgra(w: u32, h: u32, mut full_px: Vec<u8>) -> Option<Clip
 
 fn send_ctrl_v() {
     unsafe {
+        // Wait briefly if Win is still held down after Win+V so we don't send Win+Ctrl+V.
+        for _ in 0..6 {
+            if GetAsyncKeyState(VK_LWIN.0 as i32) >= 0 && GetAsyncKeyState(VK_RWIN.0 as i32) >= 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
         let mut inputs = [INPUT::default(); 4];
         inputs[0].r#type = INPUT_KEYBOARD;
         inputs[0].Anonymous.ki = KEYBDINPUT {
@@ -581,15 +704,17 @@ fn send_ctrl_v() {
             dwFlags: KEYEVENTF_KEYUP,
             ..Default::default()
         };
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        if sent < inputs.len() as u32 {
+            // Best-effort release so Ctrl/V cannot stay stuck down after a partial SendInput.
+            let _ = SendInput(&inputs[2..], std::mem::size_of::<INPUT>() as i32);
+        }
     }
 }
 
 impl ClipboardManager {
     pub fn new(host_hwnd: HWND, theme: Theme, clear_on_reboot: bool) -> Box<Self> {
-        unsafe {
-            let _ = AddClipboardFormatListener(host_hwnd);
-        }
+        let listener_registered = unsafe { AddClipboardFormatListener(host_hwnd).is_ok() };
         let d2d = unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok() };
         let dwrite = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).ok() };
         let mut mgr = Box::new(ClipboardManager {
@@ -599,9 +724,10 @@ impl ClipboardManager {
             selected: 0,
             scroll: 0,
             hover: None,
-            ignore_next: false,
+            ignore_seq: None,
             last_seq: unsafe { GetClipboardSequenceNumber() },
             retry_left: 0,
+            listener_registered,
             host_hwnd,
             clear_on_reboot,
             popup_hwnd: HWND::default(),
@@ -636,9 +762,15 @@ impl ClipboardManager {
 
     pub fn shutdown(&mut self, host_hwnd: HWND) {
         self.save();
+        self.rt = None;
         unsafe {
-            let _ = RemoveClipboardFormatListener(host_hwnd);
+            let _ = KillTimer(Some(host_hwnd), TIMER_CLIPBOARD_RETRY);
+            if self.listener_registered {
+                let _ = RemoveClipboardFormatListener(host_hwnd);
+                self.listener_registered = false;
+            }
             if !self.popup_hwnd.0.is_null() {
+                SetWindowLongPtrW(self.popup_hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.popup_hwnd);
                 self.popup_hwnd = HWND::default();
             }
@@ -652,7 +784,11 @@ impl ClipboardManager {
         let _ = std::fs::create_dir_all(app_data_dir());
         let _ = std::fs::write(boot_marker_file(), &cur_boot);
 
-        let Ok(text) = std::fs::read_to_string(history_file()) else {
+        let path = history_file();
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_HISTORY_FILE_BYTES) {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
             return;
         };
         for line in text.lines() {
@@ -677,9 +813,11 @@ impl ClipboardManager {
                 }
             }
         }
+        self.enforce_budget();
     }
 
     fn save(&self) {
+        use std::io::Write;
         let mut out = String::new();
         for it in &self.items {
             let p = if it.pinned { "1" } else { "0" };
@@ -699,8 +837,16 @@ impl ClipboardManager {
             let _ = std::fs::create_dir_all(d);
         }
         let tmp = path.with_extension("tsv.tmp");
-        if std::fs::write(&tmp, out).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        let ok = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(out.as_bytes())?;
+            f.sync_all()
+        });
+        if ok.is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -730,15 +876,21 @@ impl ClipboardManager {
     /// Adds a newly saved screenshot file (from `Pictures\Screenshots`, e.g. `Win+PrtSc`)
     /// directly as an image entry, deduplicated against clipboard-captured screenshots.
     pub fn ingest_screenshot_file(&mut self, path: &std::path::Path) {
-        let Ok(meta) = std::fs::metadata(path) else {
+        use std::io::Read;
+        let Ok(file) = std::fs::File::open(path) else {
             return;
         };
-        if meta.len() == 0 || meta.len() > MAX_RAW_IMAGE_BYTES as u64 {
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_RAW_IMAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
             return;
         }
-        let Ok(bytes) = std::fs::read(path) else {
+        if bytes.is_empty() || bytes.len() > MAX_RAW_IMAGE_BYTES {
             return;
-        };
+        }
         let Some(data) = capture_image_from_encoded(&bytes, true) else {
             return;
         };
@@ -789,52 +941,73 @@ impl ClipboardManager {
     }
 
     fn try_capture_clipboard(&mut self, hwnd: HWND) {
+        enum RawClip {
+            Png(Vec<u8>),
+            Dib(Vec<u8>),
+            Bitmap(u32, u32, Vec<u8>),
+            Text(String),
+        }
+
         let seq = unsafe { GetClipboardSequenceNumber() };
-        if self.ignore_next {
-            self.ignore_next = false;
-            self.last_seq = seq;
-            return;
+        if let Some(skip_seq) = self.ignore_seq {
+            self.ignore_seq = None;
+            if seq == skip_seq {
+                self.last_seq = seq;
+                self.retry_left = 0;
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_CLIPBOARD_RETRY);
+                }
+                return;
+            }
         }
         if seq == self.last_seq && self.retry_left == 0 {
             return;
         }
-        unsafe {
+
+        // Extract raw clipboard bytes while holding OpenClipboard, then release the global
+        // Windows clipboard lock immediately BEFORE running WIC decoding/encoding.
+        let raw = unsafe {
             if OpenClipboard(Some(hwnd)).is_err() {
                 if self.retry_left > 0 {
                     SetTimer(Some(hwnd), TIMER_CLIPBOARD_RETRY, 60, None);
                 }
                 return;
             }
+            let _clip = ClipboardGuard;
             let _ = KillTimer(Some(hwnd), TIMER_CLIPBOARD_RETRY);
             self.retry_left = 0;
             self.last_seq = seq;
 
-            let captured = (|| -> Option<ClipData> {
-                // Strictly ignore ANY copied file or folder (CF_HDROP, Shell IDList Array,
-                // FileNameW, FileName, Preferred DropEffect) — allow ONLY text & images/screenshots!
-                if clipboard_has_any_file_format() {
-                    return None;
-                }
-                // 1. PNG screenshot/image format (lossless, preserves transparency)
-                let pf = png_format();
-                if pf != 0 && IsClipboardFormatAvailable(pf).is_ok() {
-                    if let Ok(h) = GetClipboardData(pf) {
-                        let hg = HGLOBAL(h.0);
-                        let sz = GlobalSize(hg);
-                        if sz > 0 && sz <= MAX_RAW_IMAGE_BYTES {
-                            let ptr = GlobalLock(hg) as *const u8;
-                            if !ptr.is_null() {
-                                let bytes = std::slice::from_raw_parts(ptr, sz).to_vec();
-                                let _ = GlobalUnlock(hg);
-                                if let Some(img) = capture_image_from_encoded(&bytes, true) {
-                                    return Some(img);
-                                }
-                            }
+            // Strictly ignore privacy/password-manager excluded content and ANY copied file/folder
+            // (CF_HDROP, Shell IDList Array, FileNameW, FileName, Preferred DropEffect).
+            if clipboard_is_excluded() || clipboard_has_any_file_format() {
+                return;
+            }
+            // 1. PNG screenshot/image format (lossless, preserves transparency)
+            let pf = png_format();
+            if pf != 0 && IsClipboardFormatAvailable(pf).is_ok() {
+                if let Ok(h) = GetClipboardData(pf) {
+                    let hg = HGLOBAL(h.0);
+                    let sz = GlobalSize(hg);
+                    if sz > 0 && sz <= MAX_RAW_IMAGE_BYTES {
+                        let ptr = GlobalLock(hg) as *const u8;
+                        if !ptr.is_null() {
+                            let _unlock = GlobalLockGuard(hg);
+                            Some(RawClip::Png(std::slice::from_raw_parts(ptr, sz).to_vec()))
+                        } else {
+                            None
                         }
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 }
+            } else {
+                None
+            }
+            .or_else(|| {
                 // 2. CF_DIB (8) or CF_DIBV5 (17) — standard Win+PrtSc / Snipping Tool format!
-                // Re-encoded to compact lossless PNG in memory so 1080p–4K screenshots use <500 KB.
                 for fmt in [8u32, 17u32] {
                     if IsClipboardFormatAvailable(fmt).is_ok() {
                         if let Ok(h) = GetClipboardData(fmt) {
@@ -843,11 +1016,10 @@ impl ClipboardManager {
                             if sz > 40 && sz <= MAX_RAW_IMAGE_BYTES {
                                 let ptr = GlobalLock(hg) as *const u8;
                                 if !ptr.is_null() {
-                                    let bytes = std::slice::from_raw_parts(ptr, sz).to_vec();
-                                    let _ = GlobalUnlock(hg);
-                                    if let Some(img) = capture_image_from_encoded(&bytes, false) {
-                                        return Some(img);
-                                    }
+                                    let _unlock = GlobalLockGuard(hg);
+                                    return Some(RawClip::Dib(
+                                        std::slice::from_raw_parts(ptr, sz).to_vec(),
+                                    ));
                                 }
                             }
                         }
@@ -858,9 +1030,7 @@ impl ClipboardManager {
                     if let Ok(h) = GetClipboardData(2) {
                         let hbm = HBITMAP(h.0);
                         if let Some((w, h, px)) = crate::icons::hbitmap_pixels(hbm) {
-                            if let Some(img) = capture_image_from_pbgra(w, h, px) {
-                                return Some(img);
-                            }
+                            return Some(RawClip::Bitmap(w, h, px));
                         }
                     }
                 }
@@ -869,68 +1039,72 @@ impl ClipboardManager {
                     if let Ok(h) = GetClipboardData(13) {
                         let hg = HGLOBAL(h.0);
                         let sz = GlobalSize(hg);
-                        if sz >= 2 && sz <= 256 * 1024 {
+                        if (2..=256 * 1024).contains(&sz) {
                             let ptr = GlobalLock(hg) as *const u16;
                             if !ptr.is_null() {
+                                let _unlock = GlobalLockGuard(hg);
                                 let slice = std::slice::from_raw_parts(ptr, sz / 2);
                                 let s = from_wide(slice);
-                                let _ = GlobalUnlock(hg);
                                 if !s.trim().is_empty() {
-                                    return Some(ClipData::Text(s));
+                                    return Some(RawClip::Text(s));
                                 }
                             }
                         }
                     }
                 }
                 None
-            })();
-            let _ = CloseClipboard();
+            })
+        };
 
-            let Some(data) = captured else {
+        let Some(data) = raw.and_then(|r| match r {
+            RawClip::Png(bytes) => capture_image_from_encoded(&bytes, true),
+            RawClip::Dib(bytes) => capture_image_from_encoded(&bytes, false),
+            RawClip::Bitmap(w, h, px) => capture_image_from_pbgra(w, h, px),
+            RawClip::Text(s) => Some(ClipData::Text(s)),
+        }) else {
+            return;
+        };
+        // Deduplicate identical text snippets (move back to top while keeping pinned flag).
+        if let ClipData::Text(ref new_t) = data {
+            if let Some(pos) = self.items.iter().position(|it| match &it.data {
+                ClipData::Text(old) => old == new_t,
+                _ => false,
+            }) {
+                let mut existing = self.items.remove(pos);
+                existing.id = self.next_id;
+                self.next_id += 1;
+                self.items.insert(0, existing);
+                self.save();
                 return;
-            };
-            // Deduplicate identical text snippets (move back to top while keeping pinned flag).
-            if let ClipData::Text(ref new_t) = data {
-                if let Some(pos) = self.items.iter().position(|it| match &it.data {
-                    ClipData::Text(old) => old == new_t,
-                    _ => false,
-                }) {
-                    let mut existing = self.items.remove(pos);
-                    existing.id = self.next_id;
-                    self.next_id += 1;
-                    self.items.insert(0, existing);
-                    self.save();
-                    return;
-                }
             }
-            // Deduplicate identical consecutive screenshots (e.g. Win+PrtSc writing both DIB & PNG).
-            if let ClipData::Image { ref png_bytes, w, h, .. } = data {
-                if let Some(first) = self.items.first() {
-                    if let ClipData::Image {
-                        png_bytes: ref prev_bytes,
-                        w: pw,
-                        h: ph,
-                        ..
-                    } = first.data
-                    {
-                        if pw == w && ph == h && prev_bytes == png_bytes {
-                            return;
-                        }
+        }
+        // Deduplicate identical consecutive screenshots (e.g. Win+PrtSc writing both DIB & PNG).
+        if let ClipData::Image { ref png_bytes, w, h, .. } = data {
+            if let Some(first) = self.items.first() {
+                if let ClipData::Image {
+                    png_bytes: ref prev_bytes,
+                    w: pw,
+                    h: ph,
+                    ..
+                } = first.data
+                {
+                    if pw == w && ph == h && prev_bytes == png_bytes {
+                        return;
                     }
                 }
             }
-            self.items.insert(
-                0,
-                ClipEntry {
-                    id: self.next_id,
-                    data,
-                    pinned: false,
-                },
-            );
-            self.next_id += 1;
-            self.enforce_budget();
-            self.save();
         }
+        self.items.insert(
+            0,
+            ClipEntry {
+                id: self.next_id,
+                data,
+                pinned: false,
+            },
+        );
+        self.next_id += 1;
+        self.enforce_budget();
+        self.save();
     }
 
     pub fn toggle_popup(&mut self, owner_hwnd: HWND) {
@@ -938,7 +1112,10 @@ impl ClipboardManager {
             self.hide();
             return;
         }
-        self.prev_hwnd = unsafe { GetForegroundWindow() };
+        let fg = unsafe { GetForegroundWindow() };
+        if fg != self.popup_hwnd {
+            self.prev_hwnd = fg;
+        }
         self.ensure_popup_window(owner_hwnd);
         if self.popup_hwnd.0.is_null() {
             return;
@@ -1058,68 +1235,46 @@ impl ClipboardManager {
         };
         let target_hwnd = self.prev_hwnd;
         self.hide();
-        self.ignore_next = true;
+
+        // Decode PNG -> CF_DIB outside OpenClipboard so we never block copy/paste OS-wide.
+        let pre_dib = match &entry.data {
+            ClipData::Image { png_bytes, is_png: true, .. } => png_to_cf_dib(png_bytes),
+            _ => None,
+        };
+
         let owner = self.host_hwnd;
         unsafe {
+            let mut wrote = false;
             if OpenClipboard(Some(owner)).is_ok() {
+                let _clip = ClipboardGuard;
                 let _ = EmptyClipboard();
                 match entry.data {
                     ClipData::Text(s) => {
                         let w = wide(&s);
-                        let bytes = w.len() * 2;
-                        if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-                            let dst = GlobalLock(mem) as *mut u16;
-                            if !dst.is_null() {
-                                std::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
-                                let _ = GlobalUnlock(mem);
-                                let _ = SetClipboardData(13, Some(HANDLE(mem.0)));
-                            }
+                        if let Some(byte_len) = w.len().checked_mul(2) {
+                            let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, byte_len);
+                            wrote = set_clipboard_bytes(13, bytes);
                         }
                     }
                     ClipData::Image { png_bytes, is_png, .. } => {
-                        // Put PNG for lossless apps AND CF_DIB for universal compatibility (Paint, chat apps, etc.).
+                        // Put PNG for lossless apps AND CF_DIB for universal compatibility.
                         let fmt = if is_png { png_format() } else { 8 };
-                        if fmt != 0 {
-                            if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len()) {
-                                let dst = GlobalLock(mem) as *mut u8;
-                                if !dst.is_null() {
-                                    std::ptr::copy_nonoverlapping(
-                                        png_bytes.as_ptr(),
-                                        dst,
-                                        png_bytes.len(),
-                                    );
-                                    let _ = GlobalUnlock(mem);
-                                    let _ = SetClipboardData(fmt, Some(HANDLE(mem.0)));
-                                }
-                            }
-                        }
-                        if is_png {
-                            if let Some(dib) = png_to_cf_dib(&png_bytes) {
-                                if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, dib.len()) {
-                                    let dst = GlobalLock(mem) as *mut u8;
-                                    if !dst.is_null() {
-                                        std::ptr::copy_nonoverlapping(
-                                            dib.as_ptr(),
-                                            dst,
-                                            dib.len(),
-                                        );
-                                        let _ = GlobalUnlock(mem);
-                                        let _ = SetClipboardData(8, Some(HANDLE(mem.0)));
-                                    }
-                                }
-                            }
+                        wrote |= set_clipboard_bytes(fmt, &png_bytes);
+                        if let Some(ref dib) = pre_dib {
+                            wrote |= set_clipboard_bytes(8, dib);
                         }
                     }
                 }
-                let _ = CloseClipboard();
-            } else {
-                // Failed to open clipboard: never swallow the next real update!
-                self.ignore_next = false;
+            }
+            if wrote {
+                self.ignore_seq = Some(GetClipboardSequenceNumber());
             }
             if !target_hwnd.0.is_null() && IsWindow(Some(target_hwnd)).as_bool() {
                 let _ = SetForegroundWindow(target_hwnd);
                 std::thread::sleep(std::time::Duration::from_millis(35));
-                send_ctrl_v();
+                if GetForegroundWindow() == target_hwnd {
+                    send_ctrl_v();
+                }
             }
         }
     }
@@ -1601,6 +1756,23 @@ impl ClipboardManager {
     }
 }
 
+impl Drop for ClipboardManager {
+    fn drop(&mut self) {
+        self.rt = None;
+        unsafe {
+            if self.listener_registered {
+                let _ = RemoveClipboardFormatListener(self.host_hwnd);
+                self.listener_registered = false;
+            }
+            if !self.popup_hwnd.0.is_null() {
+                SetWindowLongPtrW(self.popup_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.popup_hwnd);
+                self.popup_hwnd = HWND::default();
+            }
+        }
+    }
+}
+
 fn pt_in(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
@@ -1756,6 +1928,10 @@ unsafe extern "system" fn popup_wndproc(
                 _ => {}
             }
             LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }

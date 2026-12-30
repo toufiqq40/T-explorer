@@ -53,8 +53,15 @@ pub fn watch(dir: &Path, tab: u64, gen: u64, notifier: Notifier) -> Option<Watch
             None,
         )
         .ok()?;
-        let stop = CreateEventW(None, true, false, PCWSTR::null()).ok()?;
-        let io_event = CreateEventW(None, true, false, PCWSTR::null()).ok()?;
+        let Ok(stop) = CreateEventW(None, true, false, PCWSTR::null()) else {
+            let _ = CloseHandle(h);
+            return None;
+        };
+        let Ok(io_event) = CreateEventW(None, true, false, PCWSTR::null()) else {
+            let _ = CloseHandle(stop);
+            let _ = CloseHandle(h);
+            return None;
+        };
         let stopped = Arc::new(AtomicBool::new(false));
         let (dir_h, stop_h, ev_h) = (SendHandle(h), SendHandle(stop), SendHandle(io_event));
         let stopped2 = stopped.clone();
@@ -128,14 +135,29 @@ unsafe fn run(
 }
 
 unsafe fn any_relevant(buf: &[u32], len: usize) -> bool {
+    let max_len = len.min(std::mem::size_of_val(buf));
     let base = buf.as_ptr() as *const u8;
     let mut off = 0usize;
     loop {
-        if off + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() > len {
+        if !off.is_multiple_of(std::mem::align_of::<FILE_NOTIFY_INFORMATION>()) {
+            return true;
+        }
+        let Some(hdr_end) = off.checked_add(std::mem::size_of::<FILE_NOTIFY_INFORMATION>()) else {
+            return false;
+        };
+        if hdr_end > max_len {
             return false;
         }
         let info = &*(base.add(off) as *const FILE_NOTIFY_INFORMATION);
-        let name_len = info.FileNameLength as usize / 2;
+        let name_bytes = info.FileNameLength as usize;
+        let name_off = std::ptr::addr_of!(info.FileName) as usize - base as usize;
+        let Some(name_end) = name_off.checked_add(name_bytes) else {
+            return true;
+        };
+        if name_end > max_len {
+            return true;
+        }
+        let name_len = name_bytes / 2;
         let name = std::slice::from_raw_parts(info.FileName.as_ptr(), name_len);
         let name = String::from_utf16_lossy(name).to_lowercase();
         if !name.starts_with(crate::store::FILE_NAME) {
@@ -144,6 +166,9 @@ unsafe fn any_relevant(buf: &[u32], len: usize) -> bool {
         if info.NextEntryOffset == 0 {
             return false;
         }
-        off += info.NextEntryOffset as usize;
+        let Some(next) = off.checked_add(info.NextEntryOffset as usize) else {
+            return true;
+        };
+        off = next;
     }
 }

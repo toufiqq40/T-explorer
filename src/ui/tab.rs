@@ -25,6 +25,8 @@ pub enum Location {
     ThisPc,
     RecycleBin,
     Folder(PathBuf),
+    /// Virtual shell namespace item (portable devices / MTP phones / storage volumes).
+    Shell(String),
     Zip {
         path: PathBuf,
         prefix: String,
@@ -75,6 +77,11 @@ impl Location {
             }
             Location::Search { root, .. } if root.as_os_str().is_empty() => Some(Location::ThisPc),
             Location::Search { root, .. } => Some(Location::Folder(root.clone())),
+            Location::Shell(p) => Some(
+                crate::shell::shell_parent(p)
+                    .map(Location::Shell)
+                    .unwrap_or(Location::ThisPc),
+            ),
             Location::Folder(p) => Some(match p.parent() {
                 Some(par) if !par.as_os_str().is_empty() => Location::Folder(par.to_path_buf()),
                 _ => Location::ThisPc,
@@ -98,6 +105,7 @@ impl Location {
             Location::Search { root, query, .. } => {
                 format!("{} - Search Results in {}", query, folder_name(root))
             }
+            Location::Shell(p) => crate::shell::shell_display_name(p),
             Location::Folder(p) => folder_name(p),
         }
     }
@@ -142,7 +150,7 @@ impl FolderView {
                 Column::Size,
                 Column::Folder,
             ],
-            Location::Folder(_) => vec![Column::Name, Column::Modified, Column::Type, Column::Size],
+            Location::Folder(_) | Location::Shell(_) => vec![Column::Name, Column::Modified, Column::Type, Column::Size],
         };
         let (mode, sort, asc) = match loc {
             Location::ThisPc => (ViewMode::Tiles, Column::Name, true),
@@ -316,6 +324,25 @@ impl Tab {
         self.order.iter().filter(|&&i| self.sel[i as usize]).count()
     }
 
+    /// True when browsing inside a portable device storage volume or subfolder (not the bare
+    /// device root that lists storage capacities).
+    pub fn shell_writable(&self) -> bool {
+        match &self.loc {
+            Location::Shell(p) => {
+                crate::shell::shell_parent(p).is_some()
+                    && !self.entries.iter().any(|e| e.drive.is_some())
+            }
+            _ => false,
+        }
+    }
+
+    /// True when any selected item is a drive or device storage volume.
+    pub fn selection_has_drive(&self) -> bool {
+        self.order
+            .iter()
+            .any(|&i| self.sel[i as usize] && self.entries[i as usize].drive.is_some())
+    }
+
     pub fn entry_at(&self, pos: usize) -> Option<&Entry> {
         self.order.get(pos).map(|&i| &self.entries[i as usize])
     }
@@ -440,7 +467,9 @@ impl Tab {
         let key = Tab::scroll_key(&self.loc);
         self.view_memory.insert(key, self.view.clone());
         if let Some(db) = &self.db {
-            let _ = db.lock().unwrap().set_settings(&self.view.to_kv());
+            if let Ok(mut g) = db.lock() {
+                let _ = g.set_settings(&self.view.to_kv());
+            }
         }
     }
 
@@ -449,6 +478,7 @@ impl Tab {
             Location::Gallery => "::gallery".into(),
             Location::RecycleBin => "::trash".into(),
             Location::Zip { path, prefix } => format!("zip:{}#{prefix}", path.display()),
+            Location::Shell(p) => format!("shell:{p}"),
             Location::Folder(p) => crate::platform::folder_key(p),
             Location::ThisPc => "::thispc".into(),
             Location::Search { root, query, opts } => format!("{}?{}?{:?}", root.display(), query, opts),
@@ -464,7 +494,7 @@ fn maintain_db(db: Arc<Mutex<ThumbDb>>, entries: &[Entry]) {
     let names: std::collections::HashSet<String> =
         entries.iter().map(|e| e.name.to_lowercase()).collect();
     std::thread::spawn(move || {
-        let mut db = db.lock().unwrap();
+        let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
         db.prune(&|n| names.contains(n));
         let _ = db.compact_if_needed();
     });
@@ -477,8 +507,10 @@ fn this_pc_key() -> PathBuf {
 /// Bounded in-memory folder-size cache (key = lowercase folder path, value = (mtime, bytes, exact_disk_at)).
 /// `exact_disk_at` records when a size came straight from our own Copy/Move/Extract engine or a
 /// manual disk scan so stale Everything USN lag can never overwrite the real size.
-fn folder_size_cache() -> &'static Mutex<HashMap<String, (u64, u64, Option<Instant>)>> {
-    static C: std::sync::OnceLock<Mutex<HashMap<String, (u64, u64, Option<Instant>)>>> =
+type FolderSizeEntry = (u64, u64, Option<Instant>);
+
+fn folder_size_cache() -> &'static Mutex<HashMap<String, FolderSizeEntry>> {
+    static C: std::sync::OnceLock<Mutex<HashMap<String, FolderSizeEntry>>> =
         std::sync::OnceLock::new();
     C.get_or_init(Default::default)
 }
@@ -490,7 +522,7 @@ fn file_mtime_u64(path: &Path) -> u64 {
 
 fn cached_folder_size(path: &Path, mtime: u64) -> Option<u64> {
     let key = crate::platform::folder_key(path);
-    let g = folder_size_cache().lock().unwrap();
+    let g = folder_size_cache().lock().unwrap_or_else(|e| e.into_inner());
     g.get(&key).and_then(|&(mt, sz, verified)| {
         // Fresh post-copy/extract exact disk measurements stay trusted even if NTFS didn't bump
         // parent mtime for nested subdirectory writes.
@@ -507,7 +539,7 @@ fn store_folder_size(path: &Path, mtime: u64, size: u64) {
         return;
     }
     let key = crate::platform::folder_key(path);
-    let mut g = folder_size_cache().lock().unwrap();
+    let mut g = folder_size_cache().lock().unwrap_or_else(|e| e.into_inner());
     if g.len() > 4096 {
         g.clear();
     }
@@ -523,7 +555,7 @@ fn store_folder_size(path: &Path, mtime: u64, size: u64) {
 fn store_verified_folder_size(path: &Path, size: u64) {
     let mtime = file_mtime_u64(path);
     let key = crate::platform::folder_key(path);
-    let mut g = folder_size_cache().lock().unwrap();
+    let mut g = folder_size_cache().lock().unwrap_or_else(|e| e.into_inner());
     if g.len() > 4096 {
         g.clear();
     }
@@ -544,7 +576,7 @@ fn invalidate_folder_sizes(folders: &[PathBuf]) {
         .iter()
         .filter_map(|f| f.parent().map(crate::platform::folder_key))
         .collect();
-    let mut g = folder_size_cache().lock().unwrap();
+    let mut g = folder_size_cache().lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|k, _| {
         !parents.iter().any(|p| k == p)
             && !prefixes
@@ -556,7 +588,7 @@ fn invalidate_folder_sizes(folders: &[PathBuf]) {
 /// Invalidates cached sizes of direct children inside `dir` (used on manual Refresh / F5).
 fn invalidate_children_of(dir: &Path) {
     let prefix = format!("{}\\", crate::platform::folder_key(dir));
-    let mut g = folder_size_cache().lock().unwrap();
+    let mut g = folder_size_cache().lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|k, _| !k.starts_with(&prefix));
 }
 
@@ -661,6 +693,7 @@ impl App {
                 Location::Gallery | Location::RecycleBin => -1,
                 Location::Zip { path, .. } => icons::any_icon(path),
                 Location::ThisPc => super::nav::this_pc_icon(),
+                Location::Shell(p) => crate::shell::shell_icon(p),
                 Location::Folder(p) if p.to_string_lossy().starts_with(r"\\") => icons::folder_icon(),
                 Location::Folder(p) => icons::any_icon(p),
                 Location::Search { .. } => -1,
@@ -683,6 +716,27 @@ impl App {
                         gen,
                         entries,
                         error: None,
+                        db: None,
+                    });
+                });
+            }
+            Location::Shell(parsing) => {
+                std::thread::spawn(move || {
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    }
+                    let (entries, error) = match crate::shell::list_shell_folder(&parsing, &cancel) {
+                        Ok(e) => (e, None),
+                        Err(e) => (Vec::new(), Some(e)),
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    notifier.send(Msg::Listed {
+                        tab: id,
+                        gen,
+                        entries,
+                        error,
                         db: None,
                     });
                 });
@@ -933,18 +987,18 @@ impl App {
                                     if cancel.load(Ordering::Relaxed) {
                                         return;
                                     }
-                                    let job = q.lock().unwrap().pop();
+                                    let job = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
                                     let Some((idx, path, mtime)) = job else { break };
                                     let sz = fs::calc_folder_size(&path, cancel);
                                     if cancel.load(Ordering::Relaxed) {
                                         return;
                                     }
                                     store_folder_size(&path, mtime, sz);
-                                    res.lock().unwrap().push((idx, sz));
+                                    res.lock().unwrap_or_else(|e| e.into_inner()).push((idx, sz));
                                 });
                             }
                         });
-                        let sizes = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
+                        let sizes = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
                         if !sizes.is_empty() && !cancel.load(Ordering::Relaxed) {
                             notifier.send(Msg::FolderSizes { tab: id, gen, sizes });
                         }
@@ -1030,12 +1084,21 @@ impl App {
             self.navigate(parent);
             self.tab_mut().transition = 0.0;
             self.tab_mut().transition_dir = -1.0;
-            // Select the folder we came from, like Explorer — without clobbering a saved scroll offset.
-            if let Location::Folder(p) = &cur {
-                if let Some(n) = p.file_name() {
-                    if !had_saved {
-                        self.tab_mut().pending_select = Some((n.to_string_lossy().into_owned(), false));
+            // Select the folder/device we came from, like Explorer — without clobbering a saved scroll offset.
+            if !had_saved {
+                match &cur {
+                    Location::Folder(p) => {
+                        if let Some(n) = p.file_name() {
+                            self.tab_mut().pending_select = Some((n.to_string_lossy().into_owned(), false));
+                        }
                     }
+                    Location::Shell(p) => {
+                        let n = crate::shell::shell_display_name(p);
+                        if !n.is_empty() {
+                            self.tab_mut().pending_select = Some((n, false));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1189,6 +1252,20 @@ impl App {
                         }
                     }
                 }
+                Msg::ShellChanged(parsing) => {
+                    self.nav.refresh_drives();
+                    for ti in 0..self.tabs.len() {
+                        let matches = match &self.tabs[ti].loc {
+                            Location::Shell(p) => p == &parsing,
+                            Location::ThisPc => true,
+                            _ => false,
+                        };
+                        if matches {
+                            let loc = self.tabs[ti].loc.clone();
+                            self.load(ti, loc, true);
+                        }
+                    }
+                }
                 Msg::JobProgress(p) => {
                     if let Some(slot) = self.jobs.iter_mut().find(|j| j.id == p.id) {
                         *slot = p;
@@ -1313,7 +1390,11 @@ impl App {
         if let Some(db) = db {
             let db = Arc::new(Mutex::new(db));
             if !t.has_saved_view {
-                let saved = db.lock().unwrap().settings().map(str::to_string);
+                let saved = db
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .settings()
+                    .map(str::to_string);
                 if let Some(s) = saved {
                     t.view.apply_kv(&s);
                     t.has_saved_view = true;
@@ -1331,6 +1412,20 @@ impl App {
         if t.loc == Location::RecycleBin {
             t.trash_orig = crate::trash::original_folder_map();
         }
+        // When opening a portable device root (e.g. "Redmi Note 14"), show its storage volumes
+        // ("Internal shared storage") in Tiles view with the free-space bar, matching Explorer.
+        if matches!(t.loc, Location::Shell(_))
+            && !t.has_saved_view
+            && entries.iter().any(|e| e.drive.is_some())
+        {
+            t.view.mode = ViewMode::Tiles;
+            t.view.sort = Column::Name;
+            t.view.asc = true;
+            t.view.cols = vec![Column::Name, Column::Type, Column::Total, Column::Free]
+                .into_iter()
+                .map(|c| (c, c.default_width()))
+                .collect();
+        }
         if refresh {
             // Keep selection, thumbnails, aspect ratios and resolved icons for unchanged items.
             let old: HashMap<String, (bool, Thumb, i32, u64, u64, f32)> = t
@@ -1347,7 +1442,8 @@ impl App {
             let focused = t
                 .focus
                 .and_then(|p| t.order.get(p))
-                .map(|&i| t.entries[i as usize].name.to_lowercase());
+                .and_then(|&i| t.entries.get(i as usize))
+                .map(|e| e.name.to_lowercase());
             let mut sel = vec![false; entries.len()];
             for (i, e) in entries.iter_mut().enumerate() {
                 if let Some(&(s, th, ic, size, mtime, aspect)) = old.get(&e.name.to_lowercase()) {

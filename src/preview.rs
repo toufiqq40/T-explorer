@@ -96,14 +96,25 @@ pub fn load(path: &Path, ext: &str, is_dir: bool, w: u32, h: u32) -> Content {
 /// Up to 256 KB / 5000 lines of a file, if it looks like text (UTF-8 or UTF-16 with BOM).
 fn read_text(path: &Path) -> Option<Vec<String>> {
     use std::io::Read;
+    // Never block reading device paths (`\\.\...`, `\\?\GLOBALROOT\...`) or non-regular files.
+    let ps = path.to_string_lossy();
+    if ps.starts_with(r"\\.\") {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let mut f = std::fs::File::open(path).ok()?;
     let mut buf = vec![0u8; 256 * 1024];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
     let text = if buf.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = buf[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         String::from_utf16_lossy(&units)
     } else {
@@ -173,8 +184,8 @@ impl NativePreview {
                     lfHeight: -12,
                     ..Default::default()
                 };
-                for (i, c) in "Segoe UI".encode_utf16().enumerate() {
-                    font.lfFaceName[i] = c;
+                for (dst, c) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+                    *dst = c;
                 }
                 let _ = v.SetFont(&font);
             }

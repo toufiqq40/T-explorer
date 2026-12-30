@@ -261,11 +261,6 @@ impl Gfx {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn forget_image(&mut self, key: &ImageKey) {
-        self.bitmaps.remove(key);
-    }
-
     fn bitmap(
         &mut self,
         key: ImageKey,
@@ -277,7 +272,12 @@ impl Gfx {
             return Some(b.clone());
         }
         let src = provider(&key)?;
-        if src.w == 0 || src.h == 0 || src.data.len() < (src.w as usize) * (src.h as usize) * 4 {
+        if src.w == 0 || src.h == 0 || src.w > 16384 || src.h > 16384 {
+            return None;
+        }
+        let stride = src.w.checked_mul(4)?;
+        let need = (stride as usize).checked_mul(src.h as usize)?;
+        if src.data.len() < need {
             return None;
         }
         let t = self.target.as_ref()?;
@@ -298,7 +298,7 @@ impl Gfx {
                     height: src.h,
                 },
                 Some(src.data.as_ptr() as _),
-                src.w * 4,
+                stride,
                 &props,
             )
             .ok()?
@@ -329,31 +329,33 @@ impl Gfx {
         self.set_dpi_scale(scale);
         let s = scale;
         let has_transparency = clear.a < 0.99;
-        {
-            let t = self.target.as_ref().unwrap();
-            unsafe {
-                t.rt.BeginDraw();
-                t.rt.SetTransform(&Matrix3x2::identity());
-                t.rt.Clear(Some(&d2c(clear)));
-                t.rt.SetTextAntialiasMode(if has_transparency {
-                    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
-                } else {
-                    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
-                });
-            }
+        let Some(t) = self.target.as_ref() else {
+            return false;
+        };
+        unsafe {
+            t.rt.BeginDraw();
+            t.rt.SetTransform(&Matrix3x2::identity());
+            t.rt.Clear(Some(&d2c(clear)));
+            t.rt.SetTextAntialiasMode(if has_transparency {
+                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+            } else {
+                D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+            });
         }
         for cmd in &scene.cmds {
             match cmd {
                 Cmd::Image { r, key, opacity } => {
                     if let Some(bmp) = self.bitmap(*key, provider) {
-                        let t = self.target.as_ref().unwrap();
-                        draw_bitmap(t, &bmp, *r, s, *opacity);
+                        if let Some(t) = self.target.as_ref() {
+                            draw_bitmap(t, &bmp, *r, s, *opacity);
+                        }
                     }
                 }
                 Cmd::ImageCrop { r, key, opacity, radius } => {
                     if let Some(bmp) = self.bitmap(*key, provider) {
-                        let t = self.target.as_ref().unwrap();
-                        draw_bitmap_crop(t, &bmp, *r, s, *opacity, *radius);
+                        if let Some(t) = self.target.as_ref() {
+                            draw_bitmap_crop(t, &bmp, *r, s, *opacity, *radius);
+                        }
                     }
                 }
                 Cmd::Text {
@@ -365,50 +367,54 @@ impl Gfx {
                     wrap,
                 } => {
                     if let Some(fmt) = self.format(*font, *align, *wrap, s) {
-                        let t = self.target.as_ref().unwrap();
-                        unsafe {
-                            // ClearType on opaque surfaces below tab bar; grayscale only on transparent Mica strip.
-                            if has_transparency {
-                                let aa = if r.t >= 39.0 {
-                                    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
-                                } else {
-                                    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+                        if let Some(t) = self.target.as_ref() {
+                            unsafe {
+                                // ClearType on opaque surfaces below tab bar; grayscale only on transparent Mica strip.
+                                if has_transparency {
+                                    let aa = if r.t >= 39.0 {
+                                        D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+                                    } else {
+                                        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+                                    };
+                                    t.rt.SetTextAntialiasMode(aa);
+                                }
+                                t.brush.SetColor(&d2c(*color));
+                                // Keep fractional sub-pixel Y during 144Hz smooth scrolling to avoid 1px row judder.
+                                // Use left + ceil(width) for single-line text so rounding can never shrink a rect
+                                // by 1px and trigger premature ellipsis trimming (e.g. "OS (C:)" -> "OS (...").
+                                let rl = (r.l * s).round();
+                                let rr = D2D_RECT_F {
+                                    left: rl,
+                                    top: r.t * s,
+                                    right: if *wrap {
+                                        (r.r * s).round()
+                                    } else {
+                                        rl + ((r.r - r.l) * s).ceil()
+                                    },
+                                    bottom: r.b * s,
                                 };
-                                t.rt.SetTextAntialiasMode(aa);
+                                t.rt.DrawText(
+                                    &utf16(text),
+                                    &fmt,
+                                    &rr,
+                                    &t.brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
                             }
-                            t.brush.SetColor(&d2c(*color));
-                            // Keep fractional sub-pixel Y during 144Hz smooth scrolling to avoid 1px row judder.
-                            // Use left + ceil(width) for single-line text so rounding can never shrink a rect
-                            // by 1px and trigger premature ellipsis trimming (e.g. "OS (C:)" -> "OS (...").
-                            let rl = (r.l * s).round();
-                            let rr = D2D_RECT_F {
-                                left: rl,
-                                top: r.t * s,
-                                right: if *wrap {
-                                    (r.r * s).round()
-                                } else {
-                                    rl + ((r.r - r.l) * s).ceil()
-                                },
-                                bottom: r.b * s,
-                            };
-                            t.rt.DrawText(
-                                &utf16(text),
-                                &fmt,
-                                &rr,
-                                &t.brush,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
                         }
                     }
                 }
                 _ => {
-                    let t = self.target.as_ref().unwrap();
-                    draw_simple(t, cmd, s);
+                    if let Some(t) = self.target.as_ref() {
+                        draw_simple(t, cmd, s);
+                    }
                 }
             }
         }
-        let t = self.target.as_ref().unwrap();
+        let Some(t) = self.target.as_ref() else {
+            return false;
+        };
         if unsafe { t.rt.EndDraw(None, None) }.is_err() {
             // GPU device lost or saturated: fall back cleanly to CPU/WARP until next retry.
             self.target = None;
@@ -431,6 +437,9 @@ fn draw_bitmap(t: &Target, bmp: &ID2D1Bitmap, r: Rect, s: f32, opacity: f32) {
         }
         let (bw, bh) = (size.width as f32, size.height as f32);
         let (rw, rh) = (r.w() * s, r.h() * s);
+        if !rw.is_finite() || !rh.is_finite() || rw <= 0.0 || rh <= 0.0 {
+            return;
+        }
         let k = (rw / bw).min(rh / bh);
         let (dw, dh) = (bw * k, bh * k);
         let x = r.l * s + (rw - dw) * 0.5;
@@ -486,7 +495,7 @@ fn draw_bitmap_crop(
             bottom: (r.b * s).round(),
         };
         let (rw, rh) = (dest.right - dest.left, dest.bottom - dest.top);
-        if rw <= 0.0 || rh <= 0.0 {
+        if !rw.is_finite() || !rh.is_finite() || rw <= 0.0 || rh <= 0.0 {
             return;
         }
         let scale = (rw / bw).max(rh / bh);
@@ -537,6 +546,9 @@ fn draw_simple(t: &Target, cmd: &Cmd, s: f32) {
                 rect.top = rect.top.round() + hw;
                 rect.right = rect.right.round() - hw;
                 rect.bottom = rect.bottom.round() - hw;
+                if rect.right <= rect.left || rect.bottom <= rect.top {
+                    return;
+                }
                 let rr = D2D1_ROUNDED_RECT {
                     rect,
                     radiusX: rad * s,

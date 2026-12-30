@@ -43,7 +43,7 @@ Free, all markets (or as you prefer).
 > • Remembers the view, sort order and column widths of every folder.
 > • Fits right into Windows 11: Mica, light and dark themes, Snap Layouts, high contrast.
 > • No AI features, no cloud, no accounts, no telemetry.
-> • Tiny: under 1 MB.
+> • Tiny: ~1.44 MB.
 
 **What's new in this version:**
 

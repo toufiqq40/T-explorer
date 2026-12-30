@@ -17,8 +17,6 @@ pub mod glyph {
     pub const CHEVRON_R: char = '\u{E974}';
     pub const CHEVRON_D: char = '\u{E96E}';
     pub const CHEVRON_U: char = '\u{E96D}';
-    #[allow(dead_code)]
-    pub const CHEVRON_DOWN: char = '\u{E70D}';
     pub const SEARCH: char = '\u{E721}';
     pub const CANCEL: char = '\u{E711}';
     pub const ADD: char = '\u{E710}';
@@ -36,8 +34,6 @@ pub mod glyph {
     pub const MAX: char = '\u{E922}';
     pub const RESTORE: char = '\u{E923}';
     pub const CLOSE: char = '\u{E8BB}';
-    #[allow(dead_code)]
-    pub const OVERFLOW: char = '\u{E8A0}';
     pub const PROPERTIES: char = '\u{E946}';
     pub const PIN: char = '\u{E718}';
     pub const SEARCH_OPTIONS: char = '\u{E71C}';
@@ -100,6 +96,9 @@ impl App {
         s.clear();
         self.hits.clear();
         let (w, h) = self.size;
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
         let th = self.theme.clone();
         // Chrome (transparent over Mica), toolbar surface, content surface.
         s.fill(Rect::new(0.0, 0.0, w, TAB_H), th.chrome);
@@ -109,25 +108,26 @@ impl App {
         self.paint_address(s, m, w);
         self.paint_commands(s, m, w);
         s.line(0.0, TOOLBAR_B - 0.5, w, TOOLBAR_B - 0.5, 1.0, th.divider);
-        let body = Rect::new(0.0, TOOLBAR_B, w, h - STATUS_H);
-        let nav_w = self.cfg.nav_width.clamp(NAV_MIN, (w * 0.6).max(NAV_MIN));
+        let body = Rect::new(0.0, TOOLBAR_B, w, (h - STATUS_H).max(TOOLBAR_B));
+        let nav_w = self.cfg.nav_width.clamp(NAV_MIN, (w * 0.6).max(NAV_MIN)).min(w);
         self.paint_nav(s, m, Rect::new(0.0, body.t, nav_w, body.b));
         s.line(nav_w + 0.5, body.t, nav_w + 0.5, body.b, 1.0, th.divider);
         self.hit(Rect::new(nav_w - 3.0, body.t, nav_w + 4.0, body.b), Hit::NavSplitter);
-        let files = Rect::new(nav_w + 1.0, body.t, w, body.b);
-        if self.cfg.show_preview {
+        let files = Rect::new((nav_w + 1.0).min(w), body.t, w, body.b);
+        if self.cfg.show_preview && files.w() > super::preview_pane::MIN_W + 40.0 {
             let pw = self
                 .cfg
                 .preview_width
-                .clamp(super::preview_pane::MIN_W, (files.w() - 240.0).max(super::preview_pane::MIN_W));
-            self.paint_files(s, m, Rect::new(files.l, files.t, files.r - pw, files.b));
-            self.paint_preview(s, Rect::new(files.r - pw, files.t, files.r, files.b));
+                .clamp(super::preview_pane::MIN_W, (files.w() - 240.0).max(super::preview_pane::MIN_W))
+                .min(files.w());
+            self.paint_files(s, m, Rect::new(files.l, files.t, (files.r - pw).max(files.l), files.b));
+            self.paint_preview(s, Rect::new((files.r - pw).max(files.l), files.t, files.r, files.b));
         } else {
             self.geo.preview = Rect::default();
             self.paint_files(s, m, files);
         }
         self.sync_preview_closed();
-        self.paint_status(s, m, Rect::new(0.0, h - STATUS_H, w, h));
+        self.paint_status(s, m, Rect::new(0.0, (h - STATUS_H).max(0.0), w, h));
         if self.settings_alpha > 0.008 || self.settings_open {
             self.paint_settings_modal(s, m, w, h);
         }
@@ -165,8 +165,8 @@ impl App {
     fn paint_tabs(&mut self, s: &mut Scene, m: &dyn Measure, w: f32) {
         let th = self.theme.clone();
         let fg = if self.window_active { th.text } else { th.text_dim };
-        let n = self.tabs.len();
-        let avail = w - CAPTION_W * 3.0 - 8.0 - 40.0 - 40.0;
+        let n = self.tabs.len().max(1);
+        let avail = (w - CAPTION_W * 3.0 - 8.0 - 40.0 - 40.0).max(TAB_MIN_W);
         let tw = (avail / n as f32).clamp(TAB_MIN_W, TAB_MAX_W);
         let mut x = 8.0;
         self.geo.tab_rects.clear();
@@ -325,6 +325,7 @@ impl App {
             } else {
                 match (&self.tab().loc, base) {
                     (Location::ThisPc, _) => "Search This PC".to_string(),
+                    (Location::Shell(p), _) => format!("Search {}", crate::shell::shell_display_name(p)),
                     (Location::Gallery, _) => "Search Gallery".to_string(),
                     (_, Some(n)) => format!("Search {n}"),
                     _ => "Search".to_string(),
@@ -400,10 +401,20 @@ impl App {
             }
             return out;
         }
+        if let Location::Shell(p) = &self.tab().loc {
+            let mut out = vec![
+                (Location::ThisPc, String::new()),
+                (Location::ThisPc, "This PC".to_string()),
+            ];
+            for (anc, name) in crate::shell::shell_ancestors(p) {
+                out.push((Location::Shell(anc), name));
+            }
+            return out;
+        }
         let mut out = vec![(Location::ThisPc, String::new())];
         let path = match &self.tab().loc {
             Location::ThisPc => return vec![(Location::ThisPc, "This PC".to_string())],
-            Location::Gallery | Location::RecycleBin | Location::Zip { .. } => return out,
+            Location::Gallery | Location::RecycleBin | Location::Zip { .. } | Location::Shell(_) => return out,
             Location::Folder(p) => p.clone(),
             Location::Search { root, .. } => root.clone(),
         };
@@ -536,6 +547,12 @@ impl App {
             self.hit(r, Hit::CrumbOverflow);
             x += 28.0;
         }
+        if crumbs.is_empty() {
+            self.geo.crumbs.clear();
+            self.geo.crumb_rects.clear();
+            self.geo.crumb_hidden.clear();
+            return;
+        }
         let last = crumbs.len() - 1;
         for i in first..crumbs.len() {
             let cr = Rect::xywh(x, y, widths[i].min(addr.r - 8.0 - x).max(0.0), h);
@@ -552,7 +569,7 @@ impl App {
             );
             self.hit(cr, Hit::Crumb(i));
             x = cr.r;
-            if i < last || matches!(crumbs[i].0, Location::Folder(_) | Location::ThisPc) {
+            if i < last || matches!(crumbs[i].0, Location::Folder(_) | Location::ThisPc | Location::Shell(_)) {
                 let chev = Rect::xywh(x, y, chev_w, h);
                 if chev.r <= addr.r - 4.0 {
                     self.button_bg(s, chev, Hit::CrumbChevron(i));
@@ -571,66 +588,70 @@ impl App {
         let y = TAB_H + ADDR_H + (CMD_H - BUTTON) / 2.0;
         let t = self.tab();
         let has_sel = t.selection_count() > 0;
-        let can_write_dir = t.loc.base().is_some();
+        let shell_writable = t.shell_writable();
+        let can_write_dir = t.loc.base().is_some() || shell_writable;
         let is_virtual_real = matches!(t.loc, Location::Gallery | Location::Search { .. });
         let all_drives = has_sel && t.loc == Location::ThisPc;
+        let sel_drive = has_sel && t.selection_has_drive();
         let is_zip = matches!(t.loc, Location::Zip { .. });
-        let can_modify_sel = has_sel && !all_drives && !is_zip && (can_write_dir || is_virtual_real);
-        let can_copy_sel = has_sel && !all_drives && !is_zip;
+        let can_modify_sel =
+            has_sel && !all_drives && !sel_drive && !is_zip && (can_write_dir || is_virtual_real);
+        let can_copy_sel = has_sel && !all_drives && !sel_drive && !is_zip;
         let one = t.selection_count() == 1;
         let searching = matches!(t.loc, Location::Search { .. });
         let in_trash = t.loc == Location::RecycleBin;
-        let mut items: Vec<(Option<(Cmd, char, Option<&str>, bool, bool)>, ())> = if in_trash {
+        type CmdBtn<'a> = (Cmd, char, Option<&'a str>, bool, bool);
+        let mut items: Vec<Option<CmdBtn<'_>>> = if in_trash {
             vec![
-                (Some((Cmd::Restore, glyph::REFRESH, Some("Restore"), false, has_sel)), ()),
-                (Some((Cmd::Delete, glyph::DELETE, Some("Delete"), false, has_sel)), ()),
-                (None, ()),
-                (Some((Cmd::EmptyTrash, glyph::DELETE, Some("Empty Recycle Bin"), false, !t.entries.is_empty())), ()),
-                (None, ()),
-                (Some((Cmd::Sort, glyph::SORT, Some("Sort"), true, true)), ()),
-                (Some((Cmd::View, glyph::VIEW, Some("View"), true, true)), ()),
+                Some((Cmd::Restore, glyph::REFRESH, Some("Restore"), false, has_sel)),
+                Some((Cmd::Delete, glyph::DELETE, Some("Delete"), false, has_sel)),
+                None,
+                Some((Cmd::EmptyTrash, glyph::DELETE, Some("Empty Recycle Bin"), false, !t.entries.is_empty())),
+                None,
+                Some((Cmd::Sort, glyph::SORT, Some("Sort"), true, true)),
+                Some((Cmd::View, glyph::VIEW, Some("View"), true, true)),
             ]
         } else if is_zip {
             // Full editable ZIP toolbar: New, Cut, Copy, Paste, Rename, Delete, Extract all, Sort, View!
             let can_paste_zip = crate::shell::clipboard_has_files();
             vec![
-                (Some((Cmd::New, glyph::ADD, Some("New"), true, true)), ()),
-                (None, ()),
-                (Some((Cmd::Cut, glyph::CUT, None, false, has_sel)), ()),
-                (Some((Cmd::Copy, glyph::COPY, None, false, has_sel)), ()),
-                (Some((Cmd::Paste, glyph::PASTE, None, false, can_paste_zip)), ()),
-                (Some((Cmd::Rename, glyph::RENAME, None, false, one)), ()),
-                (Some((Cmd::Delete, glyph::DELETE, None, false, has_sel)), ()),
-                (None, ()),
-                (Some((Cmd::ExtractAll, '\u{F012}', Some("Extract all"), false, true)), ()),
-                (None, ()),
-                (Some((Cmd::Sort, glyph::SORT, Some("Sort"), true, true)), ()),
-                (Some((Cmd::View, glyph::VIEW, Some("View"), true, true)), ()),
+                Some((Cmd::New, glyph::ADD, Some("New"), true, true)),
+                None,
+                Some((Cmd::Cut, glyph::CUT, None, false, has_sel)),
+                Some((Cmd::Copy, glyph::COPY, None, false, has_sel)),
+                Some((Cmd::Paste, glyph::PASTE, None, false, can_paste_zip)),
+                Some((Cmd::Rename, glyph::RENAME, None, false, one)),
+                Some((Cmd::Delete, glyph::DELETE, None, false, has_sel)),
+                None,
+                Some((Cmd::ExtractAll, '\u{F012}', Some("Extract all"), false, true)),
+                None,
+                Some((Cmd::Sort, glyph::SORT, Some("Sort"), true, true)),
+                Some((Cmd::View, glyph::VIEW, Some("View"), true, true)),
             ]
         } else {
             vec![
-                (Some((Cmd::New, glyph::ADD, Some("New"), true, can_write_dir)), ()),
-                (None, ()),
-                (Some((Cmd::Cut, glyph::CUT, None, false, can_modify_sel)), ()),
-                (Some((Cmd::Copy, glyph::COPY, None, false, can_copy_sel)), ()),
-                (Some((Cmd::Paste, glyph::PASTE, None, false, can_write_dir && crate::shell::clipboard_has_files())), ()),
-                (Some((Cmd::Rename, glyph::RENAME, None, false, one && can_modify_sel)), ()),
-                (Some((Cmd::Delete, glyph::DELETE, None, false, can_modify_sel)), ()),
-                (None, ()),
-                (Some((Cmd::Sort, glyph::SORT, Some("Sort"), true, true)), ()),
-                (Some((Cmd::View, glyph::VIEW, Some("View"), true, true)), ()),
+                Some((Cmd::New, glyph::ADD, Some("New"), true, can_write_dir)),
+                None,
+                Some((Cmd::Cut, glyph::CUT, None, false, can_modify_sel)),
+                Some((Cmd::Copy, glyph::COPY, None, false, can_copy_sel)),
+                Some((Cmd::Paste, glyph::PASTE, None, false, can_write_dir && crate::shell::clipboard_has_any_items())),
+                Some((Cmd::Rename, glyph::RENAME, None, false, one && can_modify_sel)),
+                Some((Cmd::Delete, glyph::DELETE, None, false, can_modify_sel)),
+                None,
+                Some((Cmd::Sort, glyph::SORT, Some("Sort"), true, true)),
+                Some((Cmd::View, glyph::VIEW, Some("View"), true, true)),
             ]
         };
         if searching {
-            items.push((None, ()));
-            items.push((Some((Cmd::SearchOptions, glyph::SEARCH_OPTIONS, Some("Search options"), true, true)), ()));
-            items.push((Some((Cmd::CloseSearch, glyph::CANCEL, Some("Close search"), false, true)), ()));
-            items.push((None, ()));
+            items.push(None);
+            items.push(Some((Cmd::SearchOptions, glyph::SEARCH_OPTIONS, Some("Search options"), true, true)));
+            items.push(Some((Cmd::CloseSearch, glyph::CANCEL, Some("Close search"), false, true)));
+            items.push(None);
         }
-        items.push((Some((Cmd::More, glyph::MORE, None, false, true)), ()));
+        items.push(Some((Cmd::More, glyph::MORE, None, false, true)));
         let mut x = 12.0;
         self.geo.cmds.clear();
-        for (item, _) in items {
+        for item in items {
             let Some((cmd, g, label, dropdown, enabled)) = item else {
                 s.line(x + 4.5, y + 6.0, x + 4.5, y + BUTTON - 6.0, 1.0, th.divider);
                 x += 10.0;
@@ -767,7 +788,7 @@ impl App {
             }
             let x = r.l + 4.0 + row.depth as f32 * 16.0;
             let chev = Rect::xywh(x, r.t, 16.0, rh);
-            if row.expandable && (hovered || self.hover == Hit::NavArea || row.expanded || true) {
+            if row.expandable {
                 let g = if row.expanded { glyph::CHEVRON_D } else { glyph::CHEVRON_R };
                 s.glyph(chev, g, Font::Icon8, th.text_dim);
                 let visible = chev.intersect(&area);
@@ -1133,8 +1154,8 @@ impl App {
             self.hit(full, Hit::SettingsBackdrop);
         }
 
-        let cw = 540.0f32.min(w - 40.0);
-        let ch = 602.0f32.min(h - 32.0);
+            let cw = 540.0f32.min((w - 40.0).max(240.0));
+        let ch = 602.0f32.min((h - 32.0).max(240.0));
         let lift = (1.0 - a) * 14.0;
         let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5 + lift, cw, ch);
         self.geo.settings_card = card;
@@ -1740,7 +1761,7 @@ impl App {
         s.fill(full, rgba(0, 0, 0, if th.dark { 0.62 } else { 0.30 }));
         self.hit(full, Hit::None);
 
-        let cw = 430.0f32.min(w - 40.0);
+        let cw = 430.0f32.min((w - 40.0).max(240.0));
         let ch = 178.0;
         let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
         let bg = if th.dark && th.content.r < 0.05 {
@@ -1815,7 +1836,7 @@ impl App {
             } else {
                 "Working".into()
             };
-            let pill_w = 228.0f32.min(w - 24.0);
+            let pill_w = 228.0f32.min((w - 24.0).max(120.0));
             let pill = Rect::xywh(w - pill_w - 14.0, h - STATUS_H - 44.0, pill_w, 34.0);
             s.round(pill.offset(0.0, 4.0), 8.0, rgba(0, 0, 0, 0.42));
             s.round(pill, 8.0, bg);
@@ -1837,7 +1858,7 @@ impl App {
             return;
         }
 
-        let card_w = 480.0f32.min(w - 32.0);
+        let card_w = 480.0f32.min((w - 32.0).max(240.0));
         let conf_h = if self.active_conflict.is_some() { 164.0 } else { 0.0 };
         let header_h = if !jobs_snap.is_empty() { 44.0 } else { 0.0 };
         let row_h = 84.0;
@@ -2382,7 +2403,7 @@ fn format_eta(secs: u64) -> String {
     if secs < 5 {
         "About 5 seconds remaining".into()
     } else if secs < 60 {
-        format!("About {} seconds remaining", ((secs + 4) / 5) * 5)
+        format!("About {} seconds remaining", secs.div_ceil(5) * 5)
     } else if secs < 3600 {
         let m = (secs + 30) / 60;
         if m == 1 {

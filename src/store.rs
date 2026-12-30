@@ -118,11 +118,6 @@ impl ThumbDb {
         db
     }
 
-    #[allow(dead_code)]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
     }
@@ -155,8 +150,17 @@ impl ThumbDb {
             let key_len = u16::from_le_bytes([rec[1], rec[2]]) as u64;
             let payload_len = u32::from_le_bytes([rec[3], rec[4], rec[5], rec[6]]) as u64;
             let crc = u32::from_le_bytes([rec[7], rec[8], rec[9], rec[10]]);
-            let total = REC_HEADER_LEN + key_len + payload_len;
-            if pos + total > len || !(K_FOLDER..=K_DELETE).contains(&kind) {
+            let total = match REC_HEADER_LEN
+                .checked_add(key_len)
+                .and_then(|v| v.checked_add(payload_len))
+            {
+                Some(t) => t,
+                None => break,
+            };
+            let Some(next_pos) = pos.checked_add(total) else {
+                break;
+            };
+            if next_pos > len || !(K_FOLDER..=K_DELETE).contains(&kind) {
                 break;
             }
             key.resize(key_len as usize, 0);
@@ -206,9 +210,12 @@ impl ThumbDb {
                     let Some(fmt) = ThumbFmt::from_u8(m[22]) else {
                         break;
                     };
+                    let (Ok(sz_b), Ok(mt_b)) = (m[0..8].try_into(), m[8..16].try_into()) else {
+                        break;
+                    };
                     let meta = ThumbMeta {
-                        size: u64::from_le_bytes(m[0..8].try_into().unwrap()),
-                        mtime: u64::from_le_bytes(m[8..16].try_into().unwrap()),
+                        size: u64::from_le_bytes(sz_b),
+                        mtime: u64::from_le_bytes(mt_b),
                         max_dim: u16::from_le_bytes([m[16], m[17]]),
                         w: u16::from_le_bytes([m[18], m[19]]),
                         h: u16::from_le_bytes([m[20], m[21]]),
@@ -268,7 +275,9 @@ impl ThumbDb {
             self.file = Some(File::open(&self.path)?);
             self.file_is_rw = false;
         }
-        Ok(self.file.as_mut().unwrap())
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("database file not open"))
     }
 
     /// Opens the file for writing, creating it (with header) if needed.
@@ -314,12 +323,22 @@ impl ThumbDb {
     }
 
     fn write_record(&mut self, kind: u8, key: &[u8], payload: &[&[u8]]) -> io::Result<u64> {
-        let payload_len: usize = payload.iter().map(|p| p.len()).sum();
+        if key.len() > u16::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "key too large"));
+        }
+        let payload_len: usize = payload
+            .iter()
+            .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+            .filter(|&n| n <= u32::MAX as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "payload too large"))?;
         let mut parts: Vec<&[u8]> = vec![key];
         parts.extend_from_slice(payload);
         let crc = crc32(&parts);
         let start = self.end;
-        let f = self.file.as_mut().unwrap();
+        let f = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("database file not open"))?;
         f.seek(SeekFrom::Start(start))?;
         let mut w = BufWriter::new(f);
         w.write_all(&[kind])?;
@@ -454,6 +473,8 @@ impl ThumbDb {
         }
         if fresh.end == 0 {
             // Nothing left to keep.
+            drop(fresh);
+            let _ = std::fs::remove_file(&tmp);
             self.file = None;
             self.file_is_rw = false;
             crate::platform::clear_hidden_system(&self.path);
@@ -461,10 +482,16 @@ impl ThumbDb {
             self.reset_empty();
             return Ok(());
         }
+        if let Some(f) = fresh.file.as_mut() {
+            f.sync_all()?;
+        }
         fresh.file = None;
         self.file = None;
         self.file_is_rw = false;
-        replace_file(&tmp, &self.path)?;
+        if let Err(e) = replace_file(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         let hidden = self.hidden;
         if hidden {
             crate::platform::set_hidden_system(&self.path);

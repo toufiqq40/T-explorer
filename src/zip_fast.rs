@@ -35,10 +35,12 @@ struct ZipItem {
     name: String,
     flags: u16,
     method: u16,
+    crc32: u32,
     compressed: u64,
     uncompressed: u64,
     dos_time: u16,
     dos_date: u16,
+    external_attr: u32,
     local_header_off: u64,
     is_dir: bool,
 }
@@ -93,17 +95,81 @@ fn read_u64_le(b: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
 }
 
-/// Sanitizes an archive entry path to prevent Zip-Slip traversal attacks.
+/// Checks whether a single path segment is a Windows reserved DOS device name
+/// (e.g. `CON`, `NUL`, `PRN`, `AUX`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without extension).
+fn is_reserved_windows_name(seg: &str) -> bool {
+    let base = seg.split('.').next().unwrap_or(seg);
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn is_safe_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false;
+    }
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return false;
+    }
+    if seg.chars().any(|c| {
+        matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20
+    }) {
+        return false;
+    }
+    !is_reserved_windows_name(seg)
+}
+
+/// Sanitizes an archive entry path to prevent Zip-Slip traversal, ADS (`:`), UNC/drive letters,
+/// reserved Windows device names, trailing dots/spaces, and invalid filename characters.
 fn safe_rel_path(raw: &str) -> Option<PathBuf> {
+    if raw.contains('\0') || raw.contains(':') || raw.starts_with('/') || raw.starts_with('\\') {
+        return None;
+    }
+    let replaced = raw.replace('/', "\\");
     let mut out = PathBuf::new();
-    for part in Path::new(&raw.replace('/', "\\")).components() {
+    for part in Path::new(&replaced).components() {
         match part {
-            Component::Normal(s) => out.push(s),
+            Component::Normal(s) => {
+                let seg = s.to_str()?;
+                if !is_safe_segment(seg) {
+                    return None;
+                }
+                out.push(seg);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::Prefix(_) | Component::RootDir => return None,
         }
     }
     (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn is_unix_symlink(external_attr: u32) -> bool {
+    ((external_attr >> 16) & 0o170000) == 0o120000
 }
 
 /// Reads the Central Directory entries (ZIP32 & ZIP64) from a `.zip` file.
@@ -139,7 +205,7 @@ fn read_central_dir(zip_path: &Path) -> Result<Vec<ZipItem>, String> {
         let loc = eocd - 20;
         if read_u32_le(&tail, loc) == Some(0x0706_4b50) {
             if let Some(eocd64_pos) = read_u64_le(&tail, loc + 8) {
-                if eocd64_pos + 56 <= file_len {
+                if eocd64_pos.checked_add(56).is_some_and(|end| end <= file_len) {
                     let mut hdr = [0u8; 56];
                     if f.seek(SeekFrom::Start(eocd64_pos)).is_ok()
                         && f.read_exact(&mut hdr).is_ok()
@@ -165,7 +231,7 @@ fn read_central_dir(zip_path: &Path) -> Result<Vec<ZipItem>, String> {
 
     let mut out = Vec::with_capacity(total_entries.min(100_000) as usize);
     let mut off = 0usize;
-    while off + 46 <= cd.len() {
+    while off.checked_add(46).is_some_and(|end| end <= cd.len()) {
         if read_u32_le(&cd, off) != Some(SIG_CDH) {
             break;
         }
@@ -173,14 +239,18 @@ fn read_central_dir(zip_path: &Path) -> Result<Vec<ZipItem>, String> {
         let method = read_u16_le(&cd, off + 10).unwrap_or(0);
         let dos_time = read_u16_le(&cd, off + 12).unwrap_or(0);
         let dos_date = read_u16_le(&cd, off + 14).unwrap_or(0);
+        let crc32 = read_u32_le(&cd, off + 16).unwrap_or(0);
         let mut comp = read_u32_le(&cd, off + 20).unwrap_or(0) as u64;
         let mut uncomp = read_u32_le(&cd, off + 24).unwrap_or(0) as u64;
         let name_len = read_u16_le(&cd, off + 28).unwrap_or(0) as usize;
         let extra_len = read_u16_le(&cd, off + 30).unwrap_or(0) as usize;
         let comment_len = read_u16_le(&cd, off + 32).unwrap_or(0) as usize;
+        let external_attr = read_u32_le(&cd, off + 38).unwrap_or(0);
         let mut local_off = read_u32_le(&cd, off + 42).unwrap_or(0) as u64;
         let name_start = off + 46;
-        let name_end = name_start + name_len;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            break;
+        };
         if name_end > cd.len() {
             break;
         }
@@ -191,13 +261,13 @@ fn read_central_dir(zip_path: &Path) -> Result<Vec<ZipItem>, String> {
             && extra_len >= 4
         {
             let mut ex = name_end;
-            let ex_end = (name_end + extra_len).min(cd.len());
-            while ex + 4 <= ex_end {
+            let ex_end = name_end.saturating_add(extra_len).min(cd.len());
+            while ex.checked_add(4).is_some_and(|end| end <= ex_end) {
                 let tag = read_u16_le(&cd, ex).unwrap_or(0);
                 let sz = read_u16_le(&cd, ex + 2).unwrap_or(0) as usize;
                 if tag == 0x0001 {
                     let mut p = ex + 4;
-                    let limit = (ex + 4 + sz).min(ex_end);
+                    let limit = p.saturating_add(sz).min(ex_end);
                     if uncomp == 0xFFFF_FFFF && p + 8 <= limit {
                         uncomp = read_u64_le(&cd, p).unwrap_or(uncomp);
                         p += 8;
@@ -211,7 +281,10 @@ fn read_central_dir(zip_path: &Path) -> Result<Vec<ZipItem>, String> {
                     }
                     break;
                 }
-                ex += 4 + sz;
+                let Some(next_ex) = ex.checked_add(4).and_then(|v| v.checked_add(sz)) else {
+                    break;
+                };
+                ex = next_ex;
             }
         }
 
@@ -220,14 +293,22 @@ fn read_central_dir(zip_path: &Path) -> Result<Vec<ZipItem>, String> {
             name,
             flags,
             method,
+            crc32,
             compressed: comp,
             uncompressed: uncomp,
             dos_time,
             dos_date,
+            external_attr,
             local_header_off: local_off,
             is_dir,
         });
-        off = name_end + extra_len + comment_len;
+        let Some(next_off) = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            break;
+        };
+        off = next_off;
     }
     Ok(out)
 }
@@ -324,77 +405,167 @@ fn extract_one_item(
     }
     let name_len = read_u16_le(&lfh, 26).unwrap_or(0) as u64;
     let extra_len = read_u16_le(&lfh, 28).unwrap_or(0) as u64;
-    let data_start = item.local_header_off + 30 + name_len + extra_len;
+    let data_start = item
+        .local_header_off
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
+        .ok_or_else(|| "local header offset overflow".to_string())?;
     zip_file
         .seek(SeekFrom::Start(data_start))
         .map_err(|e| e.to_string())?;
 
+    const MAX_PREALLOC: u64 = 256 * 1024 * 1024;
+    const MAX_DECEPTIVE_ENTRY: u64 = 16 * 1024 * 1024 * 1024;
+    let has_data_desc = (item.flags & (1 << 3)) != 0;
+    let max_output = if item.uncompressed > 0 {
+        item.uncompressed
+    } else if has_data_desc {
+        item.compressed
+            .saturating_mul(1024)
+            .clamp(16 * 1024 * 1024, MAX_DECEPTIVE_ENTRY)
+    } else {
+        0
+    };
+
     let out_file = File::create(dst).map_err(|e| e.to_string())?;
-    if item.uncompressed >= 64 * 1024 {
+    if item.uncompressed >= 64 * 1024 && item.uncompressed <= MAX_PREALLOC {
         let _ = out_file.set_len(item.uncompressed);
     }
     let mut writer = BufWriter::with_capacity(BUF_SIZE, out_file);
     let mut buf = [0u8; CHUNK_SIZE];
+    let mut crc = flate2::Crc::new();
+    let mut written = 0u64;
 
-    match item.method {
+    let res: Result<(), String> = match item.method {
         0 => {
             let mut remaining = item.compressed;
+            let mut err = Ok(());
             while remaining > 0 {
                 if !ctrl.wait_if_paused() {
-                    drop(writer);
-                    let _ = std::fs::remove_file(dst);
-                    return Err("cancelled".into());
-                }
-                let want = (remaining as usize).min(buf.len());
-                let n = zip_file.read(&mut buf[..want]).map_err(|e| e.to_string())?;
-                if n == 0 {
+                    err = Err("cancelled".into());
                     break;
                 }
-                writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                let want = (remaining as usize).min(buf.len());
+                let n = match zip_file.read(&mut buf[..want]) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        err = Err(e.to_string());
+                        break;
+                    }
+                };
+                if n == 0 {
+                    err = Err("unexpected EOF".into());
+                    break;
+                }
+                written = written.saturating_add(n as u64);
+                if written > max_output {
+                    err = Err("zip entry exceeds declared size".into());
+                    break;
+                }
+                crc.update(&buf[..n]);
+                if let Err(e) = writer.write_all(&buf[..n]) {
+                    err = Err(e.to_string());
+                    break;
+                }
                 remaining -= n as u64;
                 done_bytes.fetch_add(n as u64, Ordering::Relaxed);
             }
+            err
         }
         8 => {
             let limited = (&mut *zip_file).take(item.compressed);
             let reader = BufReader::with_capacity(BUF_SIZE, limited);
             let mut decoder = DeflateDecoder::new(reader);
+            let mut err = Ok(());
             loop {
                 if !ctrl.wait_if_paused() {
-                    drop(writer);
-                    let _ = std::fs::remove_file(dst);
-                    return Err("cancelled".into());
+                    err = Err("cancelled".into());
+                    break;
                 }
-                let n = decoder.read(&mut buf).map_err(|e| e.to_string())?;
+                let n = match decoder.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        err = Err(e.to_string());
+                        break;
+                    }
+                };
                 if n == 0 {
                     break;
                 }
-                writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                written = written.saturating_add(n as u64);
+                if written > max_output {
+                    err = Err("zip bomb protection: entry exceeds declared size".into());
+                    break;
+                }
+                crc.update(&buf[..n]);
+                if let Err(e) = writer.write_all(&buf[..n]) {
+                    err = Err(e.to_string());
+                    break;
+                }
                 done_bytes.fetch_add(n as u64, Ordering::Relaxed);
             }
+            err
         }
-        _ => return Err("unsupported method".into()),
+        _ => Err("unsupported method".into()),
+    };
+    if let Err(e) = res {
+        drop(writer);
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
     }
-    writer.flush().map_err(|e| e.to_string())?;
+    if let Err(e) = writer.flush() {
+        drop(writer);
+        let _ = std::fs::remove_file(dst);
+        return Err(e.to_string());
+    }
+    if (item.crc32 != 0 || item.uncompressed > 0) && crc.sum() != item.crc32 {
+        drop(writer);
+        let _ = std::fs::remove_file(dst);
+        return Err("CRC-32 mismatch".into());
+    }
     Ok(())
 }
 
+enum ExtractOutcome {
+    Done(u64),
+    Fallback,
+    Aborted,
+}
+
 /// Extracts a ZIP in parallel using `zlib-rs` SIMD across CPU cores.
-/// Returns `Some(total_extracted_bytes)` if handled completely, or `None` to fall back to `tar.exe`.
 fn extract_zip_parallel(
     zip_path: &Path,
     dest_dir: &Path,
     ctrl: &Arc<JobControl>,
     title: &str,
     notifier: &Notifier,
-) -> Option<u64> {
-    let items = read_central_dir(zip_path).ok()?;
+) -> ExtractOutcome {
+    let Ok(items) = read_central_dir(zip_path) else {
+        return ExtractOutcome::Fallback;
+    };
     // Fall back to tar.exe only if encrypted or using an exotic compression method.
     if items
         .iter()
         .any(|it| !it.is_dir && ((it.flags & 1) != 0 || !matches!(it.method, 0 | 8)))
     {
-        return None;
+        return ExtractOutcome::Fallback;
+    }
+
+    // Refuse obvious zip bombs before creating directories or allocating disk space.
+    const BOMB_TOTAL_THRESHOLD: u64 = 16 * 1024 * 1024 * 1024;
+    let total_comp: u64 = items
+        .iter()
+        .filter(|it| !it.is_dir)
+        .map(|it| it.compressed)
+        .fold(0u64, u64::saturating_add);
+    let total_uncomp: u64 = items
+        .iter()
+        .filter(|it| !it.is_dir)
+        .map(|it| it.uncompressed)
+        .fold(0u64, u64::saturating_add);
+    if total_uncomp > BOMB_TOTAL_THRESHOLD && total_uncomp > total_comp.saturating_mul(500) {
+        return ExtractOutcome::Aborted;
     }
 
     let _ = std::fs::create_dir_all(dest_dir);
@@ -405,6 +576,9 @@ fn extract_zip_parallel(
     let mut total_bytes: u64 = 0;
 
     for it in items {
+        if is_unix_symlink(it.external_attr) {
+            continue;
+        }
         let Some(rel) = safe_rel_path(&it.name) else {
             continue;
         };
@@ -417,7 +591,7 @@ fn extract_zip_parallel(
                     dirs_to_make.insert(p.to_path_buf());
                 }
             }
-            total_bytes += it.uncompressed;
+            total_bytes = total_bytes.saturating_add(it.uncompressed);
             files.push((it, target));
         }
     }
@@ -488,7 +662,10 @@ fn extract_zip_parallel(
                 };
             }
             let df = reporter_files.load(Ordering::Relaxed);
-            let cur = reporter_cur.lock().unwrap().clone();
+            let cur = reporter_cur
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let eff_total = total_bytes.max(db);
             reporter_notifier.send(Msg::JobProgress(JobProgress {
                 id: reporter_ctrl.id,
@@ -530,10 +707,11 @@ fn extract_zip_parallel(
                         if ctrl.is_cancelled() {
                             return;
                         }
-                        let next = q.lock().unwrap().pop();
+                        let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
                         let Some((item, dst)) = next else { break };
                         if let Some(name) = dst.file_name() {
-                            *cur_name.lock().unwrap() = name.to_string_lossy().into_owned();
+                            *cur_name.lock().unwrap_or_else(|e| e.into_inner()) =
+                                name.to_string_lossy().into_owned();
                         }
                         if extract_one_item(&mut zf, &item, &dst, &ctrl, &db).is_err() {
                             if !ctrl.is_cancelled() {
@@ -552,14 +730,15 @@ fn extract_zip_parallel(
     let _ = reporter.join();
 
     if had_error.load(Ordering::Relaxed) && !ctrl.is_cancelled() {
-        return None;
+        return ExtractOutcome::Fallback;
     }
-    Some(done_bytes.load(Ordering::Relaxed))
+    ExtractOutcome::Done(done_bytes.load(Ordering::Relaxed))
 }
 
 /// Extracts an archive rapidly on a background thread:
 /// - `.zip`: parallel pure-Rust `zlib-rs` SIMD decompression across CPU cores
 /// - Other archives (`.7z`, `.rar`, `.tar`, `.gz`, ...): native `System32\tar.exe`
+///
 /// Reports exact byte-accurate progress, speed, ETA, Pause/Resume, and Cancel.
 pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier) {
     use std::os::windows::process::CommandExt;
@@ -580,12 +759,17 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
 
         let mut computed_sizes: Vec<(PathBuf, u64)> = Vec::new();
         let mut extracted_exact = None;
+        let mut aborted = false;
 
         if is_zip {
-            extracted_exact = extract_zip_parallel(&zip_path, &dest_dir, &ctrl, &title, &notifier);
+            match extract_zip_parallel(&zip_path, &dest_dir, &ctrl, &title, &notifier) {
+                ExtractOutcome::Done(bytes) => extracted_exact = Some(bytes),
+                ExtractOutcome::Fallback => {}
+                ExtractOutcome::Aborted => aborted = true,
+            }
         }
 
-        if extracted_exact.is_none() && !ctrl.is_cancelled() {
+        if extracted_exact.is_none() && !aborted && !ctrl.is_cancelled() {
             let started = Instant::now();
             let est_total = if is_zip {
                 read_central_dir(&zip_path)
@@ -661,14 +845,15 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
                 }
             }
             if !ok && !ctrl.is_cancelled() && is_zip {
-                let cmd = format!(
-                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                    zip_path.to_string_lossy().replace('\'', "''"),
-                    dest_dir.to_string_lossy().replace('\'', "''")
-                );
                 let _ = std::process::Command::new("powershell.exe")
                     .creation_flags(CREATE_NO_WINDOW)
-                    .args(["-NoProfile", "-Command", &cmd])
+                    .env("TEX_ZIP", &zip_path)
+                    .env("TEX_DEST", &dest_dir)
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        "Expand-Archive -LiteralPath $env:TEX_ZIP -DestinationPath $env:TEX_DEST -Force",
+                    ])
                     .status();
             }
         }
@@ -773,7 +958,8 @@ pub fn extract_single_to_temp(zip_path: &Path, inner: &str) -> Option<PathBuf> {
             .arg(zip_path)
             .args(["-C"])
             .arg(&out_dir)
-            .arg(inner)
+            .arg("--")
+            .arg(&norm)
             .status();
     }
     extracted.exists().then_some(extracted)
@@ -922,7 +1108,7 @@ fn read_raw_cd(zip_path: &Path) -> Result<Vec<RawCdEntry>, String> {
         let loc = eocd - 20;
         if read_u32_le(&tail, loc) == Some(0x0706_4b50) {
             if let Some(eocd64_pos) = read_u64_le(&tail, loc + 8) {
-                if eocd64_pos + 56 <= file_len {
+                if eocd64_pos.checked_add(56).is_some_and(|end| end <= file_len) {
                     let mut hdr = [0u8; 56];
                     if f.seek(SeekFrom::Start(eocd64_pos)).is_ok()
                         && f.read_exact(&mut hdr).is_ok()
@@ -947,7 +1133,7 @@ fn read_raw_cd(zip_path: &Path) -> Result<Vec<RawCdEntry>, String> {
 
     let mut out = Vec::with_capacity(total_entries.min(100_000) as usize);
     let mut off = 0usize;
-    while off + 46 <= cd.len() {
+    while off.checked_add(46).is_some_and(|end| end <= cd.len()) {
         if read_u32_le(&cd, off) != Some(SIG_CDH) {
             break;
         }
@@ -967,7 +1153,9 @@ fn read_raw_cd(zip_path: &Path) -> Result<Vec<RawCdEntry>, String> {
         let external_attr = read_u32_le(&cd, off + 38).unwrap_or(0);
         let mut local_off = read_u32_le(&cd, off + 42).unwrap_or(0) as u64;
         let name_start = off + 46;
-        let name_end = name_start + name_len;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            break;
+        };
         if name_end > cd.len() {
             break;
         }
@@ -976,13 +1164,13 @@ fn read_raw_cd(zip_path: &Path) -> Result<Vec<RawCdEntry>, String> {
             && extra_len >= 4
         {
             let mut ex = name_end;
-            let ex_end = (name_end + extra_len).min(cd.len());
-            while ex + 4 <= ex_end {
+            let ex_end = name_end.saturating_add(extra_len).min(cd.len());
+            while ex.checked_add(4).is_some_and(|end| end <= ex_end) {
                 let tag = read_u16_le(&cd, ex).unwrap_or(0);
                 let sz = read_u16_le(&cd, ex + 2).unwrap_or(0) as usize;
                 if tag == 0x0001 {
                     let mut p = ex + 4;
-                    let limit = (ex + 4 + sz).min(ex_end);
+                    let limit = p.saturating_add(sz).min(ex_end);
                     if uncomp == 0xFFFF_FFFF && p + 8 <= limit {
                         uncomp = read_u64_le(&cd, p).unwrap_or(uncomp);
                         p += 8;
@@ -996,7 +1184,10 @@ fn read_raw_cd(zip_path: &Path) -> Result<Vec<RawCdEntry>, String> {
                     }
                     break;
                 }
-                ex += 4 + sz;
+                let Some(next_ex) = ex.checked_add(4).and_then(|v| v.checked_add(sz)) else {
+                    break;
+                };
+                ex = next_ex;
             }
         }
         out.push(RawCdEntry {
@@ -1014,7 +1205,13 @@ fn read_raw_cd(zip_path: &Path) -> Result<Vec<RawCdEntry>, String> {
             external_attr,
             local_header_off: local_off,
         });
-        off = name_end + extra_len + comment_len;
+        let Some(next_off) = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            break;
+        };
+        off = next_off;
     }
     Ok(out)
 }
@@ -1032,6 +1229,12 @@ fn now_dos_datetime() -> (u16, u16) {
 }
 
 fn write_lfh_and_name<W: Write>(w: &mut W, e: &RawCdEntry, name_bytes: &[u8]) -> std::io::Result<usize> {
+    if name_bytes.len() > u16::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "zip entry name too long",
+        ));
+    }
     let need64 = e.compressed >= 0xFFFF_FFFF || e.uncompressed >= 0xFFFF_FFFF;
     let extra_len = if need64 { 20u16 } else { 0u16 };
     let v_need = if need64 { e.version_need.max(45) } else { e.version_need.max(20) };
@@ -1209,7 +1412,14 @@ where
             }
             let name_len = read_u16_le(&lfh, 26).unwrap_or(0) as u64;
             let extra_len = read_u16_le(&lfh, 28).unwrap_or(0) as u64;
-            let data_start = orig.local_header_off + 30 + name_len + extra_len;
+            let Some(data_start) = orig
+                .local_header_off
+                .checked_add(30)
+                .and_then(|v| v.checked_add(name_len))
+                .and_then(|v| v.checked_add(extra_len))
+            else {
+                continue;
+            };
 
             let mut updated = orig;
             updated.name = new_name;
@@ -1236,6 +1446,7 @@ where
         add_extra(&mut writer, &mut offset, &mut out_entries)?;
         finalize_cd_and_eocd(&mut writer, &out_entries, offset).map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
+        writer.get_ref().sync_all().map_err(|e| e.to_string())?;
         Ok(())
     })();
 
@@ -1338,7 +1549,15 @@ fn write_file_entry(
 }
 
 fn collect_disk_items_for_zip(src: &Path, zip_base: &str, out: &mut Vec<(String, Option<PathBuf>)>) {
-    if src.is_dir() {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return;
+    };
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return;
+    }
+    if meta.is_dir() {
         let dir_name = if zip_base.ends_with('/') {
             zip_base.to_string()
         } else {
@@ -1352,7 +1571,7 @@ fn collect_disk_items_for_zip(src: &Path, zip_base: &str, out: &mut Vec<(String,
                 collect_disk_items_for_zip(&p, &child_name, out);
             }
         }
-    } else if src.is_file() {
+    } else if meta.is_file() {
         out.push((zip_base.to_string(), Some(src.to_path_buf())));
     }
 }
@@ -1414,6 +1633,9 @@ pub fn zip_rename(
     is_dir: bool,
     notifier: Notifier,
 ) {
+    if !is_safe_segment(&new_name) {
+        return;
+    }
     std::thread::spawn(move || {
         let old_clean = old_inner.replace('\\', "/").trim_matches('/').to_string();
         let parent_prefix = old_clean
@@ -1429,8 +1651,9 @@ pub fn zip_rename(
                 if is_dir {
                     if cur.trim_end_matches('/').eq_ignore_ascii_case(&old_clean) {
                         Some(format!("{new_clean}/"))
-                    } else if cur.len() > old_dir_prefix.len()
-                        && cur[..old_dir_prefix.len()].eq_ignore_ascii_case(&old_dir_prefix)
+                    } else if cur
+                        .get(..old_dir_prefix.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&old_dir_prefix))
                     {
                         Some(format!("{new_clean}/{}", &cur[old_dir_prefix.len()..]))
                     } else {

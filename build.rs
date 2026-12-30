@@ -4,7 +4,8 @@ fn main() {
     // The exe's version resource follows Cargo.toml, so a release only bumps one place.
     let v = env!("CARGO_PKG_VERSION");
     let parts: Vec<&str> = v.split(['.', '-']).take(3).collect();
-    let num = format!("{},{},{},0", parts[0], parts[1], parts[2]);
+    let p = |i: usize| parts.get(i).copied().unwrap_or("0");
+    let num = format!("{},{},{},0", p(0), p(1), p(2));
     embed_resource::compile("app.rc", [format!("VERSION_NUM={num}"), format!("VERSION_STR=\"{v}\"")])
         .manifest_optional()
         .unwrap();

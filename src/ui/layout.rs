@@ -58,7 +58,7 @@ impl Grid {
         let rh = row_h(compact);
         let (cell_w, cell_h, pad_x, pad_y) = match mode {
             // Rows end at the last column: the space to the right is background (folder menu, rubber band).
-            ViewMode::Details => (details_w, rh, 0.0, 0.0),
+            ViewMode::Details => (details_w.max(1.0), rh, 0.0, 0.0),
             ViewMode::List => (260.0, rh, 8.0, 4.0),
             ViewMode::Small => (230.0, rh, 8.0, 4.0),
             ViewMode::Medium => (92.0, 104.0, 8.0, 6.0),
@@ -66,13 +66,14 @@ impl Grid {
             ViewMode::ExtraLarge => (276.0, 310.0, 8.0, 6.0),
             ViewMode::Tiles => (272.0, 68.0, 8.0, 6.0),
         };
+        let cell_h = cell_h.max(1.0);
         let horizontal = mode == ViewMode::List;
         let per_line = if mode == ViewMode::Details {
             1
         } else if horizontal {
-            (((area.h() - pad_y * 2.0) / cell_h).floor() as usize).max(1)
+            (((area.h() - pad_y * 2.0) / cell_h).floor().max(1.0)) as usize
         } else {
-            (((area.w() - pad_x * 2.0) / cell_w).floor() as usize).max(1)
+            (((area.w() - pad_x * 2.0) / cell_w).floor().max(1.0)) as usize
         };
         Grid {
             mode,
@@ -140,11 +141,11 @@ impl Grid {
     }
 
     pub fn visible(&self, scroll: f32) -> Range<usize> {
-        let len = if self.horizontal { self.cell_w } else { self.cell_h };
+        let len = (if self.horizontal { self.cell_w } else { self.cell_h }).max(1.0);
         let pad = if self.horizontal { self.pad_x } else { self.pad_y };
         let first = (((scroll - pad) / len).floor().max(0.0)) as usize;
         let last = (((scroll + self.viewport() - pad) / len).ceil().max(0.0)) as usize + 1;
-        (first * self.per_line).min(self.n)..(last * self.per_line).min(self.n)
+        first.saturating_mul(self.per_line).min(self.n)..last.saturating_mul(self.per_line).min(self.n)
     }
 
     /// Item under a screen point.
@@ -232,15 +233,19 @@ impl Grid {
     }
 
     pub fn page_items(&self) -> usize {
-        let len = if self.horizontal { self.cell_w } else { self.cell_h };
-        ((self.viewport() / len).floor() as usize).max(1) * self.per_line
+        let len = (if self.horizontal { self.cell_w } else { self.cell_h }).max(1.0);
+        (((self.viewport() / len).floor().max(1.0)) as usize).saturating_mul(self.per_line).max(1)
     }
 
     /// Scroll offset that brings `pos` fully into view.
     pub fn scroll_to(&self, pos: usize, scroll: f32) -> f32 {
+        let vp = self.viewport();
+        let max = self.max_scroll();
+        if vp <= 0.0 {
+            return scroll.clamp(0.0, max);
+        }
         let c = self.cell(pos);
         let (a, b) = if self.horizontal { (c.l, c.r) } else { (c.t, c.b) };
-        let vp = self.viewport();
         let s = if a - self.pad_y.min(4.0) < scroll {
             a - if self.horizontal { self.pad_x } else { self.pad_y }
         } else if b > scroll + vp {
@@ -248,7 +253,7 @@ impl Grid {
         } else {
             scroll
         };
-        s.clamp(0.0, self.max_scroll())
+        s.clamp(0.0, max)
     }
 }
 
@@ -256,7 +261,6 @@ impl Grid {
 #[derive(Clone, Debug)]
 pub struct GalleryGroup {
     pub label: String,
-    #[allow(dead_code)]
     pub year: u16,
     pub start: usize,
     pub count: usize,
@@ -278,8 +282,6 @@ pub struct GalleryTile {
 #[derive(Clone, Debug)]
 pub struct GallerySection {
     pub label: String,
-    #[allow(dead_code)]
-    pub year: u16,
     pub start: usize,
     pub count: usize,
     pub header_y: f32,
@@ -292,8 +294,6 @@ pub struct GallerySection {
 #[derive(Clone, Debug)]
 pub struct GalleryLayout {
     pub area: Rect,
-    #[allow(dead_code)]
-    pub target_h: f32,
     pub sections: Vec<GallerySection>,
     /// Distinct years and their scroll Y positions for the right-side timeline scrubber.
     pub years: Vec<(u16, f32)>,
@@ -326,7 +326,8 @@ impl GalleryLayout {
 
             for local in 0..g.count {
                 let pos = g.start + local;
-                let ar = aspect_at(pos).clamp(0.55, 3.0);
+                let ar = aspect_at(pos);
+                let ar = if ar.is_finite() { ar } else { 1.55 }.clamp(0.55, 3.0);
                 row_aspect_sum += ar;
                 let row_len = local - row_start + 1;
                 let gaps = (row_len.saturating_sub(1)) as f32 * GALLERY_GAP;
@@ -335,7 +336,7 @@ impl GalleryLayout {
 
                 if projected_w >= avail_w || is_last_in_group {
                     // Full rows justify cleanly edge-to-edge; partial tail rows keep natural target height.
-                    let row_h = if projected_w >= avail_w {
+                    let row_h = if projected_w >= avail_w && row_aspect_sum > 0.0 {
                         ((avail_w - gaps) / row_aspect_sum).clamp(target_h * 0.68, target_h * 1.42)
                     } else {
                         target_h
@@ -343,7 +344,8 @@ impl GalleryLayout {
                     let mut rx = GALLERY_PAD_X;
                     for k in row_start..=local {
                         let kpos = g.start + k;
-                        let kar = aspect_at(kpos).clamp(0.55, 3.0);
+                        let kar = aspect_at(kpos);
+                        let kar = if kar.is_finite() { kar } else { 1.55 }.clamp(0.55, 3.0);
                         let is_row_end = k == local && projected_w >= avail_w;
                         let tw = if is_row_end {
                             (GALLERY_PAD_X + avail_w - rx).max(24.0)
@@ -365,7 +367,6 @@ impl GalleryLayout {
             let end_y = ry + 14.0;
             sections.push(GallerySection {
                 label: g.label.clone(),
-                year: g.year,
                 start: g.start,
                 count: g.count,
                 header_y,
@@ -378,7 +379,6 @@ impl GalleryLayout {
         let extent = y + GALLERY_PAD_Y;
         GalleryLayout {
             area,
-            target_h,
             sections,
             years,
             extent,

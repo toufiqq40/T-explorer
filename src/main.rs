@@ -26,17 +26,29 @@ mod watch;
 mod window;
 mod zip_fast;
 
-use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
+struct OleGuard(bool);
+
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                OleUninitialize();
+            }
+        }
+    }
+}
+
 fn main() {
-    unsafe {
+    let _ole = unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // OLE (not just COM): drag & drop and the clipboard need it on the UI thread.
-        let _ = OleInitialize(None);
-    }
+        OleGuard(OleInitialize(None).is_ok())
+    };
     let intent = default_handler::parse_args();
     // Single-instance handoff (Win+E / folder opens / /select,"file" open in running window in <15ms).
     let _instance_mutex = if !intent.new_window {

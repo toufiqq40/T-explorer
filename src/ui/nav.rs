@@ -125,7 +125,7 @@ impl Nav {
     /// list is unchanged.
     pub fn set_quick_access(&mut self, items: Vec<QuickItem>) -> bool {
         let start = self.quick_start();
-        let end = self.quick_end();
+        let end = self.quick_end().max(start);
         let current: Vec<(&Location, &str, bool)> = self.rows[start..end]
             .iter()
             .filter(|r| r.depth == 0)
@@ -154,7 +154,7 @@ impl Nav {
 
     pub fn is_pinned(&self, p: &Path) -> bool {
         let start = self.quick_start();
-        let end = self.quick_end();
+        let end = self.quick_end().max(start);
         self.rows[start..end]
             .iter()
             .any(|r| r.pinned && r.depth == 0 && r.loc.folder().is_some_and(|f| f == p))
@@ -172,6 +172,9 @@ impl Nav {
             self.rows[i].expanded = false;
             return;
         }
+        if r.depth == u8::MAX {
+            return;
+        }
         let children = children_of(&r.loc, r.depth + 1);
         self.rows[i].expanded = true;
         self.rows[i].expandable = !children.is_empty();
@@ -182,7 +185,7 @@ impl Nav {
 
     /// Re-reads drives (a USB stick was plugged in, ...).
     pub fn refresh_drives(&mut self) {
-        if let Some(i) = self.rows.iter().position(|r| r.loc == Location::ThisPc) {
+        if let Some(i) = self.rows.iter().position(|r| r.loc == Location::ThisPc && r.depth == 0) {
             if self.rows[i].expanded {
                 self.toggle(i);
                 self.toggle(i);
@@ -200,8 +203,37 @@ fn children_of(loc: &Location, depth: u8) -> Vec<NavRow> {
     match loc {
         Location::ThisPc => fs::list_this_pc()
             .into_iter()
-            .map(|e| row(Location::Folder(e.path.clone()), e.name, e.icon, depth))
+            .map(|e| {
+                let child_loc = if crate::shell::is_shell_path(&e.path) {
+                    Location::Shell(e.path.to_string_lossy().into_owned())
+                } else {
+                    Location::Folder(e.path.clone())
+                };
+                row(child_loc, e.name, e.icon, depth)
+            })
             .collect(),
+        Location::Shell(parsing) => {
+            let cancel = AtomicBool::new(false);
+            let Ok(entries) = crate::shell::list_shell_folder(parsing, &cancel) else {
+                return Vec::new();
+            };
+            let mut dirs: Vec<_> = entries
+                .into_iter()
+                .filter(|e| e.is_dir && !e.hidden())
+                .collect();
+            dirs.sort_by(|a, b| fs::cmp_names(&a.name, &b.name));
+            dirs.into_iter()
+                .take(500)
+                .map(|e| {
+                    row(
+                        Location::Shell(e.path.to_string_lossy().into_owned()),
+                        e.name,
+                        e.icon,
+                        depth,
+                    )
+                })
+                .collect()
+        }
         Location::Folder(p) => {
             let cancel = AtomicBool::new(false);
             let Ok(entries) = fs::list_dir(p, &cancel) else {
