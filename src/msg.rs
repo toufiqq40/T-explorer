@@ -88,6 +88,11 @@ pub enum Msg {
     TrashChanged,
     /// A ZIP archive was modified in-place; refresh any tab browsing this archive.
     ZipChanged(std::path::PathBuf),
+    /// A new empty item was written into a zip; select `name` once the archive reloads.
+    ZipItemCreated {
+        zip: std::path::PathBuf,
+        name: String,
+    },
     /// A virtual shell folder (e.g. MTP/WPD phone storage) changed; refresh any tab showing it.
     ShellChanged(String),
     /// A new screenshot was written to Pictures\Screenshots (e.g. Win+PrtSc).

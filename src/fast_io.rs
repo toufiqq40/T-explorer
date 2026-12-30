@@ -138,6 +138,29 @@ fn collect_files(root_src: &Path, root_dst: &Path, out: &mut Vec<(PathBuf, PathB
     }
 }
 
+/// Applies the conflict rules to files that a folder merge would overwrite: asks once per file
+/// (or uses the remembered choice). Skipped files are dropped from the list.
+fn resolve_pair_conflicts(
+    pairs: Vec<(PathBuf, PathBuf, u64)>,
+    ctrl: &Arc<JobControl>,
+    notifier: &Notifier,
+) -> Vec<(PathBuf, PathBuf, u64)> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for (src, dst, sz) in pairs {
+        if ctrl.is_cancelled() {
+            break;
+        }
+        if !dst.exists() {
+            out.push((src, dst, sz));
+            continue;
+        }
+        if let Some(target) = resolve_dest_conflict(&src, dst, false, ctrl, notifier) {
+            out.push((src, target, sz));
+        }
+    }
+    out
+}
+
 struct ProgressCtx {
     ctrl: Arc<JobControl>,
     done_bytes: Arc<AtomicU64>,
@@ -432,6 +455,8 @@ pub fn fast_copy(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 }
                 let before = pairs.len();
                 collect_files(s, &target, &mut pairs);
+                let fresh = pairs.split_off(before);
+                pairs.extend(resolve_pair_conflicts(fresh, &ctrl, &notifier));
                 let sz: u64 = pairs[before..]
                     .iter()
                     .map(|(_, _, b)| *b)
@@ -540,6 +565,12 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 let sz = std::fs::metadata(&s).map(|m| m.len()).unwrap_or(0);
                 pairs.push((s.clone(), target.clone(), sz));
             }
+            let listed = pairs.len();
+            if is_dir {
+                pairs = resolve_pair_conflicts(pairs, &ctrl, &notifier);
+            }
+            // If the user skipped any file, the source folder must stay intact.
+            let complete = pairs.len() == listed;
             let dir_sz: u64 = pairs
                 .iter()
                 .map(|(_, _, b)| *b)
@@ -547,7 +578,9 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
             if copy_pairs_parallel(pairs, &ctrl, &title, &notifier) && !ctrl.is_cancelled() {
                 if is_dir {
                     computed_sizes.push((target, dir_sz));
-                    let _ = std::fs::remove_dir_all(&s);
+                    if complete {
+                        let _ = std::fs::remove_dir_all(&s);
+                    }
                 } else {
                     let _ = std::fs::remove_file(&s);
                 }

@@ -1240,6 +1240,20 @@ impl App {
                 Msg::ClipboardScreenshot(p) => {
                     self.pending_clip_shots.push(p);
                 }
+                Msg::ZipItemCreated { zip, name } => {
+                    let zk = crate::platform::folder_key(&zip);
+                    for ti in 0..self.tabs.len() {
+                        let matches = match &self.tabs[ti].loc {
+                            Location::Zip { path, .. } => crate::platform::folder_key(path) == zk,
+                            _ => false,
+                        };
+                        if matches {
+                            self.tabs[ti].pending_select = Some((name.clone(), true));
+                            let loc = self.tabs[ti].loc.clone();
+                            self.load(ti, loc, true);
+                        }
+                    }
+                }
                 Msg::ZipChanged(zip_path) => {
                     let zk = crate::platform::folder_key(&zip_path);
                     for ti in 0..self.tabs.len() {
@@ -1387,7 +1401,7 @@ impl App {
         let t = &mut self.tabs[ti];
         t.loading = false;
         t.error = error;
-        let refresh = !t.entries.is_empty() || t.db.is_some() && db.is_none();
+        let refresh = !t.entries.is_empty() || (t.db.is_some() && db.is_none());
         if let Some(db) = db {
             let db = Arc::new(Mutex::new(db));
             if !t.has_saved_view {

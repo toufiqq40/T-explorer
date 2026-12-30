@@ -334,7 +334,10 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            continue;
+            // Failing keeps the item in the bin. Skipping would delete the link with the folder.
+            return Err(std::io::Error::other(
+                "the folder contains a link that cannot be restored",
+            ));
         }
         if meta.is_dir() {
             copy_dir_all(&path, &dst.join(entry.file_name()))?;
@@ -347,7 +350,8 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Lists all items currently inside T-explorer's Recycle Bin across all drives.
 pub fn list_trash() -> Vec<TrashItem> {
-    let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // No lock here: manifests are replaced atomically (tmp + rename), so a reader always sees a
+    // whole file. Taking BIN_LOCK would stall the UI behind long restore/delete copies.
     let mut out = Vec::new();
     for dir in all_bin_dirs() {
         out.extend(read_manifest(&dir));

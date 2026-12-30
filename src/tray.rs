@@ -12,6 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIM_SETVERSION,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -26,6 +27,10 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 pub const WM_TRAY_ICON: u32 = WM_APP + 20;
 pub const WM_SHOW_CLIPBOARD: u32 = WM_APP + 21;
 pub const WM_SHOW_EMOJI: u32 = WM_APP + 22;
+
+/// Version-4 tray notifications: a click arrives as `NIN_SELECT` in the low word of `lParam`.
+pub const NIN_SELECT: u32 = 0x0400;
+pub const NIN_KEYSELECT: u32 = 0x0401;
 
 pub const TRAY_CMD_OPEN: u32 = 1;
 pub const TRAY_CMD_CLIPBOARD: u32 = 2;
@@ -69,6 +74,16 @@ pub fn add_tray_icon(hwnd: HWND, icon: HICON) {
         if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
+        // Opt into version-4 callbacks: they are the modern ones and arrive with the event code
+        // in the low word, which window.rs already reads. The shell requires this call after add.
+        let mut ver = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_UID,
+            ..Default::default()
+        };
+        ver.Anonymous.uVersion = 4;
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &ver);
     }
 }
 

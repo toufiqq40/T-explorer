@@ -565,23 +565,8 @@ pub fn run_op(hwnd: HWND, op: Op, notifier: Notifier) {
             fo.SetOwnerWindow(hwnd)?;
             let mut flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
             match &op {
-                Op::Copy(src, dst) | Op::Move(src, dst) => {
-                    let same = src.iter().all(|p| p.parent() == Some(dst.as_path()));
-                    if same {
-                        // Pasting into the source folder makes "name - Copy", like Explorer.
-                        flags |= FOF_RENAMEONCOLLISION;
-                    }
-                    fo.SetOperationFlags(flags)?;
-                    let arr = item_array(src)?;
-                    let dest = item(dst)?;
-                    if matches!(op, Op::Copy(..)) {
-                        fo.CopyItems(&arr, &dest)?;
-                    } else {
-                        fo.MoveItems(&arr, &dest)?;
-                        folders.extend(src.iter().filter_map(|p| p.parent().map(Path::to_path_buf)));
-                    }
-                    folders.push(dst.clone());
-                }
+                // Copy and Move return early above and run on `fast_io`, so they never get here.
+                Op::Copy(..) | Op::Move(..) => {}
                 Op::Delete(paths, permanent) => {
                     if !permanent {
                         flags |= FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION;

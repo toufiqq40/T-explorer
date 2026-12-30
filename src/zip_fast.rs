@@ -1558,6 +1558,11 @@ fn collect_disk_items_for_zip(src: &Path, zip_base: &str, out: &mut Vec<(String,
         return;
     };
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        // Directory links can point back up the tree, so they are not followed. File links are
+        // archived as the file they point to, instead of being dropped without a trace.
+        if std::fs::metadata(src).is_ok_and(|t| t.is_file()) {
+            out.push((zip_base.to_string(), Some(src.to_path_buf())));
+        }
         return;
     }
     if meta.is_dir() {
@@ -1746,13 +1751,24 @@ pub fn zip_add_paths(zip_path: PathBuf, prefix: String, srcs: Vec<PathBuf>, noti
 }
 
 /// Creates a new empty folder or text document inside `prefix` of a ZIP archive.
-pub fn zip_create_empty(
+pub fn zip_create_empty(zip_path: PathBuf, prefix: String, is_dir: bool, notifier: Notifier) {
+    // Reading the central directory of a large archive can take a while, so the whole job runs
+    // on a worker thread. The chosen name comes back as `Msg::ZipItemCreated`.
+    std::thread::spawn(move || {
+        let Ok(entries) = read_central_dir(&zip_path) else {
+            return;
+        };
+        create_empty_in(zip_path, prefix, is_dir, &entries, notifier);
+    });
+}
+
+fn create_empty_in(
     zip_path: PathBuf,
     prefix: String,
     is_dir: bool,
+    entries: &[ZipItem],
     notifier: Notifier,
-) -> Option<String> {
-    let entries = read_central_dir(&zip_path).ok()?;
+) {
     let norm_prefix = norm_zip_prefix(&prefix);
     let existing: HashSet<String> = entries
         .iter()
@@ -1783,17 +1799,17 @@ pub fn zip_create_empty(
         format!("{norm_prefix}{name}")
     };
     let created = name.clone();
-    std::thread::spawn(move || {
-        let _ = rewrite_zip(
-            &zip_path,
-            |e| Some(e.name.clone()),
-            |writer, offset, out_entries| {
-                write_empty_entry(writer, offset, out_entries, full_name, is_dir)
-            },
-        );
-        notifier.send(Msg::ZipChanged(zip_path));
+    let _ = rewrite_zip(
+        &zip_path,
+        |e| Some(e.name.clone()),
+        |writer, offset, out_entries| {
+            write_empty_entry(writer, offset, out_entries, full_name, is_dir)
+        },
+    );
+    notifier.send(Msg::ZipItemCreated {
+        zip: zip_path,
+        name: created,
     });
-    Some(created)
 }
 
 #[cfg(test)]
