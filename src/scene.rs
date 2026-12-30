@@ -249,7 +249,15 @@ pub struct ImageStore {
 
 impl ImageStore {
     pub fn contains(&self, key: &ImageKey) -> bool {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).map.contains_key(key)
+        // Counts as a use, so a bitmap that is only probed is not evicted as stale.
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next = s.tick + 1;
+        s.tick = next;
+        if let Some((_, last)) = s.map.get_mut(key) {
+            *last = next;
+            return true;
+        }
+        false
     }
     pub fn get(&self, key: &ImageKey) -> Option<Arc<Bitmap>> {
         let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -266,6 +274,7 @@ impl ImageStore {
         let next = s.tick + 1;
         s.tick = next;
         let is_thumb = matches!(key, ImageKey::Thumb(_));
+        let inserted = key;
         let added_bytes = if is_thumb { bmp.data.len() } else { 0 };
         if let Some((old, _)) = s.map.insert(key, (Arc::new(bmp), next)) {
             if is_thumb {
@@ -288,6 +297,11 @@ impl ImageStore {
             for (k, _, sz) in entries {
                 if s.thumbs <= target_count && s.thumb_bytes <= target_bytes {
                     break;
+                }
+                // Never evict the bitmap we were just asked to store, even if it alone is
+                // larger than the budget: the caller is about to draw it.
+                if k == inserted {
+                    continue;
                 }
                 if s.map.remove(&k).is_some() {
                     s.thumbs = s.thumbs.saturating_sub(1);
@@ -323,5 +337,23 @@ impl ImageStore {
         });
         s.thumbs = count;
         s.thumb_bytes = bytes;
+    }
+}
+
+#[cfg(test)]
+mod image_store_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_insert_is_not_evicted_by_its_own_put() {
+        let store = ImageStore::default();
+        // One bitmap larger than the whole thumbnail byte budget.
+        let big = Bitmap {
+            w: 1,
+            h: 1,
+            data: vec![0u8; MAX_THUMB_BYTES + 1024],
+        };
+        store.put(ImageKey::Thumb(7), big);
+        assert!(store.get(&ImageKey::Thumb(7)).is_some(), "just-stored bitmap was evicted");
     }
 }

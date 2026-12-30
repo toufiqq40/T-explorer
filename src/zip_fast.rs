@@ -1520,7 +1520,10 @@ fn write_file_entry(
         }
     }
     enc.finish().map_err(|e| e.to_string())?;
-    let (method, payload): (u16, &[u8]) = if !raw.is_empty() && raw.len() <= compressed.len() {
+    // `raw` is capped at 64 KB: only a complete copy of the file may be stored uncompressed.
+    // A partial buffer here would write a truncated payload under the full CRC and size.
+    let raw_complete = raw.len() as u64 == uncomp;
+    let (method, payload): (u16, &[u8]) = if raw_complete && !raw.is_empty() && raw.len() <= compressed.len() {
         (0, &raw)
     } else {
         (8, &compressed)
@@ -1555,6 +1558,11 @@ fn collect_disk_items_for_zip(src: &Path, zip_base: &str, out: &mut Vec<(String,
         return;
     };
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        // Directory links can point back up the tree, so they are not followed. File links are
+        // archived as the file they point to, instead of being dropped without a trace.
+        if std::fs::metadata(src).is_ok_and(|t| t.is_file()) {
+            out.push((zip_base.to_string(), Some(src.to_path_buf())));
+        }
         return;
     }
     if meta.is_dir() {
@@ -1743,13 +1751,24 @@ pub fn zip_add_paths(zip_path: PathBuf, prefix: String, srcs: Vec<PathBuf>, noti
 }
 
 /// Creates a new empty folder or text document inside `prefix` of a ZIP archive.
-pub fn zip_create_empty(
+pub fn zip_create_empty(zip_path: PathBuf, prefix: String, is_dir: bool, notifier: Notifier) {
+    // Reading the central directory of a large archive can take a while, so the whole job runs
+    // on a worker thread. The chosen name comes back as `Msg::ZipItemCreated`.
+    std::thread::spawn(move || {
+        let Ok(entries) = read_central_dir(&zip_path) else {
+            return;
+        };
+        create_empty_in(zip_path, prefix, is_dir, &entries, notifier);
+    });
+}
+
+fn create_empty_in(
     zip_path: PathBuf,
     prefix: String,
     is_dir: bool,
+    entries: &[ZipItem],
     notifier: Notifier,
-) -> Option<String> {
-    let entries = read_central_dir(&zip_path).ok()?;
+) {
     let norm_prefix = norm_zip_prefix(&prefix);
     let existing: HashSet<String> = entries
         .iter()
@@ -1780,15 +1799,51 @@ pub fn zip_create_empty(
         format!("{norm_prefix}{name}")
     };
     let created = name.clone();
-    std::thread::spawn(move || {
-        let _ = rewrite_zip(
-            &zip_path,
-            |e| Some(e.name.clone()),
-            |writer, offset, out_entries| {
-                write_empty_entry(writer, offset, out_entries, full_name, is_dir)
-            },
-        );
-        notifier.send(Msg::ZipChanged(zip_path));
+    let _ = rewrite_zip(
+        &zip_path,
+        |e| Some(e.name.clone()),
+        |writer, offset, out_entries| {
+            write_empty_entry(writer, offset, out_entries, full_name, is_dir)
+        },
+    );
+    notifier.send(Msg::ZipItemCreated {
+        zip: zip_path,
+        name: created,
     });
-    Some(created)
+}
+
+#[cfg(test)]
+mod stored_entry_tests {
+    use super::*;
+
+    /// Incompressible data bigger than the 64 KB raw buffer must never be stored with
+    /// method 0 (stored) and a truncated payload.
+    #[test]
+    fn large_incompressible_file_is_not_stored_truncated() {
+        let dir = std::env::temp_dir().join(format!("zipfast-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("random.bin");
+        let out = dir.join("out.zip");
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let data: Vec<u8> = (0..200 * 1024)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        std::fs::write(&src, &data).unwrap();
+        let mut writer = BufWriter::new(File::create(&out).unwrap());
+        let mut offset = 0u64;
+        let mut entries = Vec::new();
+        write_file_entry(&mut writer, &mut offset, &mut entries, "random.bin".into(), &src).unwrap();
+        writer.flush().unwrap();
+        let e = &entries[0];
+        assert_eq!(e.uncompressed, data.len() as u64);
+        if e.method == 0 {
+            assert_eq!(e.compressed, e.uncompressed, "stored entry must hold the whole file");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -155,7 +155,9 @@ fn shared_db(parent: &Path, loc: ThumbLocation) -> Arc<Mutex<ThumbDb>> {
         return db.clone();
     }
     if map.len() > 24 {
-        map.clear();
+        // Drop only handles nobody uses. Clearing the whole map would let the next caller open a
+        // second ThumbDb for a folder whose jobs are still writing through the first one.
+        map.retain(|_, db| Arc::strong_count(db) > 1);
     }
     let db = Arc::new(Mutex::new(open_db(parent, loc)));
     map.insert(key, db.clone());
@@ -407,15 +409,44 @@ fn encode(wic: &IWICImagingFactory, w: u32, h: u32, px: &[u8], fmt: ThumbFmt) ->
         stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
         let len = stat.cbSize as usize;
         stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        // IStream::Read may return fewer bytes than asked; keep reading until the whole stream is
+        // copied, otherwise the cached blob would be silently truncated.
         let mut out = vec![0u8; len];
-        let mut read = 0u32;
-        stream
-            .Read(out.as_mut_ptr() as _, len as u32, Some(&mut read))
-            .ok()
-            .ok()?;
-        out.truncate(read as usize);
+        let mut filled = 0usize;
+        while filled < len {
+            let mut read = 0u32;
+            if stream
+                .Read(out[filled..].as_mut_ptr() as _, (len - filled) as u32, Some(&mut read))
+                .is_err()
+                || read == 0
+            {
+                break;
+            }
+            filled += read as usize;
+        }
+        if filled != len {
+            return None;
+        }
         Some(out)
     }
+}
+
+/// One WIC imaging factory per thread, created on first use. Creating a factory per decoded
+/// file is a COM activation each time, which is slow when a folder has thousands of images.
+fn thread_wic() -> Option<IWICImagingFactory> {
+    use std::cell::RefCell;
+    thread_local! {
+        static WIC: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
+    }
+    WIC.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let made: windows::core::Result<IWICImagingFactory> =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) };
+            *slot = made.ok();
+        }
+        slot.clone()
+    })
 }
 
 /// Where a folder's `thumbs26.db` lives, and opening it.
@@ -468,8 +499,7 @@ fn folder_is_local_writable(folder: &Path) -> bool {
 pub fn decode_file(path: &Path, max_w: u32, max_h: u32) -> Option<Bitmap> {
     use windows::Win32::Foundation::GENERIC_READ;
     unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wic = thread_wic()?;
         let dec = wic
             .CreateDecoderFromFilename(
                 PCWSTR(wide(path).as_ptr()),

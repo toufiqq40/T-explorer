@@ -500,7 +500,47 @@ fn load(serial: u32) -> Option<Volume> {
             && (n.first_child == NONE || (n.first_child as usize) < node_count)
             && (n.next_sibling == NONE || (n.next_sibling as usize) < node_count)
     });
-    ok.then_some(v)
+    if ok && tree_is_consistent(&v) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Walks the live tree from the root. Every live node must be reached exactly once, through a
+/// parent link that points back at the node that lists it. This rules out cycles and shared
+/// children, so `path()`, `is_under()` and `remove()` always terminate on a loaded index.
+fn tree_is_consistent(v: &Volume) -> bool {
+    let n = v.nodes.len();
+    if n == 0 || v.nodes[0].parent != NONE || v.nodes[0].attrs & DELETED != 0 {
+        return false;
+    }
+    let mut seen = vec![false; n];
+    seen[0] = true;
+    let mut stack = vec![0u32];
+    let mut reached_live = 1usize;
+    while let Some(dir) = stack.pop() {
+        let mut c = v.nodes[dir as usize].first_child;
+        while c != NONE {
+            let ci = c as usize;
+            if ci >= n || seen[ci] || v.nodes[ci].parent != dir {
+                return false;
+            }
+            seen[ci] = true;
+            if v.nodes[ci].attrs & DELETED == 0 {
+                reached_live += 1;
+            }
+            // Only directories can have children; a file with children is corrupt.
+            if v.nodes[ci].first_child != NONE && !v.is_dir(c) {
+                return false;
+            }
+            stack.push(c);
+            c = v.nodes[ci].next_sibling;
+        }
+    }
+    let live_total = v.nodes.iter().skip(1).filter(|nd| nd.attrs & DELETED == 0).count();
+    // Every live node must be reachable from the root (`reached_live` counts node 0 once above).
+    reached_live == live_total + 1
 }
 
 // ---- the indexer --------------------------------------------------------------------------------
@@ -1070,4 +1110,41 @@ fn contains_fold(h: &[u8], n: &[u8], mask: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tree_check_tests {
+    use super::*;
+
+    fn found(name: &str, dir: bool) -> Found {
+        Found {
+            name: name.into(),
+            attrs: if dir { FILE_ATTRIBUTE_DIRECTORY.0 } else { 0 },
+            size: 1,
+            mtime: 1,
+        }
+    }
+
+    #[test]
+    fn consistent_tree_is_accepted_and_cycles_are_rejected() {
+        let mut v = Volume::new("C:\\", 1);
+        let users = v.add(0, &found("Users", true));
+        let sid = v.add(users, &found("Sid", true));
+        v.add(sid, &found("a.txt", false));
+        assert!(tree_is_consistent(&v));
+
+        // A child list that points back up creates a cycle that path() would loop on.
+        v.nodes[sid as usize].first_child = users;
+        assert!(!tree_is_consistent(&v));
+    }
+
+    #[test]
+    fn unreachable_live_node_is_rejected() {
+        let mut v = Volume::new("C:\\", 1);
+        let users = v.add(0, &found("Users", true));
+        v.add(users, &found("a.txt", false));
+        // Unlink Users from the root without marking it deleted: its subtree is now orphaned.
+        v.nodes[0].first_child = NONE;
+        assert!(!tree_is_consistent(&v));
+    }
 }

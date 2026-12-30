@@ -1169,40 +1169,32 @@ impl App {
         }
     }
 
+    /// Opens the breadcrumb drop-down. Listing a folder (or a shell/MTP folder) can take a long
+    /// time, so the work runs on a worker thread and `Msg::CrumbMenu` brings the menu back.
     fn crumb_menu(&mut self, loc: &Location, x: f32, y: f32) {
-        // Subfolders of this crumb (drives for This PC).
-        let dirs: Vec<(PathBuf, String)> = match loc {
-            Location::ThisPc => crate::fs::list_this_pc().into_iter().map(|e| (e.path, e.name)).collect(),
-            Location::Shell(parsing) => {
-                let cancel = std::sync::atomic::AtomicBool::new(false);
-                let mut v: Vec<_> = crate::shell::list_shell_folder(parsing, &cancel)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|e| e.is_dir && (!e.hidden() || self.cfg.show_hidden))
-                    .map(|e| (e.path, e.name))
-                    .collect();
-                v.sort_by(|a, b| crate::fs::cmp_names(&a.1, &b.1));
-                v.truncate(300);
-                v
+        let loc = loc.clone();
+        let show_hidden = self.cfg.show_hidden;
+        let cur = self.tab().loc.folder().map(Path::to_path_buf);
+        let notifier = self.notifier.clone();
+        std::thread::spawn(move || {
+            let dirs = crumb_subfolders(&loc, show_hidden);
+            if !dirs.is_empty() {
+                notifier.send(crate::msg::Msg::CrumbMenu { dirs, cur, x, y });
             }
-            Location::Folder(p) => {
-                let cancel = std::sync::atomic::AtomicBool::new(false);
-                let mut v: Vec<_> = crate::fs::list_dir(p, &cancel)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|e| e.is_dir && (!e.hidden() || self.cfg.show_hidden))
-                    .map(|e| (e.path, e.name))
-                    .collect();
-                v.sort_by(|a, b| crate::fs::cmp_names(&a.1, &b.1));
-                v.truncate(300);
-                v
-            }
-            _ => Vec::new(),
-        };
+        });
+    }
+
+    /// Builds the breadcrumb drop-down once its subfolders have arrived.
+    pub(super) fn on_crumb_menu(
+        &mut self,
+        dirs: Vec<(PathBuf, String)>,
+        cur: Option<PathBuf>,
+        x: f32,
+        y: f32,
+    ) {
         if dirs.is_empty() {
             return;
         }
-        let cur = self.tab().loc.folder().map(Path::to_path_buf);
         let items = dirs
             .iter()
             .enumerate()
@@ -3464,4 +3456,57 @@ fn expand_env(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Subfolders of a breadcrumb segment (drives for This PC), sorted by name. Runs on a worker
+/// thread, so it initialises COM itself for shell folders.
+fn crumb_subfolders(loc: &Location, show_hidden: bool) -> Vec<(PathBuf, String)> {
+    use std::sync::atomic::AtomicBool;
+    match loc {
+        Location::ThisPc => crate::fs::list_this_pc().into_iter().map(|e| (e.path, e.name)).collect(),
+        Location::Shell(parsing) => {
+            let _com = ComThread::init();
+            let cancel = AtomicBool::new(false);
+            let mut v: Vec<_> = crate::shell::list_shell_folder(parsing, &cancel)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| e.is_dir && (!e.hidden() || show_hidden))
+                .map(|e| (e.path, e.name))
+                .collect();
+            v.sort_by(|a, b| crate::fs::cmp_names(&a.1, &b.1));
+            v.truncate(300);
+            v
+        }
+        Location::Folder(p) => {
+            let cancel = AtomicBool::new(false);
+            let mut v: Vec<_> = crate::fs::list_dir(p, &cancel)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| e.is_dir && (!e.hidden() || show_hidden))
+                .map(|e| (e.path, e.name))
+                .collect();
+            v.sort_by(|a, b| crate::fs::cmp_names(&a.1, &b.1));
+            v.truncate(300);
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Balances `CoInitializeEx` on the thread that created it (only when the call succeeded).
+struct ComThread(bool);
+
+impl ComThread {
+    fn init() -> ComThread {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        ComThread(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for ComThread {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
 }

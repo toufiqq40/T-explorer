@@ -46,6 +46,18 @@ fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
         .is_some_and(|rest| rest.starts_with('\\'))
 }
 
+/// True when `a` and `b` name the same folder. Compares normalized Windows paths, so
+/// `C:\Foo\` and `c:/foo` count as equal.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
 fn is_reparse_point(p: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     std::fs::symlink_metadata(p)
@@ -124,6 +136,29 @@ fn collect_files(root_src: &Path, root_dst: &Path, out: &mut Vec<(PathBuf, PathB
             let _ = FindClose(h);
         }
     }
+}
+
+/// Applies the conflict rules to files that a folder merge would overwrite: asks once per file
+/// (or uses the remembered choice). Skipped files are dropped from the list.
+fn resolve_pair_conflicts(
+    pairs: Vec<(PathBuf, PathBuf, u64)>,
+    ctrl: &Arc<JobControl>,
+    notifier: &Notifier,
+) -> Vec<(PathBuf, PathBuf, u64)> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for (src, dst, sz) in pairs {
+        if ctrl.is_cancelled() {
+            break;
+        }
+        if !dst.exists() {
+            out.push((src, dst, sz));
+            continue;
+        }
+        if let Some(target) = resolve_dest_conflict(&src, dst, false, ctrl, notifier) {
+            out.push((src, target, sz));
+        }
+    }
+    out
 }
 
 struct ProgressCtx {
@@ -396,7 +431,7 @@ pub fn fast_copy(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
             if ctrl.is_cancelled() || !s.exists() {
                 continue;
             }
-            let same_dir = s.parent() == Some(dst_dir.as_path());
+            let same_dir = s.parent().is_some_and(|p| same_folder(p, &dst_dir));
             let name = s
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -420,6 +455,8 @@ pub fn fast_copy(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 }
                 let before = pairs.len();
                 collect_files(s, &target, &mut pairs);
+                let fresh = pairs.split_off(before);
+                pairs.extend(resolve_pair_conflicts(fresh, &ctrl, &notifier));
                 let sz: u64 = pairs[before..]
                     .iter()
                     .map(|(_, _, b)| *b)
@@ -471,7 +508,7 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 continue;
             }
             if let Some(parent) = s.parent() {
-                if parent == dst_dir {
+                if same_folder(parent, &dst_dir) {
                     continue;
                 }
                 refresh.push(parent.to_path_buf());
@@ -528,6 +565,12 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 let sz = std::fs::metadata(&s).map(|m| m.len()).unwrap_or(0);
                 pairs.push((s.clone(), target.clone(), sz));
             }
+            let listed = pairs.len();
+            if is_dir {
+                pairs = resolve_pair_conflicts(pairs, &ctrl, &notifier);
+            }
+            // If the user skipped any file, the source folder must stay intact.
+            let complete = pairs.len() == listed;
             let dir_sz: u64 = pairs
                 .iter()
                 .map(|(_, _, b)| *b)
@@ -535,7 +578,9 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
             if copy_pairs_parallel(pairs, &ctrl, &title, &notifier) && !ctrl.is_cancelled() {
                 if is_dir {
                     computed_sizes.push((target, dir_sz));
-                    let _ = std::fs::remove_dir_all(&s);
+                    if complete {
+                        let _ = std::fs::remove_dir_all(&s);
+                    }
                 } else {
                     let _ = std::fs::remove_file(&s);
                 }

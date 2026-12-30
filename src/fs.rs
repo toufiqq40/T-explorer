@@ -832,7 +832,7 @@ impl SearchFilter {
         let o = &self.opts;
         if !o.subfolders
             && !self.root.as_os_str().is_empty()
-            && e.path.parent() != Some(self.root.as_path())
+            && !e.path.parent().is_some_and(|p| same_dir(p, &self.root))
         {
             return false;
         }
@@ -858,6 +858,17 @@ impl SearchFilter {
     }
 }
 
+/// Same folder, ignoring case, `/` vs `\\` and trailing separators.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
 /// System files: the system attribute, anything under the Windows folder, and the system folders
 /// at drive roots (Recycle Bin, System Volume Information...).
 fn is_system(e: &Entry, windir: &str) -> bool {
@@ -868,7 +879,9 @@ fn is_system(e: &Entry, windir: &str) -> bool {
     if lower.starts_with(windir) {
         return true;
     }
-    let rest = lower.get(3..).unwrap_or("");
+    // Everything after the drive root ("C:\"). Splitting on the first separator also works for
+    // UNC and device-style paths, where the root is not three characters long.
+    let rest = lower.split_once('\\').map(|(_, r)| r).unwrap_or("");
     [
         "$recycle.bin",
         "system volume information",
@@ -915,14 +928,23 @@ fn date_range(f: DateFilter) -> (u64, u64) {
         (now.wYear, now.wMonth - 1)
     };
     let year = midnight(now.wYear, 1, 1);
+    // Open-ended ranges stop at the next period boundary, so files with a future modified time
+    // (clock skew, network copies) are not reported as "today" or "this month".
+    let (ny, nm) = if now.wMonth == 12 {
+        (now.wYear + 1, 1)
+    } else {
+        (now.wYear, now.wMonth + 1)
+    };
+    let next_month = midnight(ny, nm, 1);
+    let next_year = midnight(now.wYear + 1, 1, 1);
     match f {
-        DateFilter::Today => (today, u64::MAX),
+        DateFilter::Today => (today, today + DAY),
         DateFilter::Yesterday => (today.saturating_sub(DAY), today),
-        DateFilter::ThisWeek => (week, u64::MAX),
+        DateFilter::ThisWeek => (week, week + 7 * DAY),
         DateFilter::LastWeek => (week.saturating_sub(7 * DAY), week),
-        DateFilter::ThisMonth => (month, u64::MAX),
+        DateFilter::ThisMonth => (month, next_month),
         DateFilter::LastMonth => (midnight(py, pm, 1), month),
-        DateFilter::ThisYear => (year, u64::MAX),
+        DateFilter::ThisYear => (year, next_year),
         DateFilter::LastYear => (midnight(prev_year, 1, 1), year),
     }
 }

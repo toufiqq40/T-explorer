@@ -334,7 +334,10 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            continue;
+            // Failing keeps the item in the bin. Skipping would delete the link with the folder.
+            return Err(std::io::Error::other(
+                "the folder contains a link that cannot be restored",
+            ));
         }
         if meta.is_dir() {
             copy_dir_all(&path, &dst.join(entry.file_name()))?;
@@ -347,7 +350,8 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Lists all items currently inside T-explorer's Recycle Bin across all drives.
 pub fn list_trash() -> Vec<TrashItem> {
-    let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // No lock here: manifests are replaced atomically (tmp + rename), so a reader always sees a
+    // whole file. Taking BIN_LOCK would stall the UI behind long restore/delete copies.
     let mut out = Vec::new();
     for dir in all_bin_dirs() {
         out.extend(read_manifest(&dir));
@@ -474,11 +478,22 @@ pub fn restore_items(stored_paths: Vec<PathBuf>, notifier: Notifier) {
     });
 }
 
+/// Removes a stored payload. Returns true when it is gone afterwards (removed, or already
+/// missing), so the caller can drop its manifest record.
+fn remove_stored(p: &Path, is_dir: bool) -> bool {
+    let r = if is_dir {
+        std::fs::remove_dir_all(p)
+    } else {
+        std::fs::remove_file(p)
+    };
+    r.is_ok() || !p.exists()
+}
+
 /// Permanently deletes specific items from the Recycle Bin.
 pub fn delete_from_trash(stored_paths: Vec<PathBuf>, notifier: Notifier) {
     std::thread::spawn(move || {
         {
-            let _g = BIN_LOCK.lock().unwrap();
+            let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             for bin in all_bin_dirs() {
                 let mut manifest = read_manifest(&bin);
                 let mut changed = false;
@@ -486,10 +501,10 @@ pub fn delete_from_trash(stored_paths: Vec<PathBuf>, notifier: Notifier) {
                     if !stored_paths.contains(&it.stored_path) {
                         return true;
                     }
-                    if it.is_dir {
-                        let _ = std::fs::remove_dir_all(&it.stored_path);
-                    } else {
-                        let _ = std::fs::remove_file(&it.stored_path);
+                    // Keep the record when the file could not be removed, otherwise the
+                    // payload becomes an invisible orphan that no listing will ever show.
+                    if !remove_stored(&it.stored_path, it.is_dir) {
+                        return true;
                     }
                     changed = true;
                     false
@@ -507,16 +522,14 @@ pub fn delete_from_trash(stored_paths: Vec<PathBuf>, notifier: Notifier) {
 pub fn empty_trash(notifier: Notifier) {
     std::thread::spawn(move || {
         {
-            let _g = BIN_LOCK.lock().unwrap();
+            let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             for bin in all_bin_dirs() {
-                for it in read_manifest(&bin) {
-                    if it.is_dir {
-                        let _ = std::fs::remove_dir_all(&it.stored_path);
-                    } else {
-                        let _ = std::fs::remove_file(&it.stored_path);
-                    }
-                }
-                let _ = write_manifest(&bin, &[]);
+                // Only forget entries whose payload is really gone; failures stay listed.
+                let keep: Vec<TrashItem> = read_manifest(&bin)
+                    .into_iter()
+                    .filter(|it| !remove_stored(&it.stored_path, it.is_dir))
+                    .collect();
+                let _ = write_manifest(&bin, &keep);
             }
         }
         notifier.send(Msg::TrashChanged);

@@ -252,11 +252,13 @@ pub fn spawn_screenshot_watcher(notifier: crate::msg::Notifier) {
         return;
     };
     let shots_dir = pics.join("Screenshots");
-    if !shots_dir.is_dir() {
-        return;
-    }
     std::thread::spawn(move || {
         use std::collections::HashSet;
+        // Windows creates `Pictures\Screenshots` on the first capture, so it may not exist yet at
+        // startup. Check again every 30 s instead of giving up for the whole session.
+        while !shots_dir.is_dir() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
         let snapshot = |dir: &std::path::Path| -> HashSet<PathBuf> {
             std::fs::read_dir(dir)
                 .ok()
@@ -314,16 +316,19 @@ fn boot_marker_file() -> PathBuf {
     app_data_dir().join("clipboard_boot.id")
 }
 
-fn current_boot_id() -> String {
+/// Unix time at which this boot started (now minus uptime).
+fn current_boot_epoch() -> u64 {
     let uptime_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     let now_s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    // Quantize boot epoch to 60s buckets so minor clock drift never triggers false reboot clear.
-    let boot_bucket = now_s.saturating_sub(uptime_ms / 1000) / 60;
-    format!("{boot_bucket}")
+    now_s.saturating_sub(uptime_ms / 1000)
 }
+
+/// Clock adjustments move the computed boot time, so two readings within this many seconds
+/// count as the same boot.
+const BOOT_CLOCK_TOLERANCE_S: u64 = 300;
 
 fn esc(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -778,11 +783,13 @@ impl ClipboardManager {
     }
 
     fn load(&mut self) {
-        let cur_boot = current_boot_id();
-        let prev_boot = std::fs::read_to_string(boot_marker_file()).unwrap_or_default();
-        let rebooted = prev_boot.trim() != cur_boot;
+        let cur_boot = current_boot_epoch();
+        let prev_boot: Option<u64> = std::fs::read_to_string(boot_marker_file())
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        let rebooted = prev_boot.is_none_or(|p| p.abs_diff(cur_boot) > BOOT_CLOCK_TOLERANCE_S);
         let _ = std::fs::create_dir_all(app_data_dir());
-        let _ = std::fs::write(boot_marker_file(), &cur_boot);
+        let _ = std::fs::write(boot_marker_file(), cur_boot.to_string());
 
         let path = history_file();
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_HISTORY_FILE_BYTES) {

@@ -517,7 +517,8 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
         crate::tray::WM_TRAY_ICON => {
             let ev = (lparam.0 & 0xffff) as u32;
             match ev {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                // NIN_SELECT / NIN_KEYSELECT are what version-4 icons send for a click.
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK | crate::tray::NIN_SELECT | crate::tray::NIN_KEYSELECT => {
                     show_main_window(hwnd);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -1221,11 +1222,7 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
             crate::zip_fast::zip_rename(zip, old_inner, new_name, is_dir, h.app.notifier.clone());
         }
         Effect::ZipNewItem { zip, prefix, is_dir } => {
-            if let Some(name) =
-                crate::zip_fast::zip_create_empty(zip, prefix, is_dir, h.app.notifier.clone())
-            {
-                h.app.tab_mut().pending_select = Some((name, true));
-            }
+            crate::zip_fast::zip_create_empty(zip, prefix, is_dir, h.app.notifier.clone());
         }
         Effect::ExtractZip { zip, dest } => {
             crate::zip_fast::extract_zip_fast(zip, dest, h.app.notifier.clone());

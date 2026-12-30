@@ -317,6 +317,74 @@ struct ParsedItem {
     attrs: u32,
 }
 
+/// Parses one item. A malformed item yields `None` and is skipped, so one bad record does not
+/// throw away the whole reply.
+fn parse_item(buf: &[u8], i: usize, req: u32) -> Option<ParsedItem> {
+    let mut ioff = HEADER_SIZE_LIST2 + i * ITEM2_SIZE;
+    let flags = read_u32(buf, &mut ioff)?;
+    let data_offset = read_u32(buf, &mut ioff)? as usize;
+    if data_offset >= buf.len() {
+        return None;
+    }
+    let mut d = data_offset;
+
+    let name = if req & EVERYTHING_IPC_QUERY_REQUEST_NAME != 0 {
+        read_wstr(buf, &mut d)?
+    } else {
+        String::new()
+    };
+    if req & 0x0000_0002 != 0 {
+        let _ = read_wstr(buf, &mut d)?;
+    }
+    let full_path = if req & EVERYTHING_IPC_QUERY_REQUEST_FULL_PATH_AND_NAME != 0 {
+        read_wstr(buf, &mut d)?
+    } else {
+        String::new()
+    };
+    if req & 0x0000_0008 != 0 {
+        let _ = read_wstr(buf, &mut d)?;
+    }
+    let (size, size_known) = if req & EVERYTHING_IPC_QUERY_REQUEST_SIZE != 0 {
+        let raw = read_u64(buf, &mut d)?;
+        // Everything uses u64::MAX (INVALID_FILE_SIZE) when a size isn't indexed/available.
+        if raw == u64::MAX {
+            (0, false)
+        } else {
+            (raw, true)
+        }
+    } else {
+        (0, false)
+    };
+    if req & 0x0000_0020 != 0 {
+        let _ = read_u64(buf, &mut d)?;
+    }
+    let modified = if req & EVERYTHING_IPC_QUERY_REQUEST_DATE_MODIFIED != 0 {
+        let raw = read_u64(buf, &mut d)?;
+        if raw == u64::MAX { 0 } else { raw }
+    } else {
+        0
+    };
+    if req & 0x0000_0080 != 0 {
+        let _ = read_u64(buf, &mut d)?;
+    }
+    let attrs = if req & EVERYTHING_IPC_QUERY_REQUEST_ATTRIBUTES != 0 {
+        let raw = read_u32(buf, &mut d)?;
+        if raw == u32::MAX { 0 } else { raw }
+    } else {
+        0
+    };
+
+    Some(ParsedItem {
+        flags,
+        name,
+        full_path,
+        size,
+        size_known,
+        modified,
+        attrs,
+    })
+}
+
 fn parse_list2(buf: &[u8]) -> Option<Vec<ParsedItem>> {
     if buf.len() < HEADER_SIZE_LIST2 {
         return None;
@@ -335,69 +403,9 @@ fn parse_list2(buf: &[u8]) -> Option<Vec<ParsedItem>> {
 
     let mut out = Vec::with_capacity(numitems.min(100_000));
     for i in 0..numitems {
-        let mut ioff = HEADER_SIZE_LIST2 + i * ITEM2_SIZE;
-        let flags = read_u32(buf, &mut ioff)?;
-        let data_offset = read_u32(buf, &mut ioff)? as usize;
-        if data_offset >= buf.len() {
-            continue;
+        if let Some(item) = parse_item(buf, i, req) {
+            out.push(item);
         }
-        let mut d = data_offset;
-
-        let name = if req & EVERYTHING_IPC_QUERY_REQUEST_NAME != 0 {
-            read_wstr(buf, &mut d)?
-        } else {
-            String::new()
-        };
-        if req & 0x0000_0002 != 0 {
-            let _ = read_wstr(buf, &mut d)?;
-        }
-        let full_path = if req & EVERYTHING_IPC_QUERY_REQUEST_FULL_PATH_AND_NAME != 0 {
-            read_wstr(buf, &mut d)?
-        } else {
-            String::new()
-        };
-        if req & 0x0000_0008 != 0 {
-            let _ = read_wstr(buf, &mut d)?;
-        }
-        let (size, size_known) = if req & EVERYTHING_IPC_QUERY_REQUEST_SIZE != 0 {
-            let raw = read_u64(buf, &mut d)?;
-            // Everything uses u64::MAX (INVALID_FILE_SIZE) when a size isn't indexed/available.
-            if raw == u64::MAX {
-                (0, false)
-            } else {
-                (raw, true)
-            }
-        } else {
-            (0, false)
-        };
-        if req & 0x0000_0020 != 0 {
-            let _ = read_u64(buf, &mut d)?;
-        }
-        let modified = if req & EVERYTHING_IPC_QUERY_REQUEST_DATE_MODIFIED != 0 {
-            let raw = read_u64(buf, &mut d)?;
-            if raw == u64::MAX { 0 } else { raw }
-        } else {
-            0
-        };
-        if req & 0x0000_0080 != 0 {
-            let _ = read_u64(buf, &mut d)?;
-        }
-        let attrs = if req & EVERYTHING_IPC_QUERY_REQUEST_ATTRIBUTES != 0 {
-            let raw = read_u32(buf, &mut d)?;
-            if raw == u32::MAX { 0 } else { raw }
-        } else {
-            0
-        };
-
-        out.push(ParsedItem {
-            flags,
-            name,
-            full_path,
-            size,
-            size_known,
-            modified,
-            attrs,
-        });
     }
     Some(out)
 }
@@ -539,7 +547,7 @@ fn items_to_entries(items: Vec<ParsedItem>) -> Vec<Entry> {
             };
             let mut e = entry_from_parts(path, name, attrs, it.size, it.modified);
             e.size = it.size;
-            e.size_known = it.size_known || !is_dir;
+            e.size_known = it.size_known;
             Some(e)
         })
         .collect()
