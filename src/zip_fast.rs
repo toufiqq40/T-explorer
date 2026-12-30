@@ -1625,22 +1625,16 @@ fn write_file_entry(
     Ok(uncomp)
 }
 
-fn collect_disk_items_for_zip(
-    src: &Path,
-    zip_base: &str,
-    out: &mut Vec<(String, Option<PathBuf>)>,
-) {
+/// Collects what to add to a ZIP from `src`, recursively. Like rustyfiles, every link and junction
+/// (file or folder) is left out and never followed: a folder link can point back up the tree, and
+/// a file link would duplicate its target's bytes.
+fn collect_disk_items_for_zip(src: &Path, zip_base: &str, out: &mut Vec<(String, Option<PathBuf>)>) {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     let Ok(meta) = std::fs::symlink_metadata(src) else {
         return;
     };
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        // Directory links can point back up the tree, so they are not followed. File links are
-        // archived as the file they point to, instead of being dropped without a trace.
-        if std::fs::metadata(src).is_ok_and(|t| t.is_file()) {
-            out.push((zip_base.to_string(), Some(src.to_path_buf())));
-        }
         return;
     }
     if meta.is_dir() {
@@ -1659,6 +1653,36 @@ fn collect_disk_items_for_zip(
         }
     } else if meta.is_file() {
         out.push((zip_base.to_string(), Some(src.to_path_buf())));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod collect_tests {
+    use super::*;
+
+    #[test]
+    fn links_and_junctions_are_skipped_not_followed() {
+        let root = std::env::temp_dir().join(format!("tx-zipcollect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(src.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(src.join("real").join("a.txt"), b"a").unwrap();
+        std::fs::write(outside.join("big.bin"), b"big").unwrap();
+        // A junction back up the tree: following it would never end.
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(src.join("loop"))
+            .arg(&src)
+            .status();
+        if made.map(|s| s.success()).unwrap_or(false) {
+            let mut out = Vec::new();
+            collect_disk_items_for_zip(&src, "src", &mut out);
+            assert!(out.iter().any(|(n, p)| n == "src/real/a.txt" && p.is_some()));
+            assert!(!out.iter().any(|(n, _)| n.starts_with("src/loop")));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
