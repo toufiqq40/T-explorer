@@ -220,7 +220,10 @@ fn cached_app_icon(path: &Path) -> Option<crate::scene::ImageKey> {
     static CACHE: OnceLock<Mutex<HashMap<String, i32>>> = OnceLock::new();
     let key = crate::platform::folder_key(path);
     let idx = {
-        let mut g = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(&i) = g.get(&key) {
             i
         } else {
@@ -272,7 +275,12 @@ const VK_F4: u32 = 0x73;
 const VK_F5: u32 = 0x74;
 const VK_ADD: u32 = 0x6B;
 
-fn item(id: u32, label: impl Into<String>, checked: bool, enabled: bool) -> (u32, String, bool, bool) {
+fn item(
+    id: u32,
+    label: impl Into<String>,
+    checked: bool,
+    enabled: bool,
+) -> (u32, String, bool, bool) {
     (id, label.into(), checked, enabled)
 }
 
@@ -283,7 +291,9 @@ fn sep() -> (u32, String, bool, bool) {
 impl App {
     pub fn cursor(&self) -> Cursor {
         match (&self.drag, self.hover) {
-            (Drag::Column { .. } | Drag::Splitter { .. } | Drag::PreviewSplitter { .. }, _) => Cursor::SizeWE,
+            (Drag::Column { .. } | Drag::Splitter { .. } | Drag::PreviewSplitter { .. }, _) => {
+                Cursor::SizeWE
+            }
             (_, Hit::HeaderEdge(_) | Hit::NavSplitter | Hit::PreviewSplitter) => Cursor::SizeWE,
             (_, Hit::Search | Hit::Rename) => Cursor::IBeam,
             (_, Hit::Address) if self.address.is_some() => Cursor::IBeam,
@@ -294,9 +304,21 @@ impl App {
     pub fn input(&mut self, ev: Input, m: &dyn Measure) {
         match ev {
             Input::Move { x, y } => self.on_move(x, y, m),
-            Input::Down { x, y, button, double, mods } => self.on_down(x, y, button, double, mods, m),
+            Input::Down {
+                x,
+                y,
+                button,
+                double,
+                mods,
+            } => self.on_down(x, y, button, double, mods, m),
             Input::Up { x, y, button, mods } => self.on_up(x, y, button, mods),
-            Input::Wheel { x, y, delta, horizontal, mods } => self.on_wheel(x, y, delta, horizontal, mods),
+            Input::Wheel {
+                x,
+                y,
+                delta,
+                horizontal,
+                mods,
+            } => self.on_wheel(x, y, delta, horizontal, mods),
             Input::Leave => {
                 if matches!(self.drag, Drag::None) {
                     self.hover = Hit::None;
@@ -326,7 +348,10 @@ impl App {
                 Hit::CtxItem(i) => {
                     cm.hover = Some(i);
                     cm.sub_hover = None;
-                    let has_sub = cm.items.get(i).is_some_and(|e| e.enabled && !e.sub.is_empty());
+                    let has_sub = cm
+                        .items
+                        .get(i)
+                        .is_some_and(|e| e.enabled && !e.sub.is_empty());
                     cm.open_sub = if has_sub { Some(i) } else { None };
                 }
                 Hit::CtxSubItem(j) => {
@@ -382,7 +407,13 @@ impl App {
                     let track = self.geo.nav_track;
                     let thumb = self.geo.nav_thumb;
                     let rh = nav_row_h(self.cfg.compact);
-                    let content: f32 = 16.0 + self.nav.rows.iter().map(|r| rh + if r.gap { 12.0 } else { 0.0 }).sum::<f32>();
+                    let content: f32 = 16.0
+                        + self
+                            .nav
+                            .rows
+                            .iter()
+                            .map(|r| rh + if r.gap { 12.0 } else { 0.0 })
+                            .sum::<f32>();
                     let max = (content - self.geo.nav.h()).max(0.0);
                     let range = (track.h() - thumb.h()).max(1.0);
                     let next = (scroll + (y - y0) / range * max).clamp(0.0, max);
@@ -440,7 +471,14 @@ impl App {
     }
 
     fn update_band(&mut self, x: f32, y: f32) {
-        let Drag::Band { x0, y0, base, x1, y1 } = &mut self.drag else {
+        let Drag::Band {
+            x0,
+            y0,
+            base,
+            x1,
+            y1,
+        } = &mut self.drag
+        else {
             return;
         };
         *x1 = x;
@@ -451,7 +489,13 @@ impl App {
         let g = self.grid();
         let area = g.area;
         let step = if g.horizontal {
-            if x > area.r { x - area.r } else if x < area.l { x - area.l } else { 0.0 }
+            if x > area.r {
+                x - area.r
+            } else if x < area.l {
+                x - area.l
+            } else {
+                0.0
+            }
         } else if y > area.b {
             y - area.b
         } else if y < area.t {
@@ -479,7 +523,15 @@ impl App {
         }
     }
 
-    fn on_down(&mut self, x: f32, y: f32, button: Button, double: bool, mods: Mods, m: &dyn Measure) {
+    fn on_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: Button,
+        double: bool,
+        mods: Mods,
+        m: &dyn Measure,
+    ) {
         self.mouse = (x, y);
         self.tooltip = None;
         let hit = self.hit_test(x, y);
@@ -497,7 +549,8 @@ impl App {
         }
         // Clicking elsewhere ends text editing (rename commits, like Explorer).
         if self.rename_pending_pos.take().is_some() {
-            self.effects.push(Effect::KillTimer(super::TIMER_RENAME_CLICK));
+            self.effects
+                .push(Effect::KillTimer(super::TIMER_RENAME_CLICK));
         }
         if self.rename.is_some() && hit != Hit::Rename {
             self.commit_rename();
@@ -543,7 +596,11 @@ impl App {
                     Hit::Items => self.tab_mut().clear_selection(),
                     _ => {}
                 }
-                self.focus = if matches!(hit, Hit::Search) { Focus::Search } else { self.focus };
+                self.focus = if matches!(hit, Hit::Search) {
+                    Focus::Search
+                } else {
+                    self.focus
+                };
                 return;
             }
             Button::Left => {}
@@ -570,7 +627,9 @@ impl App {
                             f.click(x - l, m, Font::Ui, mods.shift);
                         }
                     }
-                    self.drag = Drag::Text { field: Focus::Address };
+                    self.drag = Drag::Text {
+                        field: Focus::Address,
+                    };
                     self.capture(true);
                 }
             }
@@ -586,7 +645,9 @@ impl App {
                     } else {
                         self.search.click(x - l, m, Font::Ui, mods.shift);
                     }
-                    self.drag = Drag::Text { field: Focus::Search };
+                    self.drag = Drag::Text {
+                        field: Focus::Search,
+                    };
                     self.capture(true);
                 }
             }
@@ -599,7 +660,9 @@ impl App {
                         f.click(x - l, m, Font::Ui, mods.shift);
                     }
                 }
-                self.drag = Drag::Text { field: Focus::Rename };
+                self.drag = Drag::Text {
+                    field: Focus::Rename,
+                };
                 self.capture(true);
             }
             Hit::HeaderEdge(i) => {
@@ -611,7 +674,10 @@ impl App {
                 }
             }
             Hit::NavSplitter => {
-                self.drag = Drag::Splitter { x, w: self.cfg.nav_width };
+                self.drag = Drag::Splitter {
+                    x,
+                    w: self.cfg.nav_width,
+                };
                 self.capture(true);
             }
             Hit::PreviewSplitter => {
@@ -634,7 +700,11 @@ impl App {
                 self.capture(true);
             }
             Hit::NavScrollThumb => {
-                self.drag = Drag::Thumb { y, scroll: self.nav.scroll, nav: true };
+                self.drag = Drag::Thumb {
+                    y,
+                    scroll: self.nav.scroll,
+                    nav: true,
+                };
                 self.capture(true);
             }
             Hit::ScrollTrack => {
@@ -644,14 +714,20 @@ impl App {
                     let page = self.geo.items.h() * 0.9;
                     let max = self.max_scroll();
                     let t = self.tab_mut();
-                    t.scroll_target = (t.scroll_target + if before { -page } else { page }).clamp(0.0, max);
+                    t.scroll_target =
+                        (t.scroll_target + if before { -page } else { page }).clamp(0.0, max);
                 } else {
                     let g = self.grid();
                     let thumb = self.geo.scroll_thumb;
-                    let before = if g.horizontal { x < thumb.l } else { y < thumb.t };
+                    let before = if g.horizontal {
+                        x < thumb.l
+                    } else {
+                        y < thumb.t
+                    };
                     let page = g.viewport() * 0.9;
                     let t = self.tab_mut();
-                    t.scroll_target = (t.scroll_target + if before { -page } else { page }).clamp(0.0, g.max_scroll());
+                    t.scroll_target = (t.scroll_target + if before { -page } else { page })
+                        .clamp(0.0, g.max_scroll());
                 }
                 self.request_thumbnails();
             }
@@ -682,7 +758,12 @@ impl App {
                 } else {
                     t.select_only(pos);
                 }
-                self.drag = Drag::Pending { x, y, pos, select_on_up };
+                self.drag = Drag::Pending {
+                    x,
+                    y,
+                    pos,
+                    select_on_up,
+                };
                 self.capture(true);
             }
             Hit::Items => {
@@ -697,7 +778,13 @@ impl App {
                 }
                 let (cx, cy) = self.screen_to_content(x, y);
                 let base = self.tab().sel.clone();
-                self.drag = Drag::Band { x0: cx, y0: cy, base, x1: x, y1: y };
+                self.drag = Drag::Band {
+                    x0: cx,
+                    y0: cy,
+                    base,
+                    x1: x,
+                    y1: y,
+                };
                 self.capture(true);
             }
             Hit::Nav(_) | Hit::NavExpand(_) | Hit::NavArea => {
@@ -730,7 +817,12 @@ impl App {
                         if !paths.is_empty() {
                             if mods.shift {
                                 // Shift+Right-click jumps straight to classic extended shell menu.
-                                self.effects.push(Effect::ItemMenu { paths, x, y, extended: true });
+                                self.effects.push(Effect::ItemMenu {
+                                    paths,
+                                    x,
+                                    y,
+                                    extended: true,
+                                });
                             } else {
                                 self.open_item_ctx_menu(paths, x, y);
                             }
@@ -752,7 +844,12 @@ impl App {
                         match &row.loc {
                             Location::Folder(p) => {
                                 if mods.shift {
-                                    self.effects.push(Effect::ItemMenu { paths: vec![p.clone()], x, y, extended: true });
+                                    self.effects.push(Effect::ItemMenu {
+                                        paths: vec![p.clone()],
+                                        x,
+                                        y,
+                                        extended: true,
+                                    });
                                 } else {
                                     self.open_item_ctx_menu(vec![p.clone()], x, y);
                                 }
@@ -776,7 +873,12 @@ impl App {
                         item(M_TAB_CLOSE, "Close tab", false, true),
                         item(M_TAB_OTHERS, "Close other tabs", false, self.tabs.len() > 1),
                     ];
-                    self.effects.push(Effect::Menu { kind: MenuKind::TabMenu(i), x, y, items });
+                    self.effects.push(Effect::Menu {
+                        kind: MenuKind::TabMenu(i),
+                        x,
+                        y,
+                        items,
+                    });
                 }
                 _ => {}
             }
@@ -790,9 +892,14 @@ impl App {
             self.capture(false);
         }
         match drag {
-            Drag::Pending { pos, select_on_up: true, .. } => {
+            Drag::Pending {
+                pos,
+                select_on_up: true,
+                ..
+            } => {
                 if self.tab().order.get(pos).is_some() {
-                    let was_single = self.tab().selection_count() == 1 && self.tab().is_selected(pos);
+                    let was_single =
+                        self.tab().selection_count() == 1 && self.tab().is_selected(pos);
                     self.tab_mut().select_only(pos);
                     // Slow single-click on an already-selected item starts inline rename (like Explorer).
                     let can_rename = (self.tab().loc.base().is_some()
@@ -849,8 +956,7 @@ impl App {
                     .map(|r| rh + if r.gap { 12.0 } else { 0.0 })
                     .sum::<f32>();
             let max = (content - self.geo.nav.h()).max(0.0);
-            self.nav.scroll_target =
-                (self.nav.scroll_target - delta * 3.0 * rh).clamp(0.0, max);
+            self.nav.scroll_target = (self.nav.scroll_target - delta * 3.0 * rh).clamp(0.0, max);
             return;
         }
         if !self.geo.files.contains(x, y) {
@@ -920,7 +1026,8 @@ impl App {
                             });
                         }
                     } else {
-                        self.effects.push(Effect::FileOp(Op::Rename(path, new_name)));
+                        self.effects
+                            .push(Effect::FileOp(Op::Rename(path, new_name)));
                     }
                 }
             }
@@ -982,9 +1089,10 @@ impl App {
                 self.run_ctx_action(id, mods);
             }
             Hit::CtxItem(i) => {
-                let info = self.ctx_menu.as_ref().and_then(|m| {
-                    m.items.get(i).map(|e| (e.id, !e.sub.is_empty()))
-                });
+                let info = self
+                    .ctx_menu
+                    .as_ref()
+                    .and_then(|m| m.items.get(i).map(|e| (e.id, !e.sub.is_empty())));
                 if let Some((id, has_sub)) = info {
                     if has_sub {
                         if let Some(cm) = self.ctx_menu.as_mut() {
@@ -1031,7 +1139,10 @@ impl App {
             }
             Hit::CrumbOverflow => {
                 let hidden = self.geo.crumb_hidden.clone();
-                let paths: Vec<PathBuf> = hidden.iter().filter_map(|l| l.folder().map(Path::to_path_buf)).collect();
+                let paths: Vec<PathBuf> = hidden
+                    .iter()
+                    .filter_map(|l| l.folder().map(Path::to_path_buf))
+                    .collect();
                 let mut items: Vec<_> = hidden
                     .iter()
                     .enumerate()
@@ -1041,11 +1152,18 @@ impl App {
                 let has_pc = hidden.first() == Some(&Location::ThisPc);
                 let paths = if has_pc {
                     // Index 0 is This PC (no path); keep indices aligned.
-                    std::iter::once(PathBuf::from("::thispc")).chain(paths).collect()
+                    std::iter::once(PathBuf::from("::thispc"))
+                        .chain(paths)
+                        .collect()
                 } else {
                     paths
                 };
-                self.effects.push(Effect::Menu { kind: MenuKind::Crumb(paths), x, y: y + 12.0, items });
+                self.effects.push(Effect::Menu {
+                    kind: MenuKind::Crumb(paths),
+                    x,
+                    y: y + 12.0,
+                    items,
+                });
             }
             Hit::SearchScope => {
                 self.cfg.search_all_drives = !self.cfg.search_all_drives;
@@ -1198,10 +1316,22 @@ impl App {
         let items = dirs
             .iter()
             .enumerate()
-            .map(|(i, (p, n))| item(M_CRUMB + i as u32, n.clone(), cur.as_ref().is_some_and(|c| c.starts_with(p)), true))
+            .map(|(i, (p, n))| {
+                item(
+                    M_CRUMB + i as u32,
+                    n.clone(),
+                    cur.as_ref().is_some_and(|c| c.starts_with(p)),
+                    true,
+                )
+            })
             .collect();
         let paths = dirs.into_iter().map(|(p, _)| p).collect();
-        self.effects.push(Effect::Menu { kind: MenuKind::Crumb(paths), x, y, items });
+        self.effects.push(Effect::Menu {
+            kind: MenuKind::Crumb(paths),
+            x,
+            y,
+            items,
+        });
     }
 
     fn command(&mut self, c: Cmd, x: f32, y: f32, mods: Mods) {
@@ -1214,7 +1344,12 @@ impl App {
                 if !is_shell {
                     items.push(item(M_NEW_TEXT, "Text Document", false, true));
                 }
-                self.effects.push(Effect::Menu { kind: MenuKind::New, x: mx, y: my, items });
+                self.effects.push(Effect::Menu {
+                    kind: MenuKind::New,
+                    x: mx,
+                    y: my,
+                    items,
+                });
             }
             Cmd::Cut => self.copy_selection(true),
             Cmd::Copy => self.copy_selection(false),
@@ -1242,11 +1377,21 @@ impl App {
             }
             Cmd::Sort => {
                 let items = self.sort_items(0);
-                self.effects.push(Effect::Menu { kind: MenuKind::Sort, x: mx, y: my, items });
+                self.effects.push(Effect::Menu {
+                    kind: MenuKind::Sort,
+                    x: mx,
+                    y: my,
+                    items,
+                });
             }
             Cmd::View => {
                 let items = self.view_items(0);
-                self.effects.push(Effect::Menu { kind: MenuKind::View, x: mx, y: my, items });
+                self.effects.push(Effect::Menu {
+                    kind: MenuKind::View,
+                    x: mx,
+                    y: my,
+                    items,
+                });
             }
             Cmd::More => {
                 let t = self.tab();
@@ -1273,29 +1418,79 @@ impl App {
                     item(M_INVERT, "Invert selection", false, true),
                     sep(),
                     item(M_HIDDEN, "Show hidden items", self.cfg.show_hidden, true),
-                    item(M_PROTECTED, "Show protected operating system files", self.cfg.show_protected, true),
-                    item(M_EXT, "Show file name extensions", self.cfg.show_extensions, true),
+                    item(
+                        M_PROTECTED,
+                        "Show protected operating system files",
+                        self.cfg.show_protected,
+                        true,
+                    ),
+                    item(
+                        M_EXT,
+                        "Show file name extensions",
+                        self.cfg.show_extensions,
+                        true,
+                    ),
                     item(M_COMPACT, "Compact view", self.cfg.compact, true),
-                    item(M_THUMB_STORE, "Store thumbnails inside folders (thumbs26.db)", self.cfg.thumbs == crate::config::ThumbLocation::InFolder, true),
+                    item(
+                        M_THUMB_STORE,
+                        "Store thumbnails inside folders (thumbs26.db)",
+                        self.cfg.thumbs == crate::config::ThumbLocation::InFolder,
+                        true,
+                    ),
                     sep(),
-                    item(M_THEME, "Theme: Windows default", th == crate::theme::PREF_SYSTEM, true),
-                    item(M_THEME + 1, "Theme: Light", th == crate::theme::PREF_LIGHT, true),
-                    item(M_THEME + 2, "Theme: Dark", th == crate::theme::PREF_DARK, true),
-                    item(M_THEME + 3, "Theme: OLED Black", th == crate::theme::PREF_OLED, true),
-                    item(M_MICA, "Mica backdrop", self.cfg.mica, crate::theme::mica_supported()),
+                    item(
+                        M_THEME,
+                        "Theme: Windows default",
+                        th == crate::theme::PREF_SYSTEM,
+                        true,
+                    ),
+                    item(
+                        M_THEME + 1,
+                        "Theme: Light",
+                        th == crate::theme::PREF_LIGHT,
+                        true,
+                    ),
+                    item(
+                        M_THEME + 2,
+                        "Theme: Dark",
+                        th == crate::theme::PREF_DARK,
+                        true,
+                    ),
+                    item(
+                        M_THEME + 3,
+                        "Theme: OLED Black",
+                        th == crate::theme::PREF_OLED,
+                        true,
+                    ),
+                    item(
+                        M_MICA,
+                        "Mica backdrop",
+                        self.cfg.mica,
+                        crate::theme::mica_supported(),
+                    ),
                     sep(),
                     item(M_SETTINGS, "Settings\tCtrl+,", false, true),
                     item(M_PROPERTIES, "Properties", false, true),
                 ];
                 let mx = anchor.map(|r| r.l).unwrap_or(x);
-                self.effects.push(Effect::Menu { kind: MenuKind::More, x: mx, y: my, items });
+                self.effects.push(Effect::Menu {
+                    kind: MenuKind::More,
+                    x: mx,
+                    y: my,
+                    items,
+                });
             }
             Cmd::Properties => self.properties(),
             Cmd::Preview => self.toggle_preview(),
             Cmd::Settings => self.toggle_settings(),
             Cmd::SearchOptions => {
                 let items = self.search_option_items();
-                self.effects.push(Effect::Menu { kind: MenuKind::SearchOptions, x: mx, y: my, items });
+                self.effects.push(Effect::Menu {
+                    kind: MenuKind::SearchOptions,
+                    x: mx,
+                    y: my,
+                    items,
+                });
             }
             Cmd::CloseSearch => self.close_search(),
         }
@@ -1304,7 +1499,10 @@ impl App {
     fn search_opts(&self) -> crate::fs::SearchOpts {
         match &self.tab().loc {
             Location::Search { opts, .. } => *opts,
-            _ => crate::fs::SearchOpts { system: self.cfg.search_system_files, ..Default::default() },
+            _ => crate::fs::SearchOpts {
+                system: self.cfg.search_system_files,
+                ..Default::default()
+            },
         }
     }
 
@@ -1335,14 +1533,24 @@ impl App {
         v.push(sep());
         v.push(item(M_SYSTEM, "System files", o.system, true));
         v.push(sep());
-        v.push(item(M_INDEX, "Instant search index (all drives)", self.cfg.index_drives, true));
+        v.push(item(
+            M_INDEX,
+            "Instant search index (all drives)",
+            self.cfg.index_drives,
+            true,
+        ));
         v
     }
 
     /// Applies a Search options choice by re-running the search with new options.
     fn search_option_chosen(&mut self, id: u32) {
         use crate::fs::{DateFilter, KindFilter, SizeFilter};
-        let Location::Search { root, query, mut opts } = self.tab().loc.clone() else {
+        let Location::Search {
+            root,
+            query,
+            mut opts,
+        } = self.tab().loc.clone()
+        else {
             return;
         };
         let toggle = |cur: Option<usize>, i: usize| if cur == Some(i) { None } else { Some(i) };
@@ -1350,15 +1558,21 @@ impl App {
             M_SUB_ALL => opts.subfolders = true,
             M_SUB_HERE => opts.subfolders = false,
             i if (M_DATE..M_DATE + 8).contains(&i) => {
-                let cur = opts.date.and_then(|d| DateFilter::ALL.iter().position(|x| *x == d));
+                let cur = opts
+                    .date
+                    .and_then(|d| DateFilter::ALL.iter().position(|x| *x == d));
                 opts.date = toggle(cur, (i - M_DATE) as usize).map(|k| DateFilter::ALL[k]);
             }
             i if (M_KIND..M_KIND + 7).contains(&i) => {
-                let cur = opts.kind.and_then(|d| KindFilter::ALL.iter().position(|x| *x == d));
+                let cur = opts
+                    .kind
+                    .and_then(|d| KindFilter::ALL.iter().position(|x| *x == d));
                 opts.kind = toggle(cur, (i - M_KIND) as usize).map(|k| KindFilter::ALL[k]);
             }
             i if (M_SIZE..M_SIZE + 7).contains(&i) => {
-                let cur = opts.size.and_then(|d| SizeFilter::ALL.iter().position(|x| *x == d));
+                let cur = opts
+                    .size
+                    .and_then(|d| SizeFilter::ALL.iter().position(|x| *x == d));
                 opts.size = toggle(cur, (i - M_SIZE) as usize).map(|k| SizeFilter::ALL[k]);
             }
             M_SYSTEM => {
@@ -1398,11 +1612,31 @@ impl App {
             .map(|(i, m)| item(base + M_VIEW + i as u32, m.label(), *m == cur, true))
             .collect();
         v.push(sep());
-        v.push(item(base + M_COMPACT, "Compact view", self.cfg.compact, true));
-        v.push(item(base + M_HIDDEN, "Hidden items", self.cfg.show_hidden, true));
-        v.push(item(base + M_EXT, "File name extensions", self.cfg.show_extensions, true));
+        v.push(item(
+            base + M_COMPACT,
+            "Compact view",
+            self.cfg.compact,
+            true,
+        ));
+        v.push(item(
+            base + M_HIDDEN,
+            "Hidden items",
+            self.cfg.show_hidden,
+            true,
+        ));
+        v.push(item(
+            base + M_EXT,
+            "File name extensions",
+            self.cfg.show_extensions,
+            true,
+        ));
         v.push(sep());
-        v.push(item(base + M_PREVIEW, "Preview pane	Alt+P", self.cfg.show_preview, true));
+        v.push(item(
+            base + M_PREVIEW,
+            "Preview pane	Alt+P",
+            self.cfg.show_preview,
+            true,
+        ));
         v
     }
 
@@ -1418,7 +1652,12 @@ impl App {
         v.push(item(base + M_ASC, "Ascending", view.asc, true));
         v.push(item(base + M_DESC, "Descending", !view.asc, true));
         v.push(sep());
-        v.push(item(base + M_FOLDERS_TOP, "Folders always at top", self.cfg.folders_on_top, true));
+        v.push(item(
+            base + M_FOLDERS_TOP,
+            "Folders always at top",
+            self.cfg.folders_on_top,
+            true,
+        ));
         v
     }
 
@@ -1471,7 +1710,9 @@ impl App {
             return;
         }
         match id {
-            i if (M_VIEW..M_VIEW + 7).contains(&i) => self.set_view_mode(ViewMode::ALL[(i - M_VIEW) as usize]),
+            i if (M_VIEW..M_VIEW + 7).contains(&i) => {
+                self.set_view_mode(ViewMode::ALL[(i - M_VIEW) as usize])
+            }
             M_COMPACT => {
                 self.cfg.compact = !self.cfg.compact;
                 self.effects.push(Effect::SaveConfig);
@@ -1494,7 +1735,11 @@ impl App {
             }
             M_THUMB_STORE => {
                 use crate::config::ThumbLocation;
-                self.cfg.thumbs = if self.cfg.thumbs == ThumbLocation::InFolder { ThumbLocation::Central } else { ThumbLocation::InFolder };
+                self.cfg.thumbs = if self.cfg.thumbs == ThumbLocation::InFolder {
+                    ThumbLocation::Central
+                } else {
+                    ThumbLocation::InFolder
+                };
                 self.effects.push(Effect::SaveConfig);
             }
             i if (M_THEME..M_THEME + 4).contains(&i) => {
@@ -1541,12 +1786,19 @@ impl App {
             M_PIN => {
                 if let Some(p) = self.tab().loc.folder().map(Path::to_path_buf) {
                     let pin = !self.nav.is_pinned(&p);
-                    self.effects.push(Effect::Pin { paths: vec![p], pin });
+                    self.effects.push(Effect::Pin {
+                        paths: vec![p],
+                        pin,
+                    });
                 }
             }
             M_ITEM_PIN => {
-                let paths: Vec<PathBuf> =
-                    self.tab().selected_paths().into_iter().filter(|p| p.is_dir()).collect();
+                let paths: Vec<PathBuf> = self
+                    .tab()
+                    .selected_paths()
+                    .into_iter()
+                    .filter(|p| p.is_dir())
+                    .collect();
                 if !paths.is_empty() {
                     let pin = !paths.iter().all(|p| self.nav.is_pinned(p));
                     self.effects.push(Effect::Pin { paths, pin });
@@ -1558,10 +1810,17 @@ impl App {
                 }
             }
             M_ITEM_COPY_PATH => {
-                let paths: Vec<String> = self.tab().selected_paths().iter().map(|p| format!("\"{}\"", p.display())).collect();
+                let paths: Vec<String> = self
+                    .tab()
+                    .selected_paths()
+                    .iter()
+                    .map(|p| format!("\"{}\"", p.display()))
+                    .collect();
                 crate::platform::set_clipboard_text(&paths.join("\r\n"));
             }
-            M_NEW_WINDOW => self.effects.push(Effect::NewWindow(self.tab().loc.folder().map(Path::to_path_buf))),
+            M_NEW_WINDOW => self.effects.push(Effect::NewWindow(
+                self.tab().loc.folder().map(Path::to_path_buf),
+            )),
             M_SETTINGS => self.toggle_settings(),
             M_OPEN_TAB => {
                 for p in self.tab().selected_paths() {
@@ -1593,10 +1852,7 @@ impl App {
                         .file_stem()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "Extracted".into());
-                    let dest = zip
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(stem);
+                    let dest = zip.parent().unwrap_or_else(|| Path::new(".")).join(stem);
                     self.effects.push(Effect::ExtractZip { zip, dest });
                 }
             }
@@ -1640,7 +1896,8 @@ impl App {
                                 });
                             }
                         } else {
-                            self.effects.push(Effect::FileOp(Op::Rename(path, new_name)));
+                            self.effects
+                                .push(Effect::FileOp(Op::Rename(path, new_name)));
                         }
                     }
                 }
@@ -1667,10 +1924,7 @@ impl App {
                         if let Some(it) = cm.hover.and_then(|hi| cm.items.get(hi)) {
                             if it.enabled && !it.sub.is_empty() {
                                 cm.open_sub = cm.hover;
-                                cm.sub_hover = it
-                                    .sub
-                                    .iter()
-                                    .position(|e| !e.sep && e.enabled);
+                                cm.sub_hover = it.sub.iter().position(|e| !e.sep && e.enabled);
                             }
                         }
                     }
@@ -1721,9 +1975,7 @@ impl App {
                             .map(|(i, _)| i)
                             .collect();
                         if !valid.is_empty() {
-                            let cur = cm
-                                .hover
-                                .and_then(|h| valid.iter().position(|&v| v == h));
+                            let cur = cm.hover.and_then(|h| valid.iter().position(|&v| v == h));
                             let next = match (cur, vk == VK_DOWN) {
                                 (Some(idx), true) => valid[(idx + 1) % valid.len()],
                                 (Some(idx), false) => valid[(idx + valid.len() - 1) % valid.len()],
@@ -1784,7 +2036,11 @@ impl App {
             (VK_TAB, true, shift, false) => {
                 let n = self.tabs.len();
                 if n > 0 {
-                    let i = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
+                    let i = if shift {
+                        (self.active + n - 1) % n
+                    } else {
+                        (self.active + 1) % n
+                    };
                     self.activate_tab(i);
                 }
                 return;
@@ -1793,7 +2049,9 @@ impl App {
             (VK_RIGHT, false, false, true) => return self.go_forward(),
             (VK_UP, false, false, true) => return self.go_up(),
             (0x50, false, false, true) => return self.toggle_preview(), // Alt+P
-            (0x44, false, false, true) | (0x4C, true, false, false) | (VK_F4, false, false, false) => {
+            (0x44, false, false, true)
+            | (0x4C, true, false, false)
+            | (VK_F4, false, false, false) => {
                 // Alt+D, Ctrl+L, F4: edit the address.
                 let mut f = TextField::new(&self.address_text());
                 f.select_all();
@@ -1801,7 +2059,9 @@ impl App {
                 self.focus = Focus::Address;
                 return self.start_caret();
             }
-            (0x46, true, false, false) | (0x45, true, false, false) | (VK_F3, false, false, false) => {
+            (0x46, true, false, false)
+            | (0x45, true, false, false)
+            | (VK_F3, false, false, false) => {
                 // Ctrl+F, Ctrl+E, F3: search.
                 self.end_editing();
                 self.focus = Focus::Search;
@@ -1809,10 +2069,14 @@ impl App {
                 return self.start_caret();
             }
             (0x4E, true, false, false) => {
-                return self.effects.push(Effect::NewWindow(self.tab().loc.folder().map(Path::to_path_buf)));
+                return self.effects.push(Effect::NewWindow(
+                    self.tab().loc.folder().map(Path::to_path_buf),
+                ));
             }
             (0x4E, true, true, false) => return self.new_folder(), // Ctrl+Shift+N
-            (0x52, true, false, false) | (VK_F5, false, false, false) if self.focus != Focus::Rename => {
+            (0x52, true, false, false) | (VK_F5, false, false, false)
+                if self.focus != Focus::Rename =>
+            {
                 self.nav.refresh_drives();
                 return self.refresh();
             }
@@ -1858,7 +2122,10 @@ impl App {
                 self.open_lightbox_for_selection();
             }
             VK_PRIOR..=VK_DOWN if n > 0 => {
-                if vk == VK_LEFT && g.mode == ViewMode::Details && self.tab().loc != Location::Gallery {
+                if vk == VK_LEFT
+                    && g.mode == ViewMode::Details
+                    && self.tab().loc != Location::Gallery
+                {
                     return;
                 }
                 let cur = self.tab().focus;
@@ -1934,7 +2201,11 @@ impl App {
                 let prefix = buf.clone();
                 let show_ext = self.cfg.show_extensions;
                 let t = self.tab();
-                let start = if prefix.chars().count() == 1 { t.focus.map(|f| f + 1).unwrap_or(0) } else { t.focus.unwrap_or(0) };
+                let start = if prefix.chars().count() == 1 {
+                    t.focus.map(|f| f + 1).unwrap_or(0)
+                } else {
+                    t.focus.unwrap_or(0)
+                };
                 let n = t.order.len();
                 let found = (0..n).map(|k| (start + k) % n.max(1)).find(|&p| {
                     t.entry_at(p)
@@ -2018,7 +2289,10 @@ impl App {
     }
 
     fn schedule_search(&mut self) {
-        self.effects.push(Effect::Timer { id: TIMER_SEARCH, ms: 150 });
+        self.effects.push(Effect::Timer {
+            id: TIMER_SEARCH,
+            ms: 150,
+        });
     }
 
     pub fn run_search(&mut self) {
@@ -2030,8 +2304,13 @@ impl App {
                 Location::Folder(p) => p.clone(),
                 Location::Search { root, .. } => root.clone(),
                 // From This PC, Gallery, Recycle Bin, or portable device, search every indexed drive.
-                Location::ThisPc | Location::Gallery | Location::RecycleBin | Location::Shell(_) => PathBuf::new(),
-                Location::Zip { path, .. } => path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                Location::ThisPc
+                | Location::Gallery
+                | Location::RecycleBin
+                | Location::Shell(_) => PathBuf::new(),
+                Location::Zip { path, .. } => {
+                    path.parent().map(Path::to_path_buf).unwrap_or_default()
+                }
             }
         };
         if q.is_empty() {
@@ -2044,7 +2323,11 @@ impl App {
             }
         } else {
             let opts = self.search_opts();
-            self.navigate(Location::Search { root, query: q, opts });
+            self.navigate(Location::Search {
+                root,
+                query: q,
+                opts,
+            });
         }
     }
 
@@ -2102,7 +2385,10 @@ impl App {
 
     fn start_caret(&mut self) {
         self.caret_on = true;
-        self.effects.push(Effect::Timer { id: TIMER_CARET, ms: 530 });
+        self.effects.push(Effect::Timer {
+            id: TIMER_CARET,
+            ms: 530,
+        });
     }
 
     pub fn on_timer(&mut self, id: usize) {
@@ -2125,7 +2411,8 @@ impl App {
             }
             super::TIMER_PREVIEW => self.load_preview(),
             super::TIMER_RENAME_CLICK => {
-                self.effects.push(Effect::KillTimer(super::TIMER_RENAME_CLICK));
+                self.effects
+                    .push(Effect::KillTimer(super::TIMER_RENAME_CLICK));
                 if let Some(pos) = self.rename_pending_pos.take() {
                     if self.tab().order.get(pos).is_some()
                         && self.tab().selection_count() == 1
@@ -2148,19 +2435,19 @@ impl App {
 
     pub fn open_selection(&mut self, mods: Mods) {
         // Browsing inside a ZIP archive.
-        if let Location::Zip { path: zip_path, prefix } = self.tab().loc.clone() {
-            let first = self
-                .tab()
-                .order
-                .iter()
-                .find_map(|&i| {
-                    let idx = i as usize;
-                    if !self.tab().sel.get(idx).copied().unwrap_or(false) {
-                        return None;
-                    }
-                    let e = self.tab().entries.get(idx)?;
-                    Some((e.name.clone(), e.is_dir))
-                });
+        if let Location::Zip {
+            path: zip_path,
+            prefix,
+        } = self.tab().loc.clone()
+        {
+            let first = self.tab().order.iter().find_map(|&i| {
+                let idx = i as usize;
+                if !self.tab().sel.get(idx).copied().unwrap_or(false) {
+                    return None;
+                }
+                let e = self.tab().entries.get(idx)?;
+                Some((e.name.clone(), e.is_dir))
+            });
             if let Some((name, is_dir)) = first {
                 let inner = if prefix.is_empty() {
                     name
@@ -2355,7 +2642,12 @@ impl App {
                 self.open_bg_ctx_menu(x, y);
             }
         } else if extended {
-            self.effects.push(Effect::ItemMenu { paths, x, y, extended: true });
+            self.effects.push(Effect::ItemMenu {
+                paths,
+                x,
+                y,
+                extended: true,
+            });
         } else {
             self.open_item_ctx_menu(paths, x, y);
         }
@@ -2388,20 +2680,26 @@ impl App {
                 sub: Vec::new(),
             }
         };
-        let row_icon = |id: u32, g: char, icon: Option<crate::scene::ImageKey>, label: &str, enabled: bool| {
-            CtxEntry {
-                id,
-                glyph: g,
-                icon,
-                label: label.to_string(),
-                shortcut: "",
-                enabled,
-                danger: false,
-                sep: false,
-                sub: Vec::new(),
-            }
-        };
-        let row_sub_icon = |id: u32, g: char, icon: Option<crate::scene::ImageKey>, label: &str, enabled: bool, sub: Vec<CtxEntry>| {
+        let row_icon =
+            |id: u32, g: char, icon: Option<crate::scene::ImageKey>, label: &str, enabled: bool| {
+                CtxEntry {
+                    id,
+                    glyph: g,
+                    icon,
+                    label: label.to_string(),
+                    shortcut: "",
+                    enabled,
+                    danger: false,
+                    sep: false,
+                    sub: Vec::new(),
+                }
+            };
+        let row_sub_icon = |id: u32,
+                            g: char,
+                            icon: Option<crate::scene::ImageKey>,
+                            label: &str,
+                            enabled: bool,
+                            sub: Vec<CtxEntry>| {
             CtxEntry {
                 id,
                 glyph: g,
@@ -2480,26 +2778,72 @@ impl App {
             false,
         )];
         if in_virtual && one {
-            items.push(row(M_CTX_OPEN_LOC, '\u{E8DA}', "Open file location", "", true, false));
+            items.push(row(
+                M_CTX_OPEN_LOC,
+                '\u{E8DA}',
+                "Open file location",
+                "",
+                true,
+                false,
+            ));
         }
         if all_dirs {
-            items.push(row(M_CTX_OPEN_TAB, '\u{E710}', "Open in new tab", "", true, false));
-            items.push(row(M_CTX_OPEN_WIN, '\u{E8A7}', "Open in new window", "", true, false));
+            items.push(row(
+                M_CTX_OPEN_TAB,
+                '\u{E710}',
+                "Open in new tab",
+                "",
+                true,
+                false,
+            ));
+            items.push(row(
+                M_CTX_OPEN_WIN,
+                '\u{E8A7}',
+                "Open in new window",
+                "",
+                true,
+                false,
+            ));
             if one {
-                items.push(row(M_CTX_TERMINAL, '\u{E756}', "Open in Terminal", "", true, false));
+                items.push(row(
+                    M_CTX_TERMINAL,
+                    '\u{E756}',
+                    "Open in Terminal",
+                    "",
+                    true,
+                    false,
+                ));
             }
             items.push(row(
                 M_CTX_PIN,
                 glyph::PIN,
-                if is_pinned { "Unpin from Quick access" } else { "Pin to Favorites" },
+                if is_pinned {
+                    "Unpin from Quick access"
+                } else {
+                    "Pin to Favorites"
+                },
                 "",
                 true,
                 false,
             ));
         } else if is_exe {
-            items.push(row(M_CTX_ADMIN, '\u{E7EF}', "Run as administrator", "", true, false));
+            items.push(row(
+                M_CTX_ADMIN,
+                '\u{E7EF}',
+                "Run as administrator",
+                "",
+                true,
+                false,
+            ));
         } else if is_archive {
-            items.push(row(M_CTX_EXTRACT_HERE, '\u{F012}', "Extract here", "", true, false));
+            items.push(row(
+                M_CTX_EXTRACT_HERE,
+                '\u{F012}',
+                "Extract here",
+                "",
+                true,
+                false,
+            ));
             items.push(row(
                 M_CTX_EXTRACT_DIR,
                 '\u{E8DE}',
@@ -2510,34 +2854,100 @@ impl App {
             ));
         }
         if !all_dirs && one {
-            items.push(row(M_CTX_OPEN_WITH, '\u{E7AC}', "Open with...", "", true, false));
+            items.push(row(
+                M_CTX_OPEN_WITH,
+                '\u{E7AC}',
+                "Open with...",
+                "",
+                true,
+                false,
+            ));
         }
-        items.push(row(M_CTX_COMPRESS_ZIP, '\u{F012}', "Compress to ZIP", "", can_write, false));
-        items.push(row(M_CTX_COPY_PATH, '\u{E71B}', "Copy as path", "Ctrl+Shift+C", true, false));
-        items.push(row(M_CTX_PROPS, glyph::PROPERTIES, "Properties", "Alt+Enter", true, false));
+        items.push(row(
+            M_CTX_COMPRESS_ZIP,
+            '\u{F012}',
+            "Compress to ZIP",
+            "",
+            can_write,
+            false,
+        ));
+        items.push(row(
+            M_CTX_COPY_PATH,
+            '\u{E71B}',
+            "Copy as path",
+            "Ctrl+Shift+C",
+            true,
+            false,
+        ));
+        items.push(row(
+            M_CTX_PROPS,
+            glyph::PROPERTIES,
+            "Properties",
+            "Alt+Enter",
+            true,
+            false,
+        ));
 
         // Installed app shortcuts section — varies cleanly by file type and includes real app icons
         // + cascading submenus matching Windows Explorer shell extensions (WinRAR >, 7-Zip >).
         let mut extras = Vec::new();
         if one && !all_dirs && !is_image && !is_video && !is_exe && !is_archive {
             let np_icon = find_notepad().and_then(|p| cached_app_icon(&p));
-            extras.push(row_icon(M_CTX_NOTEPAD, '\u{E70B}', np_icon, "Edit in Notepad", true));
+            extras.push(row_icon(
+                M_CTX_NOTEPAD,
+                '\u{E70B}',
+                np_icon,
+                "Edit in Notepad",
+                true,
+            ));
             if let Some(npp) = find_npp() {
-                extras.push(row_icon(M_CTX_NPP, '\u{E70F}', cached_app_icon(&npp), "Edit with Notepad++", true));
+                extras.push(row_icon(
+                    M_CTX_NPP,
+                    '\u{E70F}',
+                    cached_app_icon(&npp),
+                    "Edit with Notepad++",
+                    true,
+                ));
             }
         }
         if one && (all_dirs || (!is_image && !is_video)) {
             if let Some(code) = find_vscode() {
-                extras.push(row_icon(M_CTX_VSCODE, '\u{E943}', cached_app_icon(&code), "Open with Code", true));
+                extras.push(row_icon(
+                    M_CTX_VSCODE,
+                    '\u{E943}',
+                    cached_app_icon(&code),
+                    "Open with Code",
+                    true,
+                ));
             }
         }
         if let Some(wr) = find_winrar() {
             let wr_icon = cached_app_icon(&wr);
             let mut wr_sub = Vec::new();
             if is_archive {
-                wr_sub.push(row_icon(M_CTX_WINRAR_OPEN, '\u{F012}', wr_icon, "Open with WinRAR", true));
-                wr_sub.push(row(M_CTX_WINRAR_EXTRACT_FILES, '\u{E8DE}', "Extract files...", "", true, false));
-                wr_sub.push(row(M_CTX_WINRAR_EXTRACT_HERE, '\u{E8DE}', "Extract Here", "", true, false));
+                wr_sub.push(row_icon(
+                    M_CTX_WINRAR_OPEN,
+                    '\u{F012}',
+                    wr_icon,
+                    "Open with WinRAR",
+                    true,
+                ));
+                wr_sub.push(row(
+                    M_CTX_WINRAR_EXTRACT_FILES,
+                    '\u{E8DE}',
+                    "Extract files...",
+                    "",
+                    true,
+                    false,
+                ));
+                wr_sub.push(row(
+                    M_CTX_WINRAR_EXTRACT_HERE,
+                    '\u{E8DE}',
+                    "Extract Here",
+                    "",
+                    true,
+                    false,
+                ));
                 wr_sub.push(row(
                     M_CTX_WINRAR_EXTRACT_DIR,
                     '\u{E8DE}',
@@ -2547,9 +2957,22 @@ impl App {
                     false,
                 ));
                 wr_sub.push(srow());
-                wr_sub.push(row(M_CTX_WINRAR_TEST, '\u{E73E}', "Test archived files", "", true, false));
+                wr_sub.push(row(
+                    M_CTX_WINRAR_TEST,
+                    '\u{E73E}',
+                    "Test archived files",
+                    "",
+                    true,
+                    false,
+                ));
             } else {
-                wr_sub.push(row_icon(M_CTX_WINRAR_ADD, '\u{F012}', wr_icon, "Add to archive...", can_write));
+                wr_sub.push(row_icon(
+                    M_CTX_WINRAR_ADD,
+                    '\u{F012}',
+                    wr_icon,
+                    "Add to archive...",
+                    can_write,
+                ));
                 wr_sub.push(row(
                     M_CTX_WINRAR_ADD_RAR,
                     '\u{F012}',
@@ -2567,15 +2990,42 @@ impl App {
                     false,
                 ));
             }
-            extras.push(row_sub_icon(M_CTX_WINRAR, '\u{F012}', wr_icon, "WinRAR", true, wr_sub));
+            extras.push(row_sub_icon(
+                M_CTX_WINRAR,
+                '\u{F012}',
+                wr_icon,
+                "WinRAR",
+                true,
+                wr_sub,
+            ));
         }
         if let Some(z7) = find_7zip() {
             let z7_icon = cached_app_icon(&z7);
             let mut z7_sub = Vec::new();
             if is_archive {
-                z7_sub.push(row_icon(M_CTX_7Z_OPEN, '\u{F012}', z7_icon, "Open archive", true));
-                z7_sub.push(row(M_CTX_7Z_EXTRACT_FILES, '\u{E8DE}', "Extract files...", "", true, false));
-                z7_sub.push(row(M_CTX_7Z_EXTRACT_HERE, '\u{E8DE}', "Extract Here", "", true, false));
+                z7_sub.push(row_icon(
+                    M_CTX_7Z_OPEN,
+                    '\u{F012}',
+                    z7_icon,
+                    "Open archive",
+                    true,
+                ));
+                z7_sub.push(row(
+                    M_CTX_7Z_EXTRACT_FILES,
+                    '\u{E8DE}',
+                    "Extract files...",
+                    "",
+                    true,
+                    false,
+                ));
+                z7_sub.push(row(
+                    M_CTX_7Z_EXTRACT_HERE,
+                    '\u{E8DE}',
+                    "Extract Here",
+                    "",
+                    true,
+                    false,
+                ));
                 z7_sub.push(row(
                     M_CTX_7Z_EXTRACT_DIR,
                     '\u{E8DE}',
@@ -2585,9 +3035,22 @@ impl App {
                     false,
                 ));
                 z7_sub.push(srow());
-                z7_sub.push(row(M_CTX_7Z_TEST, '\u{E73E}', "Test archive", "", true, false));
+                z7_sub.push(row(
+                    M_CTX_7Z_TEST,
+                    '\u{E73E}',
+                    "Test archive",
+                    "",
+                    true,
+                    false,
+                ));
             } else {
-                z7_sub.push(row_icon(M_CTX_7Z_ADD, '\u{F012}', z7_icon, "Add to archive...", can_write));
+                z7_sub.push(row_icon(
+                    M_CTX_7Z_ADD,
+                    '\u{F012}',
+                    z7_icon,
+                    "Add to archive...",
+                    can_write,
+                ));
                 z7_sub.push(row(
                     M_CTX_7Z_ADD_7Z,
                     '\u{F012}',
@@ -2605,14 +3068,23 @@ impl App {
                     false,
                 ));
             }
-            extras.push(row_sub_icon(M_CTX_7ZIP, '\u{F012}', z7_icon, "7-Zip", true, z7_sub));
+            extras.push(row_sub_icon(
+                M_CTX_7ZIP, '\u{F012}', z7_icon, "7-Zip", true, z7_sub,
+            ));
         }
         if !extras.is_empty() {
             items.push(srow());
             items.extend(extras);
         }
         items.push(srow());
-        items.push(row(M_CTX_MORE_CLASSIC, glyph::MORE, "Show more options", "Shift+F10", true, false));
+        items.push(row(
+            M_CTX_MORE_CLASSIC,
+            glyph::MORE,
+            "Show more options",
+            "Shift+F10",
+            true,
+            false,
+        ));
 
         self.ctx_menu = Some(ContextMenuState {
             x,
@@ -2683,18 +3155,74 @@ impl App {
             .collect();
 
         let sort_sub = vec![
-            row(M_CTX_SORT_NAME, if cur_sort == Column::Name { '\u{E73E}' } else { ' ' }, "Name", "", true),
-            row(M_CTX_SORT_DATE, if cur_sort == Column::Modified { '\u{E73E}' } else { ' ' }, "Date modified", "", true),
-            row(M_CTX_SORT_TYPE, if cur_sort == Column::Type { '\u{E73E}' } else { ' ' }, "Type", "", true),
-            row(M_CTX_SORT_SIZE, if cur_sort == Column::Size { '\u{E73E}' } else { ' ' }, "Size", "", true),
+            row(
+                M_CTX_SORT_NAME,
+                if cur_sort == Column::Name {
+                    '\u{E73E}'
+                } else {
+                    ' '
+                },
+                "Name",
+                "",
+                true,
+            ),
+            row(
+                M_CTX_SORT_DATE,
+                if cur_sort == Column::Modified {
+                    '\u{E73E}'
+                } else {
+                    ' '
+                },
+                "Date modified",
+                "",
+                true,
+            ),
+            row(
+                M_CTX_SORT_TYPE,
+                if cur_sort == Column::Type {
+                    '\u{E73E}'
+                } else {
+                    ' '
+                },
+                "Type",
+                "",
+                true,
+            ),
+            row(
+                M_CTX_SORT_SIZE,
+                if cur_sort == Column::Size {
+                    '\u{E73E}'
+                } else {
+                    ' '
+                },
+                "Size",
+                "",
+                true,
+            ),
             srow(),
-            row(M_CTX_SORT_ASC, if cur_asc { '\u{E73E}' } else { ' ' }, "Ascending", "", true),
-            row(M_CTX_SORT_DESC, if !cur_asc { '\u{E73E}' } else { ' ' }, "Descending", "", true),
+            row(
+                M_CTX_SORT_ASC,
+                if cur_asc { '\u{E73E}' } else { ' ' },
+                "Ascending",
+                "",
+                true,
+            ),
+            row(
+                M_CTX_SORT_DESC,
+                if !cur_asc { '\u{E73E}' } else { ' ' },
+                "Descending",
+                "",
+                true,
+            ),
         ];
 
-        let mut new_sub = vec![
-            row(M_CTX_NEW_FOLDER, '\u{E8F4}', "Folder", "Ctrl+Shift+N", can_write),
-        ];
+        let mut new_sub = vec![row(
+            M_CTX_NEW_FOLDER,
+            '\u{E8F4}',
+            "Folder",
+            "Ctrl+Shift+N",
+            can_write,
+        )];
         if has_folder {
             new_sub.push(row(M_CTX_NEW_TEXT, '\u{E8A5}', "Text Document", "", true));
         }
@@ -2709,11 +3237,29 @@ impl App {
             srow(),
             row_sub('\u{E710}', "New", new_sub),
             srow(),
-            row(M_CTX_TERMINAL, '\u{E756}', "Open in Terminal", "", has_folder),
+            row(
+                M_CTX_TERMINAL,
+                '\u{E756}',
+                "Open in Terminal",
+                "",
+                has_folder,
+            ),
             row(M_CTX_SETTINGS, glyph::SETTINGS, "Settings", "Ctrl+,", true),
             srow(),
-            row(M_CTX_PROPS, glyph::PROPERTIES, "Properties", "Alt+Enter", can_write),
-            row(M_CTX_MORE_CLASSIC, glyph::MORE, "Show more options", "Shift+F10", has_folder),
+            row(
+                M_CTX_PROPS,
+                glyph::PROPERTIES,
+                "Properties",
+                "Alt+Enter",
+                can_write,
+            ),
+            row(
+                M_CTX_MORE_CLASSIC,
+                glyph::MORE,
+                "Show more options",
+                "Shift+F10",
+                has_folder,
+            ),
         ];
         self.ctx_menu = Some(ContextMenuState {
             x,
@@ -2760,13 +3306,31 @@ impl App {
             vec![
                 row(M_TRASH_RESTORE, glyph::REFRESH, "Restore", true, false),
                 srow(),
-                row(M_TRASH_DELETE, glyph::DELETE, "Delete permanently", true, true),
+                row(
+                    M_TRASH_DELETE,
+                    glyph::DELETE,
+                    "Delete permanently",
+                    true,
+                    true,
+                ),
                 srow(),
-                row(M_TRASH_EMPTY, glyph::DELETE, "Empty Recycle Bin", has_items, true),
+                row(
+                    M_TRASH_EMPTY,
+                    glyph::DELETE,
+                    "Empty Recycle Bin",
+                    has_items,
+                    true,
+                ),
             ]
         } else {
             vec![
-                row(M_TRASH_EMPTY, glyph::DELETE, "Empty Recycle Bin", has_items, true),
+                row(
+                    M_TRASH_EMPTY,
+                    glyph::DELETE,
+                    "Empty Recycle Bin",
+                    has_items,
+                    true,
+                ),
                 srow(),
                 row(M_CTX_REFRESH, glyph::REFRESH, "Refresh", true, false),
             ]
@@ -2874,7 +3438,10 @@ impl App {
                         dest = parent.join(format!("{base} ({n}).zip"));
                         n += 1;
                     }
-                    self.effects.push(Effect::CompressZip { paths, dest_zip: dest });
+                    self.effects.push(Effect::CompressZip {
+                        paths,
+                        dest_zip: dest,
+                    });
                 }
             }
             M_CTX_NOTEPAD => {
@@ -2951,7 +3518,11 @@ impl App {
             }
             M_CTX_7Z_EXTRACT_FILES => {
                 if let (Some(app), Some(target)) = (find_7zip(), paths.into_iter().next()) {
-                    let g = app.parent().map(|d| d.join("7zG.exe")).filter(|p| p.exists()).unwrap_or(app);
+                    let g = app
+                        .parent()
+                        .map(|d| d.join("7zG.exe"))
+                        .filter(|p| p.exists())
+                        .unwrap_or(app);
                     self.effects.push(Effect::OpenAppArgs {
                         app: g,
                         args: vec!["x".into(), target.to_string_lossy().into_owned()],
@@ -2960,7 +3531,11 @@ impl App {
             }
             M_CTX_7Z_TEST => {
                 if let (Some(app), Some(target)) = (find_7zip(), paths.into_iter().next()) {
-                    let g = app.parent().map(|d| d.join("7zG.exe")).filter(|p| p.exists()).unwrap_or(app);
+                    let g = app
+                        .parent()
+                        .map(|d| d.join("7zG.exe"))
+                        .filter(|p| p.exists())
+                        .unwrap_or(app);
                     self.effects.push(Effect::OpenAppArgs {
                         app: g,
                         args: vec!["t".into(), target.to_string_lossy().into_owned()],
@@ -2969,7 +3544,11 @@ impl App {
             }
             M_CTX_7Z_ADD => {
                 if let Some(app) = find_7zip() {
-                    let g = app.parent().map(|d| d.join("7zG.exe")).filter(|p| p.exists()).unwrap_or(app);
+                    let g = app
+                        .parent()
+                        .map(|d| d.join("7zG.exe"))
+                        .filter(|p| p.exists())
+                        .unwrap_or(app);
                     let mut args = vec!["a".into(), "-ad".into()];
                     for p in paths {
                         args.push(p.to_string_lossy().into_owned());
@@ -2979,7 +3558,11 @@ impl App {
             }
             M_CTX_7Z_ADD_7Z => {
                 if let Some(app) = find_7zip() {
-                    let g = app.parent().map(|d| d.join("7zG.exe")).filter(|p| p.exists()).unwrap_or(app);
+                    let g = app
+                        .parent()
+                        .map(|d| d.join("7zG.exe"))
+                        .filter(|p| p.exists())
+                        .unwrap_or(app);
                     let dest = first_parent.join(format!("{first_stem}.7z"));
                     let mut args = vec!["a".into(), dest.to_string_lossy().into_owned()];
                     for p in paths {
@@ -3033,7 +3616,11 @@ impl App {
             }
             M_CTX_PROPS => {
                 let target = if menu.is_bg {
-                    self.tab().loc.base().map(|p| vec![p.to_path_buf()]).unwrap_or_default()
+                    self.tab()
+                        .loc
+                        .base()
+                        .map(|p| vec![p.to_path_buf()])
+                        .unwrap_or_default()
                 } else {
                     paths
                 };
@@ -3049,9 +3636,18 @@ impl App {
             M_CTX_MORE_CLASSIC => {
                 if menu.is_bg {
                     let folder = self.tab().loc.folder().map(Path::to_path_buf);
-                    self.effects.push(Effect::BackgroundMenu { folder, x: menu.x, y: menu.y });
+                    self.effects.push(Effect::BackgroundMenu {
+                        folder,
+                        x: menu.x,
+                        y: menu.y,
+                    });
                 } else {
-                    self.effects.push(Effect::ItemMenu { paths, x: menu.x, y: menu.y, extended: false });
+                    self.effects.push(Effect::ItemMenu {
+                        paths,
+                        x: menu.x,
+                        y: menu.y,
+                        extended: false,
+                    });
                 }
             }
             M_TRASH_RESTORE => {
@@ -3130,8 +3726,17 @@ impl App {
         }
         // Explorer-style warning when the user changes a file's extension!
         if !e.is_dir && self.cfg.show_extensions {
-            let old_ext = e.name.rfind('.').filter(|&i| i > 0).map(|i| e.name[i..].to_lowercase()).unwrap_or_default();
-            let new_ext = new.rfind('.').filter(|&i| i > 0).map(|i| new[i..].to_lowercase()).unwrap_or_default();
+            let old_ext = e
+                .name
+                .rfind('.')
+                .filter(|&i| i > 0)
+                .map(|i| e.name[i..].to_lowercase())
+                .unwrap_or_default();
+            let new_ext = new
+                .rfind('.')
+                .filter(|&i| i > 0)
+                .map(|i| new[i..].to_lowercase())
+                .unwrap_or_default();
             if old_ext != new_ext {
                 self.confirm_ext = Some((e.path.clone(), new, new_ext));
                 self.invalidate();
@@ -3159,7 +3764,8 @@ impl App {
             });
             return;
         }
-        self.effects.push(Effect::FileOp(Op::Rename(e.path.clone(), new)));
+        self.effects
+            .push(Effect::FileOp(Op::Rename(e.path.clone(), new)));
     }
 
     pub fn delete_selection(&mut self, permanent: bool) {
@@ -3175,7 +3781,10 @@ impl App {
                 })
                 .collect();
             if !targets.is_empty() {
-                self.effects.push(Effect::ZipDelete { zip: zip_path, targets });
+                self.effects.push(Effect::ZipDelete {
+                    zip: zip_path,
+                    targets,
+                });
             }
             return;
         }
@@ -3255,7 +3864,10 @@ impl App {
                 self.cut.clear();
             }
             if !file_inners.is_empty() {
-                self.effects.push(Effect::CopyZipItems { zip: zip_path, inners: file_inners });
+                self.effects.push(Effect::CopyZipItems {
+                    zip: zip_path,
+                    inners: file_inners,
+                });
             }
             return;
         }
@@ -3263,11 +3875,18 @@ impl App {
         let paths = self.tab().selected_paths();
         let is_shell = matches!(self.tab().loc, Location::Shell(_));
         if is_shell {
-            if paths.is_empty() || self.tab().selection_has_drive() || (cut && !self.tab().shell_writable()) {
+            if paths.is_empty()
+                || self.tab().selection_has_drive()
+                || (cut && !self.tab().shell_writable())
+            {
                 return;
             }
             self.cut_shell_pending = cut;
-            self.cut = if cut { paths.iter().cloned().collect() } else { Default::default() };
+            self.cut = if cut {
+                paths.iter().cloned().collect()
+            } else {
+                Default::default()
+            };
             self.effects.push(Effect::SetClipboard { paths, cut });
             return;
         }
@@ -3277,12 +3896,20 @@ impl App {
         if paths.is_empty() || (cut && !can_cut) {
             return;
         }
-        self.cut = if cut { paths.iter().cloned().collect() } else { Default::default() };
+        self.cut = if cut {
+            paths.iter().cloned().collect()
+        } else {
+            Default::default()
+        };
         self.effects.push(Effect::SetClipboard { paths, cut });
     }
 
     pub fn paste(&mut self) {
-        if let Location::Zip { path: zip_path, prefix } = self.tab().loc.clone() {
+        if let Location::Zip {
+            path: zip_path,
+            prefix,
+        } = self.tab().loc.clone()
+        {
             self.effects.push(Effect::ZipAddPaths {
                 zip: zip_path,
                 prefix,
@@ -3328,7 +3955,11 @@ impl App {
     }
 
     pub fn new_folder(&mut self) {
-        if let Location::Zip { path: zip_path, prefix } = self.tab().loc.clone() {
+        if let Location::Zip {
+            path: zip_path,
+            prefix,
+        } = self.tab().loc.clone()
+        {
             self.effects.push(Effect::ZipNewItem {
                 zip: zip_path,
                 prefix,
@@ -3355,7 +3986,11 @@ impl App {
     }
 
     fn new_text_document(&mut self) {
-        if let Location::Zip { path: zip_path, prefix } = self.tab().loc.clone() {
+        if let Location::Zip {
+            path: zip_path,
+            prefix,
+        } = self.tab().loc.clone()
+        {
             self.effects.push(Effect::ZipNewItem {
                 zip: zip_path,
                 prefix,
@@ -3411,7 +4046,8 @@ impl App {
             Hit::Item(pos) => {
                 let e = self.tab().entry_at(pos)?;
                 // Folders, drives, executables and archives accept drops; other files mean "here".
-                if e.is_dir || matches!(e.ext.as_str(), ".exe" | ".zip" | ".lnk" | ".bat" | ".cmd") {
+                if e.is_dir || matches!(e.ext.as_str(), ".exe" | ".zip" | ".lnk" | ".bat" | ".cmd")
+                {
                     Some(e.path.clone())
                 } else {
                     self.tab().loc.base().map(Path::to_path_buf)
@@ -3463,7 +4099,10 @@ fn expand_env(s: &str) -> String {
 fn crumb_subfolders(loc: &Location, show_hidden: bool) -> Vec<(PathBuf, String)> {
     use std::sync::atomic::AtomicBool;
     match loc {
-        Location::ThisPc => crate::fs::list_this_pc().into_iter().map(|e| (e.path, e.name)).collect(),
+        Location::ThisPc => crate::fs::list_this_pc()
+            .into_iter()
+            .map(|e| (e.path, e.name))
+            .collect(),
         Location::Shell(parsing) => {
             let _com = ComThread::init();
             let cancel = AtomicBool::new(false);

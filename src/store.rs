@@ -132,7 +132,10 @@ impl ThumbDb {
             return Ok(());
         }
         if &header[0..8] != MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a thumbs26 file"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a thumbs26 file",
+            ));
         }
         let version = u16::from_le_bytes([header[8], header[9]]);
         if version > VERSION {
@@ -283,7 +286,10 @@ impl ThumbDb {
     /// Opens the file for writing, creating it (with header) if needed.
     fn writer(&mut self) -> io::Result<()> {
         if self.foreign {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "foreign file"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "foreign file",
+            ));
         }
         if self.file_is_rw {
             return Ok(());
@@ -545,7 +551,11 @@ pub fn crc32(parts: &[&[u8]]) -> u32 {
         for (i, e) in t.iter_mut().enumerate() {
             let mut c = i as u32;
             for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
             }
             *e = c;
         }
@@ -593,8 +603,10 @@ mod tests {
             let mut db = ThumbDb::open(&p, "C:\\x");
             assert!(db.settings().is_none());
             db.set_settings("view=details\nsort=name").unwrap();
-            db.put("A.jpg", 10, 20, 256, 200, 100, ThumbFmt::Jpeg, b"jpegdata").unwrap();
-            db.put("b.mp4", 11, 21, 256, 0, 0, ThumbFmt::None, b"").unwrap();
+            db.put("A.jpg", 10, 20, 256, 200, 100, ThumbFmt::Jpeg, b"jpegdata")
+                .unwrap();
+            db.put("b.mp4", 11, 21, 256, 0, 0, ThumbFmt::None, b"")
+                .unwrap();
         }
         let mut db = ThumbDb::open(&p, "C:\\x");
         assert_eq!(db.settings(), Some("view=details\nsort=name"));
@@ -612,7 +624,8 @@ mod tests {
         let mut db = ThumbDb::open(&p, "C:\\y");
         let big = vec![7u8; 100 * 1024];
         for i in 0..8 {
-            db.put("same.png", i, i, 256, 1, 1, ThumbFmt::Png, &big).unwrap();
+            db.put("same.png", i, i, 256, 1, 1, ThumbFmt::Png, &big)
+                .unwrap();
         }
         db.set_settings("view=large").unwrap();
         db.compact_if_needed().unwrap();
@@ -629,8 +642,10 @@ mod tests {
         let p = tmp("trunc");
         {
             let mut db = ThumbDb::open(&p, "C:\\z");
-            db.put("one.jpg", 1, 1, 256, 1, 1, ThumbFmt::Jpeg, b"1111").unwrap();
-            db.put("two.jpg", 2, 2, 256, 1, 1, ThumbFmt::Jpeg, b"2222").unwrap();
+            db.put("one.jpg", 1, 1, 256, 1, 1, ThumbFmt::Jpeg, b"1111")
+                .unwrap();
+            db.put("two.jpg", 2, 2, 256, 1, 1, ThumbFmt::Jpeg, b"2222")
+                .unwrap();
         }
         let len = std::fs::metadata(&p).unwrap().len();
         let f = OpenOptions::new().write(true).open(&p).unwrap();
@@ -640,7 +655,8 @@ mod tests {
         assert!(db.lookup("one.jpg", 1, 1, 1).is_some());
         assert!(db.lookup("two.jpg", 2, 2, 1).is_none());
         // Writing again truncates the broken tail and appends cleanly.
-        db.put("three.jpg", 3, 3, 256, 1, 1, ThumbFmt::Jpeg, b"3333").unwrap();
+        db.put("three.jpg", 3, 3, 256, 1, 1, ThumbFmt::Jpeg, b"3333")
+            .unwrap();
         let mut db = ThumbDb::open(&p, "C:\\z");
         let m = db.lookup("three.jpg", 3, 3, 1).unwrap();
         assert_eq!(db.read_blob(&m).unwrap(), b"3333");
@@ -652,7 +668,10 @@ mod tests {
         std::fs::write(&p, b"something else entirely, not ours").unwrap();
         let mut db = ThumbDb::open(&p, "C:\\w");
         assert!(db.put("a", 1, 1, 1, 1, 1, ThumbFmt::Jpeg, b"x").is_err());
-        assert_eq!(std::fs::read(&p).unwrap(), b"something else entirely, not ours");
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            b"something else entirely, not ours"
+        );
     }
 
     #[test]
@@ -660,13 +679,18 @@ mod tests {
         let p = tmp("prune");
         {
             let mut db = ThumbDb::open(&p, "C:\\prune");
-            db.put("keep.jpg", 1, 1, 256, 1, 1, ThumbFmt::Jpeg, b"keep").unwrap();
-            db.put("gone.jpg", 2, 2, 256, 1, 1, ThumbFmt::Jpeg, b"gone").unwrap();
+            db.put("keep.jpg", 1, 1, 256, 1, 1, ThumbFmt::Jpeg, b"keep")
+                .unwrap();
+            db.put("gone.jpg", 2, 2, 256, 1, 1, ThumbFmt::Jpeg, b"gone")
+                .unwrap();
             db.prune(&|n| n == "keep.jpg");
         }
         // The tombstone must survive a rescan, otherwise the old THUMB record comes back.
         let mut db = ThumbDb::open(&p, "C:\\prune");
-        assert!(db.lookup("gone.jpg", 2, 2, 1).is_none(), "pruned thumb resurrected");
+        assert!(
+            db.lookup("gone.jpg", 2, 2, 1).is_none(),
+            "pruned thumb resurrected"
+        );
         assert!(db.lookup("keep.jpg", 1, 1, 1).is_some());
     }
 }

@@ -132,9 +132,12 @@ impl Nav {
             .map(|r| (&r.loc, r.label.as_str(), r.pinned))
             .collect();
         let same = current.len() == items.len()
-            && current.iter().zip(&items).all(|((loc, label, pinned), (p, n, _, pin))| {
-                loc.folder() == Some(p.as_path()) && label == n && pinned == pin
-            });
+            && current
+                .iter()
+                .zip(&items)
+                .all(|((loc, label, pinned), (p, n, _, pin))| {
+                    loc.folder() == Some(p.as_path()) && label == n && pinned == pin
+                });
         if same {
             return false;
         }
@@ -185,14 +188,17 @@ impl Nav {
 
     /// Re-reads drives (a USB stick was plugged in, ...).
     pub fn refresh_drives(&mut self) {
-        if let Some(i) = self.rows.iter().position(|r| r.loc == Location::ThisPc && r.depth == 0) {
+        if let Some(i) = self
+            .rows
+            .iter()
+            .position(|r| r.loc == Location::ThisPc && r.depth == 0)
+        {
             if self.rows[i].expanded {
                 self.toggle(i);
                 self.toggle(i);
             }
         }
     }
-
 }
 
 pub(super) fn this_pc_icon() -> i32 {
@@ -241,7 +247,9 @@ fn children_of(loc: &Location, depth: u8) -> Vec<NavRow> {
             };
             let mut dirs: Vec<_> = entries
                 .into_iter()
-                .filter(|e| e.is_dir && !e.hidden() && e.attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+                .filter(|e| {
+                    e.is_dir && !e.hidden() && e.attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+                })
                 .collect();
             dirs.sort_by(|a, b| fs::cmp_names(&a.name, &b.name));
             dirs.into_iter()
@@ -256,6 +264,9 @@ fn children_of(loc: &Location, depth: u8) -> Vec<NavRow> {
                 })
                 .collect()
         }
-        Location::Search { .. } | Location::Gallery | Location::RecycleBin | Location::Zip { .. } => Vec::new(),
+        Location::Search { .. }
+        | Location::Gallery
+        | Location::RecycleBin
+        | Location::Zip { .. } => Vec::new(),
     }
 }

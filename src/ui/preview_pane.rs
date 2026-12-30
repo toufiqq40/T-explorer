@@ -53,7 +53,10 @@ impl App {
         self.preview.target = cand;
         if self.preview.target.is_some() {
             // Arrowing through files shouldn't load every one of them.
-            self.effects.push(Effect::Timer { id: TIMER_PREVIEW, ms: 60 });
+            self.effects.push(Effect::Timer {
+                id: TIMER_PREVIEW,
+                ms: 60,
+            });
         }
     }
 
@@ -144,12 +147,21 @@ impl App {
         self.sync_preview_target();
         s.line(area.l + 0.5, area.t, area.l + 0.5, area.b, 1.0, th.divider);
         self.hits.push((area, Hit::Preview));
-        self.hits.push((Rect::new(area.l - 3.0, area.t, area.l + 4.0, area.b), Hit::PreviewSplitter));
+        self.hits.push((
+            Rect::new(area.l - 3.0, area.t, area.l + 4.0, area.b),
+            Hit::PreviewSplitter,
+        ));
         let inner = Rect::new(area.l + 1.0, area.t, area.r, area.b);
         let mut native = None;
         match &self.preview.view {
             PreviewView::Message(m) => {
-                s.text(inner.inset(16.0, 0.0), *m, Font::Ui, th.text_dim, Align::Center);
+                s.text(
+                    inner.inset(16.0, 0.0),
+                    *m,
+                    Font::Ui,
+                    th.text_dim,
+                    Align::Center,
+                );
             }
             PreviewView::Loading => {}
             PreviewView::Image => {
@@ -202,7 +214,12 @@ impl App {
         }
         let mut y = ir.b + 16.0;
         let name = e.display_name(self.cfg.show_extensions).to_string();
-        s.text_wrap(Rect::new(r.l + 16.0, y, r.r - 16.0, y + 36.0), name, Font::UiSemibold, th.text);
+        s.text_wrap(
+            Rect::new(r.l + 16.0, y, r.r - 16.0, y + 36.0),
+            name,
+            Font::UiSemibold,
+            th.text,
+        );
         y += 40.0;
         let mut lines = vec![e.type_name.to_string()];
         if !e.is_dir {
@@ -215,7 +232,13 @@ impl App {
             lines.push("No preview available.".into());
         }
         for l in lines {
-            s.text(Rect::new(r.l + 16.0, y, r.r - 16.0, y + 18.0), l, Font::Small, th.text_dim, Align::Center);
+            s.text(
+                Rect::new(r.l + 16.0, y, r.r - 16.0, y + 18.0),
+                l,
+                Font::Small,
+                th.text_dim,
+                Align::Center,
+            );
             y += 20.0;
         }
     }

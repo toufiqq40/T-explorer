@@ -175,8 +175,11 @@ pub fn resolve_link(path: &Path) -> Option<PathBuf> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let pf: windows::Win32::System::Com::IPersistFile = link.cast().ok()?;
-        pf.Load(PCWSTR(wide(path).as_ptr()), windows::Win32::System::Com::STGM_READ)
-            .ok()?;
+        pf.Load(
+            PCWSTR(wide(path).as_ptr()),
+            windows::Win32::System::Com::STGM_READ,
+        )
+        .ok()?;
         let mut buf = [0u16; 1024];
         link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
         let p = path_from_wide(&buf);
@@ -205,7 +208,10 @@ pub fn properties(hwnd: HWND, paths: &[PathBuf]) {
                         nShow: SW_SHOWNORMAL.0,
                         ..Default::default()
                     };
-                    if cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO).is_ok() {
+                    if cm
+                        .InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO)
+                        .is_ok()
+                    {
                         return;
                     }
                 }
@@ -237,7 +243,10 @@ pub fn forward_menu_msg(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRES
     unsafe {
         if let Ok(cm3) = cm.cast::<IContextMenu3>() {
             let mut result = LRESULT(0);
-            if cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut result)).is_ok() {
+            if cm3
+                .HandleMenuMsg2(msg, wparam, lparam, Some(&mut result))
+                .is_ok()
+            {
                 return Some(result);
             }
         } else if let Ok(cm2) = cm.cast::<IContextMenu2>() {
@@ -253,7 +262,13 @@ fn verb_of(cm: &IContextMenu, id: u32) -> String {
     let mut buf = [0u8; 128];
     unsafe {
         if cm
-            .GetCommandString(id as usize, GCS_VERBA, None, PSTR(buf.as_mut_ptr()), buf.len() as u32)
+            .GetCommandString(
+                id as usize,
+                GCS_VERBA,
+                None,
+                PSTR(buf.as_mut_ptr()),
+                buf.len() as u32,
+            )
             .is_ok()
         {
             let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
@@ -328,7 +343,9 @@ pub enum MenuResult {
     /// The user picked the shell's Rename verb; we rename inline instead.
     Rename,
     /// The user picked the shell's Delete verb (routes to our Recycle Bin or permanent Shift+Delete).
-    Delete { permanent: bool },
+    Delete {
+        permanent: bool,
+    },
     /// Something likely changed (delete, paste, new...).
     Changed,
     /// One of our own items (ids >= OWN_BASE) was chosen.
@@ -368,7 +385,13 @@ pub fn item_menu(
             let mut pos = 0u32;
             for (id, label) in own {
                 let l = wide(label);
-                let _ = InsertMenuW(menu, pos, MF_BYPOSITION | MF_STRING, *id as usize, PCWSTR(l.as_ptr()));
+                let _ = InsertMenuW(
+                    menu,
+                    pos,
+                    MF_BYPOSITION | MF_STRING,
+                    *id as usize,
+                    PCWSTR(l.as_ptr()),
+                );
                 pos += 1;
             }
             let _ = InsertMenuW(menu, pos, MF_BYPOSITION | MF_SEPARATOR, 0, None);
@@ -445,7 +468,11 @@ pub fn background_menu(
                         continue;
                     }
                     let t = wide(text);
-                    let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+                    let flags = if *checked {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
                     let _ = AppendMenuW(sub, flags, *id as usize, PCWSTR(t.as_ptr()));
                 }
                 let l = wide(label);
@@ -576,7 +603,11 @@ pub fn run_op(hwnd: HWND, op: Op, notifier: Notifier) {
                     }
                     fo.SetOperationFlags(flags)?;
                     fo.DeleteItems(&item_array(paths)?)?;
-                    folders.extend(paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)));
+                    folders.extend(
+                        paths
+                            .iter()
+                            .filter_map(|p| p.parent().map(Path::to_path_buf)),
+                    );
                 }
                 Op::Rename(path, name) => {
                     if let Some(parent) = path.parent() {
@@ -657,7 +688,11 @@ pub fn set_clipboard_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
         }
     }
     bytes.extend_from_slice(&0u16.to_le_bytes());
-    let effect = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
+    let effect = if cut {
+        DROPEFFECT_MOVE.0
+    } else {
+        DROPEFFECT_COPY.0
+    };
     let (Some(hdrop), Some(heffect)) = (global_from(&bytes), global_from(&effect.to_le_bytes()))
     else {
         return false;
@@ -695,8 +730,7 @@ fn shell_idlist_format() -> u32 {
 /// True when the clipboard holds filesystem files (`CF_HDROP`) OR virtual shell items
 /// (e.g. files copied from an MTP phone via `Shell IDList Array`).
 pub fn clipboard_has_any_items() -> bool {
-    clipboard_has_files()
-        || unsafe { IsClipboardFormatAvailable(shell_idlist_format()).is_ok() }
+    clipboard_has_files() || unsafe { IsClipboardFormatAvailable(shell_idlist_format()).is_ok() }
 }
 
 /// Reads the `Preferred DropEffect` from an OLE `IDataObject` (copy vs move/cut).
@@ -738,7 +772,11 @@ pub fn set_clipboard_shell_items(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bo
         };
         // Best-effort hint for Cut vs Copy; some MTP providers ignore SetData so callers also
         // keep a local fallback flag.
-        let effect = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
+        let effect = if cut {
+            DROPEFFECT_MOVE.0
+        } else {
+            DROPEFFECT_COPY.0
+        };
         if let Some(heffect) = global_from(&effect.to_le_bytes()) {
             use windows::Win32::System::Com::{
                 DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
@@ -1061,11 +1099,9 @@ pub fn quick_access() -> Option<Vec<(PathBuf, String)>> {
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
     unsafe {
-        let home: IShellItem = SHCreateItemFromParsingName(
-            w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"),
-            None,
-        )
-        .ok()?;
+        let home: IShellItem =
+            SHCreateItemFromParsingName(w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"), None)
+                .ok()?;
         let items: IEnumShellItems = home.BindToHandler(None, &BHID_EnumItems).ok()?;
         let mut pinned_key = PROPERTYKEY::default();
         let has_key = PSGetPropertyKeyFromName(w!("System.Home.IsPinned"), &mut pinned_key).is_ok();
@@ -1086,7 +1122,9 @@ pub fn quick_access() -> Option<Vec<(PathBuf, String)>> {
                     }
                 }
             }
-            let Ok(p) = it.GetDisplayName(SIGDN_FILESYSPATH) else { continue };
+            let Ok(p) = it.GetDisplayName(SIGDN_FILESYSPATH) else {
+                continue;
+            };
             let path = PathBuf::from(OsString::from_wide(p.as_wide()));
             CoTaskMemFree(Some(p.0 as _));
             let name = match it.GetDisplayName(SIGDN_NORMALDISPLAY) {
@@ -1188,12 +1226,7 @@ fn unpin_from_home_namespace(hwnd: HWND, target: &Path) -> bool {
                     break;
                 }
                 let mut label_buf = [0u16; 128];
-                let len = GetMenuStringW(
-                    menu,
-                    id,
-                    Some(&mut label_buf),
-                    MF_BYCOMMAND,
-                );
+                let len = GetMenuStringW(menu, id, Some(&mut label_buf), MF_BYCOMMAND);
                 if len > 0 {
                     let lbl = crate::platform::from_wide(&label_buf[..len as usize]).to_lowercase();
                     if lbl.contains("unpin") {
@@ -1291,7 +1324,9 @@ fn cached_shell_pidl(parsing: &str) -> Option<Vec<u8>> {
 fn resolve_shell_item(parsing: &str) -> std::result::Result<IShellItem, ()> {
     unsafe {
         if let Some(bytes) = cached_shell_pidl(parsing) {
-            if let Ok(it) = SHCreateItemFromIDList::<IShellItem>(bytes.as_ptr() as *const ITEMIDLIST) {
+            if let Ok(it) =
+                SHCreateItemFromIDList::<IShellItem>(bytes.as_ptr() as *const ITEMIDLIST)
+            {
                 return Ok(it);
             }
         }
@@ -1311,7 +1346,13 @@ pub fn is_this_pc_parsing(parsing: &str) -> bool {
     parsing.eq_ignore_ascii_case(THIS_PC_PARSING)
 }
 
-fn cache_shell_meta(parsing: &str, name: &str, parent: Option<String>, icon: i32, pidl: Option<Vec<u8>>) {
+fn cache_shell_meta(
+    parsing: &str,
+    name: &str,
+    parent: Option<String>,
+    icon: i32,
+    pidl: Option<Vec<u8>>,
+) {
     let mut c = shell_meta().lock().unwrap_or_else(|e| e.into_inner());
     if !name.is_empty() {
         c.names.insert(parsing.to_string(), name.to_string());
@@ -1402,7 +1443,11 @@ fn item_size_and_mtime(it: &IShellItem) -> (u64, u64) {
                 Ok(ft) => {
                     let v = (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64;
                     // MTP often reports 1899-12-30 (or 0) for folders/items without timestamps.
-                    if v < 94_354_848_000_000_000 { 0 } else { v }
+                    if v < 94_354_848_000_000_000 {
+                        0
+                    } else {
+                        v
+                    }
                 }
                 Err(_) => 0,
             }
@@ -1453,12 +1498,15 @@ fn entry_from_shell_item(
             }
         };
         cache_shell_meta(&parsing, &name, parent_parsing, icon, pidl_bytes);
-        let fs_attrs = if is_dir { FILE_ATTRIBUTE_DIRECTORY.0 } else { 0 }
-            | if attrs.0 & SFGAO_HIDDEN.0 != 0 {
-                windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN.0
-            } else {
-                0
-            };
+        let fs_attrs = if is_dir {
+            FILE_ATTRIBUTE_DIRECTORY.0
+        } else {
+            0
+        } | if attrs.0 & SFGAO_HIDDEN.0 != 0 {
+            windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN.0
+        } else {
+            0
+        };
         Some(crate::fs::Entry {
             name,
             path: PathBuf::from(parsing),
@@ -1704,8 +1752,8 @@ pub fn shell_new_folder(
             n += 1;
         }
         let r = (|| -> Result<()> {
-            let parent = resolve_shell_item(&parent_parsing)
-                .map_err(|_| windows::core::Error::empty())?;
+            let parent =
+                resolve_shell_item(&parent_parsing).map_err(|_| windows::core::Error::empty())?;
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
             fo.SetOwnerWindow(hwnd)?;
             fo.SetOperationFlags(FOF_NOCONFIRMMKDIR)?;
@@ -1737,8 +1785,8 @@ pub fn shell_rename(
         let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let hwnd = HWND(h as *mut _);
         let r = (|| -> Result<()> {
-            let it = resolve_shell_item(&item_parsing)
-                .map_err(|_| windows::core::Error::empty())?;
+            let it =
+                resolve_shell_item(&item_parsing).map_err(|_| windows::core::Error::empty())?;
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
             fo.SetOwnerWindow(hwnd)?;
             fo.SetOperationFlags(FOF_NOCONFIRMMKDIR)?;
@@ -1781,8 +1829,8 @@ pub fn shell_paste(hwnd: HWND, dest_parsing: String, cut_hint: bool, notifier: N
         let r = (|| -> Result<()> {
             let data = windows::Win32::System::Ole::OleGetClipboard()?;
             let is_cut = data_object_is_cut(&data).unwrap_or(cut_hint);
-            let dest = resolve_shell_item(&dest_parsing)
-                .map_err(|_| windows::core::Error::empty())?;
+            let dest =
+                resolve_shell_item(&dest_parsing).map_err(|_| windows::core::Error::empty())?;
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
             fo.SetOwnerWindow(hwnd)?;
             fo.SetOperationFlags(FOF_NOCONFIRMMKDIR)?;
@@ -1813,7 +1861,10 @@ mod tests {
         println!("Portable devices: {}", devs.len());
         for d in &devs {
             let p = d.path.to_string_lossy();
-            println!("  DEV: {} | type={} | icon={} | path={p}", d.name, d.type_name, d.icon);
+            println!(
+                "  DEV: {} | type={} | icon={} | path={p}",
+                d.name, d.type_name, d.icon
+            );
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let children = list_shell_folder(&p, &cancel).expect("list device");
             for c in &children {
@@ -1828,7 +1879,11 @@ mod tests {
                         if let Some(first_dir) = sub.iter().find(|e| e.is_dir) {
                             let fp = first_dir.path.to_string_lossy();
                             match list_shell_folder(&fp, &cancel) {
-                                Ok(deep) => println!("        DEEP '{}' OK: {} items", first_dir.name, deep.len()),
+                                Ok(deep) => println!(
+                                    "        DEEP '{}' OK: {} items",
+                                    first_dir.name,
+                                    deep.len()
+                                ),
                                 Err(e) => println!("        DEEP '{}' ERR: {e}", first_dir.name),
                             }
                         }
@@ -1837,6 +1892,9 @@ mod tests {
                 }
             }
         }
-        assert!(!devs.is_empty(), "Expected at least one connected portable device");
+        assert!(
+            !devs.is_empty(),
+            "Expected at least one connected portable device"
+        );
     }
 }

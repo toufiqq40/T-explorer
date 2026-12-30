@@ -5,13 +5,13 @@
 //! Win32 host lives in `window.rs`; a remote (web) host would feed the same inputs and stream the
 //! same scenes (docs/ARCHITECTURE.md).
 
-pub mod layout;
 mod input;
+pub mod layout;
 pub mod nav;
 mod paint;
+mod preview_pane;
 pub mod tab;
 pub mod textfield;
-mod preview_pane;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -49,12 +49,35 @@ pub enum Button {
 /// Input in DIPs relative to the client area.
 #[derive(Clone, Copy, Debug)]
 pub enum Input {
-    Move { x: f32, y: f32 },
-    Down { x: f32, y: f32, button: Button, double: bool, mods: Mods },
-    Up { x: f32, y: f32, button: Button, mods: Mods },
-    Wheel { x: f32, y: f32, delta: f32, horizontal: bool, mods: Mods },
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Down {
+        x: f32,
+        y: f32,
+        button: Button,
+        double: bool,
+        mods: Mods,
+    },
+    Up {
+        x: f32,
+        y: f32,
+        button: Button,
+        mods: Mods,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        delta: f32,
+        horizontal: bool,
+        mods: Mods,
+    },
     Leave,
-    Key { vk: u32, mods: Mods },
+    Key {
+        vk: u32,
+        mods: Mods,
+    },
     Char(char),
     /// The window lost focus or a modal loop took the mouse.
     CaptureLost,
@@ -327,23 +350,60 @@ pub enum Effect {
     Open(PathBuf),
     OpenWith(PathBuf),
     RunAsAdmin(PathBuf),
-    OpenApp { app: PathBuf, target: PathBuf },
-    OpenAppArgs { app: PathBuf, args: Vec<String> },
-    CompressZip { paths: Vec<PathBuf>, dest_zip: PathBuf },
-    CopyZipItems { zip: PathBuf, inners: Vec<String> },
-    ZipAddPaths { zip: PathBuf, prefix: String, srcs: Vec<PathBuf> },
-    ZipDelete { zip: PathBuf, targets: Vec<String> },
-    ZipRename { zip: PathBuf, old_inner: String, new_name: String, is_dir: bool },
-    ZipNewItem { zip: PathBuf, prefix: String, is_dir: bool },
-    ExtractZip { zip: PathBuf, dest: PathBuf },
-    OpenZipFile { zip: PathBuf, inner: String },
+    OpenApp {
+        app: PathBuf,
+        target: PathBuf,
+    },
+    OpenAppArgs {
+        app: PathBuf,
+        args: Vec<String>,
+    },
+    CompressZip {
+        paths: Vec<PathBuf>,
+        dest_zip: PathBuf,
+    },
+    CopyZipItems {
+        zip: PathBuf,
+        inners: Vec<String>,
+    },
+    ZipAddPaths {
+        zip: PathBuf,
+        prefix: String,
+        srcs: Vec<PathBuf>,
+    },
+    ZipDelete {
+        zip: PathBuf,
+        targets: Vec<String>,
+    },
+    ZipRename {
+        zip: PathBuf,
+        old_inner: String,
+        new_name: String,
+        is_dir: bool,
+    },
+    ZipNewItem {
+        zip: PathBuf,
+        prefix: String,
+        is_dir: bool,
+    },
+    ExtractZip {
+        zip: PathBuf,
+        dest: PathBuf,
+    },
+    OpenZipFile {
+        zip: PathBuf,
+        inner: String,
+    },
     Properties(Vec<PathBuf>),
     FileOp(Op),
     TrashMove(Vec<PathBuf>),
     TrashRestore(Vec<PathBuf>),
     TrashDelete(Vec<PathBuf>),
     TrashEmpty,
-    SetClipboard { paths: Vec<PathBuf>, cut: bool },
+    SetClipboard {
+        paths: Vec<PathBuf>,
+        cut: bool,
+    },
     Paste(PathBuf),
     ShellNewFolder(String),
     ShellRename {
@@ -357,7 +417,10 @@ pub enum Effect {
     },
     ShellPaste(String),
     Drag(Vec<PathBuf>),
-    Timer { id: usize, ms: u32 },
+    Timer {
+        id: usize,
+        ms: u32,
+    },
     KillTimer(usize),
     Title(String),
     /// Show, move or remove the native preview handler (path, handler CLSID, rect in DIPs).
@@ -370,7 +433,10 @@ pub enum Effect {
     SetClipboardClearOnReboot(bool),
     OpenTerminal(PathBuf),
     /// Pin or unpin folders in Windows' Quick access (shared with File Explorer).
-    Pin { paths: Vec<PathBuf>, pin: bool },
+    Pin {
+        paths: Vec<PathBuf>,
+        pin: bool,
+    },
     NewWindow(Option<PathBuf>),
     CloseWindow,
     Beep,
@@ -386,15 +452,42 @@ pub const TIMER_RENAME_CLICK: usize = 7;
 pub enum Drag {
     None,
     /// Mouse is down on an item; becomes a shell drag once it moves far enough.
-    Pending { x: f32, y: f32, pos: usize, select_on_up: bool },
-    Band { x0: f32, y0: f32, base: Vec<bool>, x1: f32, y1: f32 },
-    Column { col: usize, x: f32, w: f32 },
-    Splitter { x: f32, w: f32 },
-    PreviewSplitter { x: f32, w: f32 },
+    Pending {
+        x: f32,
+        y: f32,
+        pos: usize,
+        select_on_up: bool,
+    },
+    Band {
+        x0: f32,
+        y0: f32,
+        base: Vec<bool>,
+        x1: f32,
+        y1: f32,
+    },
+    Column {
+        col: usize,
+        x: f32,
+        w: f32,
+    },
+    Splitter {
+        x: f32,
+        w: f32,
+    },
+    PreviewSplitter {
+        x: f32,
+        w: f32,
+    },
     GallerySlider,
-    Thumb { y: f32, scroll: f32, nav: bool },
+    Thumb {
+        y: f32,
+        scroll: f32,
+        nav: bool,
+    },
     Button(Hit),
-    Text { field: Focus },
+    Text {
+        field: Focus,
+    },
 }
 
 pub struct App {

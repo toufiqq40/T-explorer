@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_NOSECONDS};
+use windows::Win32::Globalization::{
+    GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_NOSECONDS,
+};
 use windows::Win32::Storage::FileSystem::{
     GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
     FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
@@ -59,10 +61,7 @@ pub fn set_hidden_system(p: &Path) {
     if let Some(a) = file_attributes(p) {
         let a = a | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
         unsafe {
-            let _ = SetFileAttributesW(
-                PCWSTR(long_path(p).as_ptr()),
-                FILE_FLAGS_AND_ATTRIBUTES(a),
-            );
+            let _ = SetFileAttributesW(PCWSTR(long_path(p).as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(a));
         }
     }
 }
@@ -132,8 +131,21 @@ pub fn format_date(ft: u64) -> String {
         }
         let mut d = [0u16; 64];
         let mut t = [0u16; 64];
-        GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, Some(&local), PCWSTR::null(), Some(&mut d), PCWSTR::null());
-        GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&local), PCWSTR::null(), Some(&mut t));
+        GetDateFormatEx(
+            PCWSTR::null(),
+            DATE_SHORTDATE,
+            Some(&local),
+            PCWSTR::null(),
+            Some(&mut d),
+            PCWSTR::null(),
+        );
+        GetTimeFormatEx(
+            PCWSTR::null(),
+            TIME_NOSECONDS,
+            Some(&local),
+            PCWSTR::null(),
+            Some(&mut t),
+        );
         format!("{} {}", from_wide(&d), from_wide(&t))
     }
 }
@@ -142,7 +154,8 @@ pub fn format_date(ft: u64) -> String {
 pub fn format_bytes(size: u64) -> String {
     let mut buf = [0u16; 64];
     unsafe {
-        if StrFormatByteSizeEx(size, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, &mut buf).is_err() {
+        if StrFormatByteSizeEx(size, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, &mut buf).is_err()
+        {
             return format!("{size} bytes");
         }
     }
@@ -204,9 +217,7 @@ pub fn set_main_hwnd(h: windows::Win32::Foundation::HWND) {
 }
 
 pub fn main_hwnd() -> windows::Win32::Foundation::HWND {
-    windows::Win32::Foundation::HWND(
-        MAIN_HWND.load(std::sync::atomic::Ordering::Acquire) as *mut _,
-    )
+    windows::Win32::Foundation::HWND(MAIN_HWND.load(std::sync::atomic::Ordering::Acquire) as *mut _)
 }
 
 const CF_UNICODETEXT: u32 = 13;

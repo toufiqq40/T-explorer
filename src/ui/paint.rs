@@ -88,7 +88,15 @@ impl App {
     fn button_bg(&self, s: &mut Scene, r: Rect, h: Hit) {
         if self.hover == h {
             let pressed = matches!(self.drag, Drag::Button(p) if p == h);
-            s.round(r, HQ, if pressed { self.theme.pressed } else { self.theme.hover });
+            s.round(
+                r,
+                HQ,
+                if pressed {
+                    self.theme.pressed
+                } else {
+                    self.theme.hover
+                },
+            );
         }
     }
 
@@ -109,19 +117,36 @@ impl App {
         self.paint_commands(s, m, w);
         s.line(0.0, TOOLBAR_B - 0.5, w, TOOLBAR_B - 0.5, 1.0, th.divider);
         let body = Rect::new(0.0, TOOLBAR_B, w, (h - STATUS_H).max(TOOLBAR_B));
-        let nav_w = self.cfg.nav_width.clamp(NAV_MIN, (w * 0.6).max(NAV_MIN)).min(w);
+        let nav_w = self
+            .cfg
+            .nav_width
+            .clamp(NAV_MIN, (w * 0.6).max(NAV_MIN))
+            .min(w);
         self.paint_nav(s, m, Rect::new(0.0, body.t, nav_w, body.b));
         s.line(nav_w + 0.5, body.t, nav_w + 0.5, body.b, 1.0, th.divider);
-        self.hit(Rect::new(nav_w - 3.0, body.t, nav_w + 4.0, body.b), Hit::NavSplitter);
+        self.hit(
+            Rect::new(nav_w - 3.0, body.t, nav_w + 4.0, body.b),
+            Hit::NavSplitter,
+        );
         let files = Rect::new((nav_w + 1.0).min(w), body.t, w, body.b);
         if self.cfg.show_preview && files.w() > super::preview_pane::MIN_W + 40.0 {
             let pw = self
                 .cfg
                 .preview_width
-                .clamp(super::preview_pane::MIN_W, (files.w() - 240.0).max(super::preview_pane::MIN_W))
+                .clamp(
+                    super::preview_pane::MIN_W,
+                    (files.w() - 240.0).max(super::preview_pane::MIN_W),
+                )
                 .min(files.w());
-            self.paint_files(s, m, Rect::new(files.l, files.t, (files.r - pw).max(files.l), files.b));
-            self.paint_preview(s, Rect::new((files.r - pw).max(files.l), files.t, files.r, files.b));
+            self.paint_files(
+                s,
+                m,
+                Rect::new(files.l, files.t, (files.r - pw).max(files.l), files.b),
+            );
+            self.paint_preview(
+                s,
+                Rect::new((files.r - pw).max(files.l), files.t, files.r, files.b),
+            );
         } else {
             self.geo.preview = Rect::default();
             self.paint_files(s, m, files);
@@ -148,13 +173,24 @@ impl App {
         // Smooth fade-in veil during window open/restore (zero white flash, 144fps settle).
         if self.open_anim < 0.995 {
             let eased = 1.0 - (1.0 - self.open_anim.clamp(0.0, 1.0)).powi(3);
-            s.fill(Rect::new(0.0, 0.0, w, h), th.content.with_alpha((1.0 - eased) * 0.92));
+            s.fill(
+                Rect::new(0.0, 0.0, w, h),
+                th.content.with_alpha((1.0 - eased) * 0.92),
+            );
         }
         if let Some((text, x, y)) = self.tooltip.clone() {
             let tw = m.text_width(&text, Font::Small) + 16.0;
             let r = Rect::xywh(x.min(w - tw - 4.0), y, tw, 26.0);
             s.round(r.offset(0.0, 1.0), HQ, rgba(0, 0, 0, 0.12));
-            s.round(r, HQ, if th.dark { rgba(43, 43, 43, 1.0) } else { rgba(249, 249, 249, 1.0) });
+            s.round(
+                r,
+                HQ,
+                if th.dark {
+                    rgba(43, 43, 43, 1.0)
+                } else {
+                    rgba(249, 249, 249, 1.0)
+                },
+            );
             s.stroke(r, HQ, 1.0, th.divider);
             s.text(r, text, Font::Small, th.text, Align::Center);
         }
@@ -164,7 +200,11 @@ impl App {
 
     fn paint_tabs(&mut self, s: &mut Scene, m: &dyn Measure, w: f32) {
         let th = self.theme.clone();
-        let fg = if self.window_active { th.text } else { th.text_dim };
+        let fg = if self.window_active {
+            th.text
+        } else {
+            th.text_dim
+        };
         let n = self.tabs.len().max(1);
         let avail = (w - CAPTION_W * 3.0 - 8.0 - 40.0 - 40.0).max(TAB_MIN_W);
         let tw = (avail / n as f32).clamp(TAB_MIN_W, TAB_MAX_W);
@@ -180,9 +220,20 @@ impl App {
                 s.fill(Rect::new(r.l, r.b - 1.0, r.r, r.b + 1.0), th.toolbar);
             } else {
                 if self.hover == Hit::Tab(i) || self.hover == Hit::TabClose(i) {
-                    s.round(r.inset(2.0, 4.0).offset(0.0, -2.0), HQ, th.tab_inactive_hover);
+                    s.round(
+                        r.inset(2.0, 4.0).offset(0.0, -2.0),
+                        HQ,
+                        th.tab_inactive_hover,
+                    );
                 } else if i + 1 != self.active && i + 1 < n {
-                    s.line(r.r - 0.5, r.t + 10.0, r.r - 0.5, r.b - 10.0, 1.0, th.divider);
+                    s.line(
+                        r.r - 0.5,
+                        r.t + 10.0,
+                        r.r - 0.5,
+                        r.b - 10.0,
+                        1.0,
+                        th.divider,
+                    );
                 }
             }
             self.hit(r, Hit::Tab(i));
@@ -223,16 +274,33 @@ impl App {
 
     fn paint_caption(&mut self, s: &mut Scene, w: f32) {
         let th = &self.theme;
-        let fg = if self.window_active { th.text } else { th.text_dim };
+        let fg = if self.window_active {
+            th.text
+        } else {
+            th.text_dim
+        };
         // HTMINBUTTON = 8, HTMAXBUTTON = 9, HTCLOSE = 20
         let buttons = [
             (8u32, glyph::MIN, 3.0),
-            (9u32, if self.maximized { glyph::RESTORE } else { glyph::MAX }, 2.0),
+            (
+                9u32,
+                if self.maximized {
+                    glyph::RESTORE
+                } else {
+                    glyph::MAX
+                },
+                2.0,
+            ),
             (20u32, glyph::CLOSE, 1.0),
         ];
         let mut hits = Vec::new();
         for (code, g, slot) in buttons {
-            let r = Rect::new(w - CAPTION_W * slot, 0.0, w - CAPTION_W * (slot - 1.0), TAB_H);
+            let r = Rect::new(
+                w - CAPTION_W * slot,
+                0.0,
+                w - CAPTION_W * (slot - 1.0),
+                TAB_H,
+            );
             let hot = self.caption_hover == code;
             let pressed = hot && self.caption_pressed == code;
             let close = code == 20 && !th.high_contrast;
@@ -246,7 +314,11 @@ impl App {
                 };
                 s.fill(r, fill);
             }
-            let color = if hot && close { rgba(255, 255, 255, 1.0) } else { fg };
+            let color = if hot && close {
+                rgba(255, 255, 255, 1.0)
+            } else {
+                fg
+            };
             s.glyph(r, g, Font::Icon10, color);
             hits.push((r, Hit::Caption(code)));
         }
@@ -272,7 +344,12 @@ impl App {
                 self.button_bg(s, r, hit);
                 self.hit(r, hit);
             }
-            s.glyph(r, g, Font::Icon14, if enabled { th.text } else { th.text_disabled });
+            s.glyph(
+                r,
+                g,
+                Font::Icon14,
+                if enabled { th.text } else { th.text_disabled },
+            );
             x += 40.0;
         }
         let search_w = (w * 0.25).clamp(160.0, 340.0);
@@ -298,9 +375,18 @@ impl App {
         let focused = self.focus == Focus::Search;
         self.field_bg(s, search, focused);
         self.hit(search, Hit::Search);
-        let scope_label = if self.cfg.search_all_drives { "All" } else { "Folder" };
+        let scope_label = if self.cfg.search_all_drives {
+            "All"
+        } else {
+            "Folder"
+        };
         let scope_w = m.text_width(scope_label, Font::Small) + 14.0;
-        let scope_r = Rect::xywh(search.r - 32.0 - scope_w - 2.0, search.t + 5.0, scope_w, BUTTON - 10.0);
+        let scope_r = Rect::xywh(
+            search.r - 32.0 - scope_w - 2.0,
+            search.t + 5.0,
+            scope_w,
+            BUTTON - 10.0,
+        );
         let scope_bg = if self.cfg.search_all_drives {
             th.accent.with_alpha(0.22)
         } else if self.hover == Hit::SearchScope {
@@ -312,7 +398,11 @@ impl App {
         if self.cfg.search_all_drives {
             s.stroke(scope_r, 3.0, 1.0, th.accent.with_alpha(0.5));
         }
-        let scope_fg = if self.cfg.search_all_drives { th.accent } else { th.text_dim };
+        let scope_fg = if self.cfg.search_all_drives {
+            th.accent
+        } else {
+            th.text_dim
+        };
         s.text(scope_r, scope_label, Font::Small, scope_fg, Align::Center);
         self.hit(scope_r, Hit::SearchScope);
 
@@ -325,7 +415,9 @@ impl App {
             } else {
                 match (&self.tab().loc, base) {
                     (Location::ThisPc, _) => "Search This PC".to_string(),
-                    (Location::Shell(p), _) => format!("Search {}", crate::shell::shell_display_name(p)),
+                    (Location::Shell(p), _) => {
+                        format!("Search {}", crate::shell::shell_display_name(p))
+                    }
                     (Location::Gallery, _) => "Search Gallery".to_string(),
                     (_, Some(n)) => format!("Search {n}"),
                     _ => "Search".to_string(),
@@ -370,7 +462,8 @@ impl App {
         if let Location::Zip { path, prefix } = &self.tab().loc {
             let mut out = vec![(Location::ThisPc, "This PC".to_string())];
             if let Some(parent) = path.parent() {
-                let mut chain: Vec<std::path::PathBuf> = parent.ancestors().map(|p| p.to_path_buf()).collect();
+                let mut chain: Vec<std::path::PathBuf> =
+                    parent.ancestors().map(|p| p.to_path_buf()).collect();
                 chain.reverse();
                 for p in chain {
                     if !p.as_os_str().is_empty() {
@@ -414,7 +507,10 @@ impl App {
         let mut out = vec![(Location::ThisPc, String::new())];
         let path = match &self.tab().loc {
             Location::ThisPc => return vec![(Location::ThisPc, "This PC".to_string())],
-            Location::Gallery | Location::RecycleBin | Location::Zip { .. } | Location::Shell(_) => return out,
+            Location::Gallery
+            | Location::RecycleBin
+            | Location::Zip { .. }
+            | Location::Shell(_) => return out,
             Location::Folder(p) => p.clone(),
             Location::Search { root, .. } => root.clone(),
         };
@@ -463,7 +559,8 @@ impl App {
             if !is_unc {
                 out.push((Location::ThisPc, "This PC".to_string()));
             }
-            let mut chain: Vec<std::path::PathBuf> = path.ancestors().map(|p| p.to_path_buf()).collect();
+            let mut chain: Vec<std::path::PathBuf> =
+                path.ancestors().map(|p| p.to_path_buf()).collect();
             chain.reverse();
             for p in chain {
                 if p.as_os_str().is_empty() {
@@ -538,7 +635,10 @@ impl App {
         {
             first += 1;
         }
-        self.geo.crumb_hidden = crumbs[min_first..first].iter().map(|(l, _)| l.clone()).collect();
+        self.geo.crumb_hidden = crumbs[min_first..first]
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect();
         let mut x = start;
         if first > min_first {
             let r = Rect::xywh(x, y, 26.0, h);
@@ -569,7 +669,12 @@ impl App {
             );
             self.hit(cr, Hit::Crumb(i));
             x = cr.r;
-            if i < last || matches!(crumbs[i].0, Location::Folder(_) | Location::ThisPc | Location::Shell(_)) {
+            if i < last
+                || matches!(
+                    crumbs[i].0,
+                    Location::Folder(_) | Location::ThisPc | Location::Shell(_)
+                )
+            {
                 let chev = Rect::xywh(x, y, chev_w, h);
                 if chev.r <= addr.r - 4.0 {
                     self.button_bg(s, chev, Hit::CrumbChevron(i));
@@ -603,10 +708,22 @@ impl App {
         type CmdBtn<'a> = (Cmd, char, Option<&'a str>, bool, bool);
         let mut items: Vec<Option<CmdBtn<'_>>> = if in_trash {
             vec![
-                Some((Cmd::Restore, glyph::REFRESH, Some("Restore"), false, has_sel)),
+                Some((
+                    Cmd::Restore,
+                    glyph::REFRESH,
+                    Some("Restore"),
+                    false,
+                    has_sel,
+                )),
                 Some((Cmd::Delete, glyph::DELETE, Some("Delete"), false, has_sel)),
                 None,
-                Some((Cmd::EmptyTrash, glyph::DELETE, Some("Empty Recycle Bin"), false, !t.entries.is_empty())),
+                Some((
+                    Cmd::EmptyTrash,
+                    glyph::DELETE,
+                    Some("Empty Recycle Bin"),
+                    false,
+                    !t.entries.is_empty(),
+                )),
                 None,
                 Some((Cmd::Sort, glyph::SORT, Some("Sort"), true, true)),
                 Some((Cmd::View, glyph::VIEW, Some("View"), true, true)),
@@ -623,7 +740,13 @@ impl App {
                 Some((Cmd::Rename, glyph::RENAME, None, false, one)),
                 Some((Cmd::Delete, glyph::DELETE, None, false, has_sel)),
                 None,
-                Some((Cmd::ExtractAll, '\u{F012}', Some("Extract all"), false, true)),
+                Some((
+                    Cmd::ExtractAll,
+                    '\u{F012}',
+                    Some("Extract all"),
+                    false,
+                    true,
+                )),
                 None,
                 Some((Cmd::Sort, glyph::SORT, Some("Sort"), true, true)),
                 Some((Cmd::View, glyph::VIEW, Some("View"), true, true)),
@@ -634,8 +757,20 @@ impl App {
                 None,
                 Some((Cmd::Cut, glyph::CUT, None, false, can_modify_sel)),
                 Some((Cmd::Copy, glyph::COPY, None, false, can_copy_sel)),
-                Some((Cmd::Paste, glyph::PASTE, None, false, can_write_dir && crate::shell::clipboard_has_any_items())),
-                Some((Cmd::Rename, glyph::RENAME, None, false, one && can_modify_sel)),
+                Some((
+                    Cmd::Paste,
+                    glyph::PASTE,
+                    None,
+                    false,
+                    can_write_dir && crate::shell::clipboard_has_any_items(),
+                )),
+                Some((
+                    Cmd::Rename,
+                    glyph::RENAME,
+                    None,
+                    false,
+                    one && can_modify_sel,
+                )),
                 Some((Cmd::Delete, glyph::DELETE, None, false, can_modify_sel)),
                 None,
                 Some((Cmd::Sort, glyph::SORT, Some("Sort"), true, true)),
@@ -644,8 +779,20 @@ impl App {
         };
         if searching {
             items.push(None);
-            items.push(Some((Cmd::SearchOptions, glyph::SEARCH_OPTIONS, Some("Search options"), true, true)));
-            items.push(Some((Cmd::CloseSearch, glyph::CANCEL, Some("Close search"), false, true)));
+            items.push(Some((
+                Cmd::SearchOptions,
+                glyph::SEARCH_OPTIONS,
+                Some("Search options"),
+                true,
+                true,
+            )));
+            items.push(Some((
+                Cmd::CloseSearch,
+                glyph::CANCEL,
+                Some("Close search"),
+                false,
+                true,
+            )));
             items.push(None);
         }
         items.push(Some((Cmd::More, glyph::MORE, None, false, true)));
@@ -675,11 +822,31 @@ impl App {
                 self.hit(r, hit);
             }
             if let Some(l) = label {
-                let icon_color = if cmd == Cmd::New && enabled { th.accent } else { fg };
-                s.glyph(Rect::xywh(r.l + 10.0, r.t, 16.0, BUTTON), g, Font::Icon16, icon_color);
-                s.text(Rect::new(r.l + 34.0, r.t, r.r, r.b), l, Font::Ui, fg, Align::Left);
+                let icon_color = if cmd == Cmd::New && enabled {
+                    th.accent
+                } else {
+                    fg
+                };
+                s.glyph(
+                    Rect::xywh(r.l + 10.0, r.t, 16.0, BUTTON),
+                    g,
+                    Font::Icon16,
+                    icon_color,
+                );
+                s.text(
+                    Rect::new(r.l + 34.0, r.t, r.r, r.b),
+                    l,
+                    Font::Ui,
+                    fg,
+                    Align::Left,
+                );
                 if dropdown {
-                    s.glyph(Rect::xywh(r.r - 22.0, r.t, 16.0, BUTTON), glyph::CHEVRON_D, Font::Icon8, fg);
+                    s.glyph(
+                        Rect::xywh(r.r - 22.0, r.t, 16.0, BUTTON),
+                        glyph::CHEVRON_D,
+                        Font::Icon8,
+                        fg,
+                    );
                 }
             } else {
                 s.glyph(r, g, Font::Icon16, fg);
@@ -699,8 +866,19 @@ impl App {
                 s.round(pr, HQ, th.item_sel);
             }
             self.button_bg(s, pr, hit);
-            s.glyph(Rect::xywh(pr.l + 10.0, pr.t, 16.0, BUTTON), glyph::PREVIEW, Font::Icon16, th.text);
-            s.text(Rect::new(pr.l + 34.0, pr.t, pr.r, pr.b), label, Font::Ui, th.text, Align::Left);
+            s.glyph(
+                Rect::xywh(pr.l + 10.0, pr.t, 16.0, BUTTON),
+                glyph::PREVIEW,
+                Font::Icon16,
+                th.text,
+            );
+            s.text(
+                Rect::new(pr.l + 34.0, pr.t, pr.r, pr.b),
+                label,
+                Font::Ui,
+                th.text,
+                Align::Left,
+            );
             self.hit(pr, hit);
             self.geo.cmds.push((Cmd::Preview, pr));
             right_edge = pr.l - 4.0;
@@ -753,7 +931,12 @@ impl App {
         let rh = nav_row_h(self.cfg.compact);
         let gap = 12.0;
         let content: f32 = 8.0
-            + self.nav.rows.iter().map(|r| rh + if r.gap { gap } else { 0.0 }).sum::<f32>()
+            + self
+                .nav
+                .rows
+                .iter()
+                .map(|r| rh + if r.gap { gap } else { 0.0 })
+                .sum::<f32>()
             + 8.0;
         let max = (content - area.h()).max(0.0);
         self.nav.scroll = self.nav.scroll.clamp(0.0, max);
@@ -778,7 +961,15 @@ impl App {
             let dropping = matches!((&row.loc, &drop), (Location::Folder(p), Some(d)) if p == d);
             let hovered = self.hover == Hit::Nav(i) || self.hover == Hit::NavExpand(i);
             if selected || dropping {
-                s.round(r, HQ, if hovered { th.item_sel_hover } else { th.item_sel });
+                s.round(
+                    r,
+                    HQ,
+                    if hovered {
+                        th.item_sel_hover
+                    } else {
+                        th.item_sel
+                    },
+                );
             } else if hovered {
                 s.round(r, HQ, th.item_hover);
             }
@@ -789,7 +980,11 @@ impl App {
             let x = r.l + 4.0 + row.depth as f32 * 16.0;
             let chev = Rect::xywh(x, r.t, 16.0, rh);
             if row.expandable {
-                let g = if row.expanded { glyph::CHEVRON_D } else { glyph::CHEVRON_R };
+                let g = if row.expanded {
+                    glyph::CHEVRON_D
+                } else {
+                    glyph::CHEVRON_R
+                };
                 s.glyph(chev, g, Font::Icon8, th.text_dim);
                 let visible = chev.intersect(&area);
                 if !visible.is_empty() {
@@ -807,9 +1002,20 @@ impl App {
                 s.image(ir, key, 1.0);
             }
             let text_r = if row.pinned { r.r - 28.0 } else { r.r - 4.0 };
-            s.text(Rect::new(ir.r + 8.0, r.t, text_r, r.b), row.label.clone(), Font::Ui, fg, Align::Left);
+            s.text(
+                Rect::new(ir.r + 8.0, r.t, text_r, r.b),
+                row.label.clone(),
+                Font::Ui,
+                fg,
+                Align::Left,
+            );
             if row.pinned {
-                s.glyph(Rect::xywh(r.r - 26.0, r.t, 20.0, rh), glyph::PIN, Font::Icon10, th.text_dim);
+                s.glyph(
+                    Rect::xywh(r.r - 26.0, r.t, 20.0, rh),
+                    glyph::PIN,
+                    Font::Icon10,
+                    th.text_dim,
+                );
             }
         }
         s.unclip();
@@ -831,11 +1037,22 @@ impl App {
         let _ = m;
     }
 
-    fn paint_scrollbar(&self, s: &mut Scene, track: Rect, thumb: Rect, hot: bool, horizontal: bool) {
+    fn paint_scrollbar(
+        &self,
+        s: &mut Scene,
+        track: Rect,
+        thumb: Rect,
+        hot: bool,
+        horizontal: bool,
+    ) {
         let th = &self.theme;
         if hot {
             s.round(track, HQ, th.content.with_alpha(0.9));
-            let t = if horizontal { thumb.inset(0.0, 3.0) } else { thumb.inset(3.0, 0.0) };
+            let t = if horizontal {
+                thumb.inset(0.0, 3.0)
+            } else {
+                thumb.inset(3.0, 0.0)
+            };
             s.round(t, 3.0, th.scroll);
         } else {
             let t = if horizontal {
@@ -886,7 +1103,12 @@ impl App {
             };
             if let Some(msg) = msg {
                 s.text(
-                    Rect::new(items_area.l + 16.0, items_area.t + 12.0, items_area.r - 16.0, items_area.t + 40.0),
+                    Rect::new(
+                        items_area.l + 16.0,
+                        items_area.t + 12.0,
+                        items_area.r - 16.0,
+                        items_area.t + 40.0,
+                    ),
                     msg,
                     Font::Ui,
                     th.text_dim,
@@ -932,12 +1154,22 @@ impl App {
         if max > 0.0 {
             let horizontal = g.horizontal;
             let (track, thumb) = if horizontal {
-                let track = Rect::new(items_area.l + 2.0, items_area.b - SCROLL_W, items_area.r - 2.0, items_area.b);
+                let track = Rect::new(
+                    items_area.l + 2.0,
+                    items_area.b - SCROLL_W,
+                    items_area.r - 2.0,
+                    items_area.b,
+                );
                 let len = (g.viewport() / g.extent() * track.w()).max(24.0);
                 let x = track.l + (track.w() - len) * (scroll / max);
                 (track, Rect::new(x, track.t, x + len, track.b))
             } else {
-                let track = Rect::new(items_area.r - SCROLL_W, items_area.t + 2.0, items_area.r, items_area.b - 2.0);
+                let track = Rect::new(
+                    items_area.r - SCROLL_W,
+                    items_area.t + 2.0,
+                    items_area.r,
+                    items_area.b - 2.0,
+                );
                 let len = (g.viewport() / g.extent() * track.h()).max(24.0);
                 let y = track.t + (track.h() - len) * (scroll / max);
                 (track, Rect::new(track.l, y, track.r, y + len))
@@ -1023,7 +1255,13 @@ impl App {
                     area.r - GALLERY_TIMELINE_W,
                     hy + GALLERY_HEADER_H,
                 );
-                s.text(hr, sec.label.clone(), Font::UiSemibold, th.text, Align::Left);
+                s.text(
+                    hr,
+                    sec.label.clone(),
+                    Font::UiSemibold,
+                    th.text,
+                    Align::Left,
+                );
             }
 
             for tile in &sec.tiles {
@@ -1058,7 +1296,8 @@ impl App {
                     s.round(r, 4.0, placeholder);
                     if e.icon >= 0 {
                         let ic_sz = (r.h() * 0.28).clamp(24.0, 44.0);
-                        let ir = Rect::xywh(r.cx() - ic_sz / 2.0, r.cy() - ic_sz / 2.0, ic_sz, ic_sz);
+                        let ir =
+                            Rect::xywh(r.cx() - ic_sz / 2.0, r.cy() - ic_sz / 2.0, ic_sz, ic_sz);
                         s.image(ir, self.icon_key(e.icon, ic_sz), 0.72);
                     }
                 }
@@ -1069,7 +1308,16 @@ impl App {
                 }
                 // Windows blue selection border around selected Gallery pictures.
                 if selected {
-                    s.stroke(r, 4.0, 2.5, if th.dark { rgba(76, 194, 255, 1.0) } else { rgba(0, 120, 212, 1.0) });
+                    s.stroke(
+                        r,
+                        4.0,
+                        2.5,
+                        if th.dark {
+                            rgba(76, 194, 255, 1.0)
+                        } else {
+                            rgba(0, 120, 212, 1.0)
+                        },
+                    );
                 } else if hovered {
                     s.stroke(r, 4.0, 1.5, rgba(255, 255, 255, 0.45));
                 }
@@ -1098,7 +1346,12 @@ impl App {
         // Right-side Explorer-style Year Timeline scrubber (`2026`, `2025`, `2024`, ...).
         let max = gl.max_scroll();
         if !gl.years.is_empty() && area.h() > 140.0 {
-            let rail = Rect::new(area.r - GALLERY_TIMELINE_W + 2.0, area.t + 16.0, area.r - 4.0, area.b - 16.0);
+            let rail = Rect::new(
+                area.r - GALLERY_TIMELINE_W + 2.0,
+                area.t + 16.0,
+                area.r - 4.0,
+                area.b - 16.0,
+            );
             let mut active_year = gl.years[0].0;
             for &(yr, sy) in &gl.years {
                 if scroll + 20.0 >= sy {
@@ -1106,7 +1359,11 @@ impl App {
                 }
             }
             for &(yr, sy) in &gl.years {
-                let frac = if max > 0.0 { (sy / max).clamp(0.0, 1.0) } else { 0.0 };
+                let frac = if max > 0.0 {
+                    (sy / max).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let yy = rail.t + frac * (rail.h() - 20.0);
                 let yr_rect = Rect::xywh(rail.l, yy, rail.w(), 18.0);
                 let is_active = yr == active_year;
@@ -1117,7 +1374,11 @@ impl App {
                 s.text(
                     yr_rect,
                     yr.to_string(),
-                    if is_active { Font::UiSemibold } else { Font::Small },
+                    if is_active {
+                        Font::UiSemibold
+                    } else {
+                        Font::Small
+                    },
                     if is_active { th.text } else { th.text_dim },
                     Align::Center,
                 );
@@ -1149,17 +1410,24 @@ impl App {
         let a = self.settings_alpha.clamp(0.0, 1.0);
         let th = self.theme.clone();
         let full = Rect::new(0.0, 0.0, w, h);
-        s.fill(full, rgba(0, 0, 0, if th.dark { 0.62 * a } else { 0.30 * a }));
+        s.fill(
+            full,
+            rgba(0, 0, 0, if th.dark { 0.62 * a } else { 0.30 * a }),
+        );
         if self.settings_open {
             self.hit(full, Hit::SettingsBackdrop);
         }
 
-            let cw = 540.0f32.min((w - 40.0).max(240.0));
+        let cw = 540.0f32.min((w - 40.0).max(240.0));
         let ch = 602.0f32.min((h - 32.0).max(240.0));
         let lift = (1.0 - a) * 14.0;
         let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5 + lift, cw, ch);
         self.geo.settings_card = card;
-        let card_bg = if th.dark { rgba(14, 14, 14, a) } else { rgba(250, 250, 250, a) };
+        let card_bg = if th.dark {
+            rgba(14, 14, 14, a)
+        } else {
+            rgba(250, 250, 250, a)
+        };
         s.round(card.offset(0.0, 8.0), 10.0, rgba(0, 0, 0, 0.34 * a));
         s.round(card, 10.0, card_bg);
         s.stroke(card, 10.0, 1.0, th.divider.with_alpha(1.8 * a));
@@ -1169,24 +1437,49 @@ impl App {
 
         // Header.
         let hdr = Rect::new(card.l + 24.0, card.t + 16.0, card.r - 56.0, card.t + 46.0);
-        s.text(hdr, "Settings", Font::UiSemibold, th.text.with_alpha(a), Align::Left);
+        s.text(
+            hdr,
+            "Settings",
+            Font::UiSemibold,
+            th.text.with_alpha(a),
+            Align::Left,
+        );
         let close = Rect::xywh(card.r - 44.0, card.t + 16.0, 30.0, 30.0);
         if self.settings_open {
             self.button_bg(s, close, Hit::SettingsClose);
             self.hit(close, Hit::SettingsClose);
         }
         s.glyph(close, glyph::CANCEL, Font::Icon10, th.text.with_alpha(a));
-        s.line(card.l, card.t + 56.0, card.r, card.t + 56.0, 1.0, th.divider.with_alpha(a));
+        s.line(
+            card.l,
+            card.t + 56.0,
+            card.r,
+            card.t + 56.0,
+            1.0,
+            th.divider.with_alpha(a),
+        );
 
-        let row_bg = if th.dark { rgba(255, 255, 255, 0.05 * a) } else { rgba(0, 0, 0, 0.03 * a) };
+        let row_bg = if th.dark {
+            rgba(255, 255, 255, 0.05 * a)
+        } else {
+            rgba(0, 0, 0, 0.03 * a)
+        };
         let draw_toggle = |s: &mut Scene, r: Rect, on: bool| {
             if on {
                 s.round(r, 11.0, th.accent.with_alpha(a));
-                s.round(Rect::xywh(r.r - 18.0, r.t + 4.0, 14.0, 14.0), 7.0, rgba(255, 255, 255, a));
+                s.round(
+                    Rect::xywh(r.r - 18.0, r.t + 4.0, 14.0, 14.0),
+                    7.0,
+                    rgba(255, 255, 255, a),
+                );
             } else {
                 s.round(r, 11.0, rgba(128, 128, 128, 0.25 * a));
                 s.stroke(r, 11.0, 1.0, th.text_dim.with_alpha(a));
-                s.round(Rect::xywh(r.l + 4.0, r.t + 4.0, 14.0, 14.0), 7.0, th.text_dim.with_alpha(a));
+                s.round(
+                    Rect::xywh(r.l + 4.0, r.t + 4.0, 14.0, 14.0),
+                    7.0,
+                    th.text_dim.with_alpha(a),
+                );
             }
         };
 
@@ -1215,8 +1508,18 @@ impl App {
         } else {
             th.text_dim.with_alpha(a)
         };
-        s.text(Rect::new(row.l + 14.0, row.t + 30.0, row.r - 76.0, row.t + 50.0), sub, Font::Small, sub_fg, Align::Left);
-        draw_toggle(s, Rect::xywh(row.r - 58.0, row.cy() - 11.0, 44.0, 22.0), self.default_explorer);
+        s.text(
+            Rect::new(row.l + 14.0, row.t + 30.0, row.r - 76.0, row.t + 50.0),
+            sub,
+            Font::Small,
+            sub_fg,
+            Align::Left,
+        );
+        draw_toggle(
+            s,
+            Rect::xywh(row.r - 58.0, row.cy() - 11.0, 44.0, 22.0),
+            self.default_explorer,
+        );
         if self.settings_open {
             self.hit(row, Hit::SettingsDefaultToggle);
         }
@@ -1233,7 +1536,11 @@ impl App {
             th.text.with_alpha(a),
             Align::Left,
         );
-        draw_toggle(s, Rect::xywh(ar.r - 58.0, ar.cy() - 11.0, 44.0, 22.0), self.autostart);
+        draw_toggle(
+            s,
+            Rect::xywh(ar.r - 58.0, ar.cy() - 11.0, 44.0, 22.0),
+            self.autostart,
+        );
         if self.settings_open {
             self.hit(ar, Hit::SettingsAutostartToggle);
         }
@@ -1257,7 +1564,11 @@ impl App {
             th.text_dim.with_alpha(a),
             Align::Left,
         );
-        draw_toggle(s, Rect::xywh(fr.r - 58.0, fr.cy() - 11.0, 44.0, 22.0), self.cfg.folders_on_top);
+        draw_toggle(
+            s,
+            Rect::xywh(fr.r - 58.0, fr.cy() - 11.0, 44.0, 22.0),
+            self.cfg.folders_on_top,
+        );
         if self.settings_open {
             self.hit(fr, Hit::SettingsFoldersTopToggle);
         }
@@ -1300,7 +1611,13 @@ impl App {
         let plus_r = Rect::xywh(sc_row.r - 44.0, sc_row.cy() - 13.0, 32.0, 26.0);
         s.round(minus_r, 4.0, row_bg);
         s.stroke(minus_r, 4.0, 1.0, th.divider.with_alpha(a));
-        s.text(minus_r, "-", Font::UiSemibold, th.text.with_alpha(a), Align::Center);
+        s.text(
+            minus_r,
+            "-",
+            Font::UiSemibold,
+            th.text.with_alpha(a),
+            Align::Center,
+        );
         s.text(
             pct_r,
             format!("{:.0}%", self.cfg.ui_scale * 100.0),
@@ -1310,7 +1627,13 @@ impl App {
         );
         s.round(plus_r, 4.0, row_bg);
         s.stroke(plus_r, 4.0, 1.0, th.divider.with_alpha(a));
-        s.text(plus_r, "+", Font::UiSemibold, th.text.with_alpha(a), Align::Center);
+        s.text(
+            plus_r,
+            "+",
+            Font::UiSemibold,
+            th.text.with_alpha(a),
+            Align::Center,
+        );
         if self.settings_open {
             self.hit(minus_r, Hit::SettingsScaleDown);
             self.hit(plus_r, Hit::SettingsScaleUp);
@@ -1383,7 +1706,15 @@ impl App {
         for (pref, lbl) in themes {
             let r = Rect::xywh(tx, y, pill_w, 30.0);
             let active = self.cfg.theme == pref;
-            s.round(r, 5.0, if active { th.accent.with_alpha(a) } else { row_bg });
+            s.round(
+                r,
+                5.0,
+                if active {
+                    th.accent.with_alpha(a)
+                } else {
+                    row_bg
+                },
+            );
             if !active {
                 s.stroke(r, 5.0, 1.0, th.divider.with_alpha(a));
             }
@@ -1391,7 +1722,11 @@ impl App {
                 r,
                 lbl,
                 Font::Small,
-                if active { rgba(255, 255, 255, a) } else { th.text.with_alpha(a) },
+                if active {
+                    rgba(255, 255, 255, a)
+                } else {
+                    th.text.with_alpha(a)
+                },
                 Align::Center,
             );
             if self.settings_open {
@@ -1411,18 +1746,34 @@ impl App {
         let cw_chip = (cw - 40.0 - 24.0) / 4.0;
         for (hit, lbl, on) in checks {
             let r = Rect::xywh(cx, y, cw_chip, 30.0);
-            s.round(r, 5.0, if on { th.item_sel.with_alpha(a) } else { row_bg });
+            s.round(
+                r,
+                5.0,
+                if on {
+                    th.item_sel.with_alpha(a)
+                } else {
+                    row_bg
+                },
+            );
             s.stroke(
                 r,
                 5.0,
                 1.0,
-                if on { th.accent.with_alpha(0.7 * a) } else { th.divider.with_alpha(a) },
+                if on {
+                    th.accent.with_alpha(0.7 * a)
+                } else {
+                    th.divider.with_alpha(a)
+                },
             );
             s.text(
                 r,
                 lbl,
                 Font::Small,
-                if on { th.item_sel_text.with_alpha(a) } else { th.text_dim.with_alpha(a) },
+                if on {
+                    th.item_sel_text.with_alpha(a)
+                } else {
+                    th.text_dim.with_alpha(a)
+                },
                 Align::Center,
             );
             if self.settings_open {
@@ -1445,13 +1796,30 @@ impl App {
         // Subtle spring zoom-in when opening the image lightbox.
         let eased = 1.0 - (1.0 - a).powi(3);
         let zoom_pad = (1.0 - eased) * 28.0;
-        let img_area = Rect::new(56.0 + zoom_pad, 48.0 + zoom_pad * 0.7, w - 56.0 - zoom_pad, h - 72.0 - zoom_pad * 0.7);
+        let img_area = Rect::new(
+            56.0 + zoom_pad,
+            48.0 + zoom_pad * 0.7,
+            w - 56.0 - zoom_pad,
+            h - 72.0 - zoom_pad * 0.7,
+        );
         if let Some(key) = self.lightbox.image {
             s.image(img_area, key, a);
         } else if self.lightbox.loading {
-            s.text(img_area, "Loading image...", Font::Ui, rgba(255, 255, 255, 0.7 * a), Align::Center);
+            s.text(
+                img_area,
+                "Loading image...",
+                Font::Ui,
+                rgba(255, 255, 255, 0.7 * a),
+                Align::Center,
+            );
         } else {
-            s.text(img_area, "Unable to decode image.", Font::Ui, rgba(255, 255, 255, 0.7 * a), Align::Center);
+            s.text(
+                img_area,
+                "Unable to decode image.",
+                Font::Ui,
+                rgba(255, 255, 255, 0.7 * a),
+                Align::Center,
+            );
         }
 
         // Top-right close button.
@@ -1460,16 +1828,57 @@ impl App {
             self.button_bg(s, close, Hit::LightboxClose);
             self.hit(close, Hit::LightboxClose);
         }
-        s.glyph(close, glyph::CANCEL, Font::Icon12, rgba(255, 255, 255, 0.9 * a));
+        s.glyph(
+            close,
+            glyph::CANCEL,
+            Font::Icon12,
+            rgba(255, 255, 255, 0.9 * a),
+        );
 
         // Left / Right navigation arrows if multiple images exist.
         if self.lightbox.total_images > 1 {
             let prev = Rect::xywh(12.0, h * 0.5 - 24.0, 36.0, 48.0);
             let next = Rect::xywh(w - 48.0, h * 0.5 - 24.0, 36.0, 48.0);
-            s.round(prev, 6.0, rgba(255, 255, 255, (if self.hover == Hit::LightboxPrev { 0.16 } else { 0.06 }) * a));
-            s.round(next, 6.0, rgba(255, 255, 255, (if self.hover == Hit::LightboxNext { 0.16 } else { 0.06 }) * a));
-            s.glyph(prev, '\u{E76B}', Font::Icon16, rgba(255, 255, 255, 0.92 * a));
-            s.glyph(next, '\u{E76C}', Font::Icon16, rgba(255, 255, 255, 0.92 * a));
+            s.round(
+                prev,
+                6.0,
+                rgba(
+                    255,
+                    255,
+                    255,
+                    (if self.hover == Hit::LightboxPrev {
+                        0.16
+                    } else {
+                        0.06
+                    }) * a,
+                ),
+            );
+            s.round(
+                next,
+                6.0,
+                rgba(
+                    255,
+                    255,
+                    255,
+                    (if self.hover == Hit::LightboxNext {
+                        0.16
+                    } else {
+                        0.06
+                    }) * a,
+                ),
+            );
+            s.glyph(
+                prev,
+                '\u{E76B}',
+                Font::Icon16,
+                rgba(255, 255, 255, 0.92 * a),
+            );
+            s.glyph(
+                next,
+                '\u{E76C}',
+                Font::Icon16,
+                rgba(255, 255, 255, 0.92 * a),
+            );
             if self.lightbox.open {
                 self.hit(prev, Hit::LightboxPrev);
                 self.hit(next, Hit::LightboxNext);
@@ -1482,15 +1891,27 @@ impl App {
             info.push_str(&format!("   ·   {iw}×{ih}"));
         }
         if self.lightbox.size > 0 {
-            info.push_str(&format!("   ·   {}", crate::everything_ipc::format_size(self.lightbox.size)));
+            info.push_str(&format!(
+                "   ·   {}",
+                crate::everything_ipc::format_size(self.lightbox.size)
+            ));
         }
         if self.lightbox.total_images > 1 {
-            info.push_str(&format!("   ·   {} / {}", self.lightbox.pos_in_images, self.lightbox.total_images));
+            info.push_str(&format!(
+                "   ·   {} / {}",
+                self.lightbox.pos_in_images, self.lightbox.total_images
+            ));
         }
         let bar = Rect::new(24.0, h - 54.0, w - 24.0, h - 18.0);
         s.round(bar, 8.0, rgba(16, 16, 16, 0.78 * a));
         s.stroke(bar, 8.0, 1.0, rgba(255, 255, 255, 0.12 * a));
-        s.text(bar.inset(14.0, 0.0), info, Font::Ui, rgba(255, 255, 255, 0.95 * a), Align::Center);
+        s.text(
+            bar.inset(14.0, 0.0),
+            info,
+            Font::Ui,
+            rgba(255, 255, 255, 0.95 * a),
+            Align::Center,
+        );
     }
 
     // ---- Modern Windows 11-style themed right-click context menu ------------------------------
@@ -1543,9 +1964,22 @@ impl App {
         } else {
             rgba(250, 250, 250, 0.99)
         };
-        s.round(card.offset(0.0, 6.0), 9.0, rgba(0, 0, 0, if th.dark { 0.55 } else { 0.20 }));
+        s.round(
+            card.offset(0.0, 6.0),
+            9.0,
+            rgba(0, 0, 0, if th.dark { 0.55 } else { 0.20 }),
+        );
         s.round(card, 9.0, bg);
-        s.stroke(card, 9.0, 1.0, if th.dark { rgba(255, 255, 255, 0.14) } else { rgba(0, 0, 0, 0.12) });
+        s.stroke(
+            card,
+            9.0,
+            1.0,
+            if th.dark {
+                rgba(255, 255, 255, 0.14)
+            } else {
+                rgba(0, 0, 0, 0.12)
+            },
+        );
         self.hit(card, Hit::None);
 
         let mut cy = card.t + pad_y;
@@ -1555,7 +1989,12 @@ impl App {
             let n = menu.quick_bar.len() as f32;
             let slot_w = (mw - 12.0) / n;
             for (i, &(id, g, _tip, enabled)) in menu.quick_bar.iter().enumerate() {
-                let br = Rect::xywh(card.l + 6.0 + i as f32 * slot_w, cy + 2.0, slot_w - 2.0, 36.0);
+                let br = Rect::xywh(
+                    card.l + 6.0 + i as f32 * slot_w,
+                    cy + 2.0,
+                    slot_w - 2.0,
+                    36.0,
+                );
                 let hit = Hit::CtxQuick(id);
                 if enabled && self.hover == hit {
                     s.round(br, 6.0, th.item_hover);
@@ -1573,7 +2012,14 @@ impl App {
                 }
             }
             cy += 40.0;
-            s.line(card.l + 10.0, cy + 2.0, card.r - 10.0, cy + 2.0, 1.0, th.divider);
+            s.line(
+                card.l + 10.0,
+                cy + 2.0,
+                card.r - 10.0,
+                cy + 2.0,
+                1.0,
+                th.divider,
+            );
             cy += 6.0;
         }
 
@@ -1610,9 +2056,18 @@ impl App {
                 th.text
             };
             if let Some(icon_key) = it.icon {
-                s.image(Rect::xywh(rr.l + 9.0, rr.t + (row_h - 16.0) * 0.5, 16.0, 16.0), icon_key, if it.enabled { 1.0 } else { 0.45 });
+                s.image(
+                    Rect::xywh(rr.l + 9.0, rr.t + (row_h - 16.0) * 0.5, 16.0, 16.0),
+                    icon_key,
+                    if it.enabled { 1.0 } else { 0.45 },
+                );
             } else {
-                s.glyph(Rect::xywh(rr.l + 8.0, rr.t, 20.0, row_h), it.glyph, Font::Icon14, fg);
+                s.glyph(
+                    Rect::xywh(rr.l + 8.0, rr.t, 20.0, row_h),
+                    it.glyph,
+                    Font::Icon14,
+                    fg,
+                );
             }
             s.text(
                 Rect::new(rr.l + 34.0, rr.t, rr.r - 24.0, rr.b),
@@ -1683,9 +2138,22 @@ impl App {
                     if let Some(cm) = self.ctx_menu.as_mut() {
                         cm.sub_rect = scard;
                     }
-                    s.round(scard.offset(0.0, 6.0), 9.0, rgba(0, 0, 0, if th.dark { 0.55 } else { 0.20 }));
+                    s.round(
+                        scard.offset(0.0, 6.0),
+                        9.0,
+                        rgba(0, 0, 0, if th.dark { 0.55 } else { 0.20 }),
+                    );
                     s.round(scard, 9.0, bg);
-                    s.stroke(scard, 9.0, 1.0, if th.dark { rgba(255, 255, 255, 0.14) } else { rgba(0, 0, 0, 0.12) });
+                    s.stroke(
+                        scard,
+                        9.0,
+                        1.0,
+                        if th.dark {
+                            rgba(255, 255, 255, 0.14)
+                        } else {
+                            rgba(0, 0, 0, 0.12)
+                        },
+                    );
                     self.hit(scard, Hit::None);
 
                     let mut scy = scard.t + pad_y;
@@ -1706,7 +2174,15 @@ impl App {
                         let hit = Hit::CtxSubItem(j);
                         let hot = sit.enabled && (self.hover == hit || menu.sub_hover == Some(j));
                         if hot {
-                            s.round(rr, 5.0, if sit.danger { rgba(220, 60, 50, 0.22) } else { th.item_hover });
+                            s.round(
+                                rr,
+                                5.0,
+                                if sit.danger {
+                                    rgba(220, 60, 50, 0.22)
+                                } else {
+                                    th.item_hover
+                                },
+                            );
                         }
                         let fg = if !sit.enabled {
                             th.text_disabled
@@ -1716,9 +2192,18 @@ impl App {
                             th.text
                         };
                         if let Some(icon_key) = sit.icon {
-                            s.image(Rect::xywh(rr.l + 9.0, rr.t + (row_h - 16.0) * 0.5, 16.0, 16.0), icon_key, if sit.enabled { 1.0 } else { 0.45 });
+                            s.image(
+                                Rect::xywh(rr.l + 9.0, rr.t + (row_h - 16.0) * 0.5, 16.0, 16.0),
+                                icon_key,
+                                if sit.enabled { 1.0 } else { 0.45 },
+                            );
                         } else {
-                            s.glyph(Rect::xywh(rr.l + 8.0, rr.t, 20.0, row_h), sit.glyph, Font::Icon14, fg);
+                            s.glyph(
+                                Rect::xywh(rr.l + 8.0, rr.t, 20.0, row_h),
+                                sit.glyph,
+                                Font::Icon14,
+                                fg,
+                            );
                         }
                         s.text(
                             Rect::new(rr.l + 34.0, rr.t, rr.r - 10.0, rr.b),
@@ -1776,7 +2261,12 @@ impl App {
         s.stroke(card, 10.0, 1.0, th.divider.with_alpha(2.0));
 
         // Header with warning icon.
-        s.glyph(Rect::xywh(card.l + 20.0, card.t + 18.0, 24.0, 24.0), '\u{E7BA}', Font::Icon16, rgba(245, 190, 65, 1.0));
+        s.glyph(
+            Rect::xywh(card.l + 20.0, card.t + 18.0, 24.0, 24.0),
+            '\u{E7BA}',
+            Font::Icon16,
+            rgba(245, 190, 65, 1.0),
+        );
         s.text(
             Rect::new(card.l + 52.0, card.t + 16.0, card.r - 20.0, card.t + 44.0),
             "Rename",
@@ -1796,8 +2286,22 @@ impl App {
 
         let no_r = Rect::xywh(card.r - 110.0, card.b - 48.0, 88.0, 32.0);
         let yes_r = Rect::xywh(no_r.l - 98.0, card.b - 48.0, 88.0, 32.0);
-        s.round(yes_r, 5.0, if self.hover == Hit::ExtWarnYes { th.accent } else { th.accent.with_alpha(0.86) });
-        s.text(yes_r, "Yes", Font::Ui, rgba(255, 255, 255, 1.0), Align::Center);
+        s.round(
+            yes_r,
+            5.0,
+            if self.hover == Hit::ExtWarnYes {
+                th.accent
+            } else {
+                th.accent.with_alpha(0.86)
+            },
+        );
+        s.text(
+            yes_r,
+            "Yes",
+            Font::Ui,
+            rgba(255, 255, 255, 1.0),
+            Align::Center,
+        );
         self.hit(yes_r, Hit::ExtWarnYes);
 
         let no_bg = if self.hover == Hit::ExtWarnNo {
@@ -1832,7 +2336,10 @@ impl App {
             let total_b: u64 = jobs_snap.iter().map(|j| j.total_bytes).sum();
             let done_b: u64 = jobs_snap.iter().map(|j| j.done_bytes).sum();
             let pct_txt = if total_b > 0 {
-                format!("{:.0}%", (done_b as f32 / total_b as f32 * 100.0).clamp(0.0, 100.0))
+                format!(
+                    "{:.0}%",
+                    (done_b as f32 / total_b as f32 * 100.0).clamp(0.0, 100.0)
+                )
             } else {
                 "Working".into()
             };
@@ -1853,19 +2360,36 @@ impl App {
                 th.text,
                 Align::Left,
             );
-            s.glyph(Rect::xywh(pill.r - 28.0, pill.t, 24.0, 34.0), '\u{E70E}', Font::Icon10, th.text_dim);
+            s.glyph(
+                Rect::xywh(pill.r - 28.0, pill.t, 24.0, 34.0),
+                '\u{E70E}',
+                Font::Icon10,
+                th.text_dim,
+            );
             self.hit(pill, Hit::JobsRestore);
             return;
         }
 
         let card_w = 480.0f32.min((w - 32.0).max(240.0));
-        let conf_h = if self.active_conflict.is_some() { 164.0 } else { 0.0 };
+        let conf_h = if self.active_conflict.is_some() {
+            164.0
+        } else {
+            0.0
+        };
         let header_h = if !jobs_snap.is_empty() { 44.0 } else { 0.0 };
         let row_h = 84.0;
         let max_rows = jobs_snap.len().min(5);
         let body_h = max_rows as f32 * row_h;
-        let container_h = if !jobs_snap.is_empty() { header_h + body_h + 10.0 } else { 0.0 };
-        let gap = if conf_h > 0.0 && container_h > 0.0 { 12.0 } else { 0.0 };
+        let container_h = if !jobs_snap.is_empty() {
+            header_h + body_h + 10.0
+        } else {
+            0.0
+        };
+        let gap = if conf_h > 0.0 && container_h > 0.0 {
+            12.0
+        } else {
+            0.0
+        };
         let total_h = conf_h + gap + container_h;
 
         if self.active_conflict.is_some() {
@@ -1937,7 +2461,11 @@ impl App {
                 let hit = Hit::ConflictChoice(conf.id, choice);
                 let primary = idx == 0;
                 let fill = if primary {
-                    if self.hover == hit { th.accent } else { th.accent.with_alpha(0.86) }
+                    if self.hover == hit {
+                        th.accent
+                    } else {
+                        th.accent.with_alpha(0.86)
+                    }
                 } else if self.hover == hit {
                     th.item_hover
                 } else {
@@ -1951,7 +2479,11 @@ impl App {
                     br,
                     lbl,
                     Font::Small,
-                    if primary { rgba(255, 255, 255, 1.0) } else { th.text },
+                    if primary {
+                        rgba(255, 255, 255, 1.0)
+                    } else {
+                        th.text
+                    },
                     Align::Center,
                 );
                 self.hit(br, hit);
@@ -1976,7 +2508,12 @@ impl App {
             format!("{} operations in progress", jobs_snap.len())
         };
         s.text(
-            Rect::new(card.l + 18.0, card.t + 6.0, card.r - 146.0, card.t + header_h),
+            Rect::new(
+                card.l + 18.0,
+                card.t + 6.0,
+                card.r - 146.0,
+                card.t + header_h,
+            ),
             hdr_title,
             Font::UiSemibold,
             th.text,
@@ -1998,10 +2535,23 @@ impl App {
         };
         s.round(cancel_all_r, 5.0, ca_bg);
         s.stroke(cancel_all_r, 5.0, 1.0, th.divider);
-        s.text(cancel_all_r, "Cancel all", Font::Small, th.text, Align::Center);
+        s.text(
+            cancel_all_r,
+            "Cancel all",
+            Font::Small,
+            th.text,
+            Align::Center,
+        );
         self.hit(cancel_all_r, Hit::JobsCancelAll);
 
-        s.line(card.l + 14.0, card.t + header_h, card.r - 14.0, card.t + header_h, 1.0, th.divider);
+        s.line(
+            card.l + 14.0,
+            card.t + header_h,
+            card.r - 14.0,
+            card.t + header_h,
+            1.0,
+            th.divider,
+        );
 
         let mut ry = card.t + header_h + 4.0;
         for (idx, job) in jobs_snap.iter().take(max_rows).enumerate() {
@@ -2055,7 +2605,11 @@ impl App {
                 th.accent
             };
             if frac > 0.01 {
-                s.round(Rect::xywh(bar.l, bar.t, (bar.w() * frac).max(7.0), bar.h()), 3.5, fill_col);
+                s.round(
+                    Rect::xywh(bar.l, bar.t, (bar.w() * frac).max(7.0), bar.h()),
+                    3.5,
+                    fill_col,
+                );
             }
 
             let eta_text = if job.paused {
@@ -2148,8 +2702,19 @@ impl App {
                 s.fill(cr, th.hover);
             }
             // Always-visible separators show where columns can be resized.
-            s.line(cr.r - 0.5, r.t + 8.0, cr.r - 0.5, r.b - 8.0, 1.0, th.divider);
-            let align = if col.right_aligned() { Align::Right } else { Align::Left };
+            s.line(
+                cr.r - 0.5,
+                r.t + 8.0,
+                cr.r - 0.5,
+                r.b - 8.0,
+                1.0,
+                th.divider,
+            );
+            let align = if col.right_aligned() {
+                Align::Right
+            } else {
+                Align::Left
+            };
             let label_r = if col.right_aligned() {
                 Rect::new(cr.l + 8.0, cr.t, cr.r - 10.0, cr.b)
             } else {
@@ -2157,11 +2722,23 @@ impl App {
             };
             s.text(label_r, col.title(), Font::Ui, th.text_dim, align);
             if view.sort == *col {
-                let g = if view.asc { glyph::CHEVRON_U } else { glyph::CHEVRON_D };
-                s.glyph(Rect::xywh(cr.cx() - 6.0, r.t + 2.0, 12.0, 10.0), g, Font::Icon8, th.text_dim);
+                let g = if view.asc {
+                    glyph::CHEVRON_U
+                } else {
+                    glyph::CHEVRON_D
+                };
+                s.glyph(
+                    Rect::xywh(cr.cx() - 6.0, r.t + 2.0, 12.0, 10.0),
+                    g,
+                    Font::Icon8,
+                    th.text_dim,
+                );
             }
             self.hits.push((cr, Hit::Header(i)));
-            self.hits.push((Rect::new(cr.r - 4.0, r.t, cr.r + 4.0, r.b), Hit::HeaderEdge(i)));
+            self.hits.push((
+                Rect::new(cr.r - 4.0, r.t, cr.r + 4.0, r.b),
+                Hit::HeaderEdge(i),
+            ));
             x += w;
         }
         s.unclip();
@@ -2191,16 +2768,32 @@ impl App {
         if renaming {
             // Hide the selection highlight color completely while renaming; it returns right after.
         } else if selected || dropping {
-            s.round(hr, HQ, if hovered { th.item_sel_hover } else { th.item_sel });
+            s.round(
+                hr,
+                HQ,
+                if hovered {
+                    th.item_sel_hover
+                } else {
+                    th.item_sel
+                },
+            );
             if th.item_sel_border.a > 0.0 && focused && self.window_active {
                 s.stroke(hr, HQ, 1.0, th.item_sel_border);
             }
         } else if hovered {
             s.round(hr, HQ, th.item_hover);
-        } else if focused && self.focus == Focus::Items && self.window_active && t.selection_count() == 0 {
+        } else if focused
+            && self.focus == Focus::Items
+            && self.window_active
+            && t.selection_count() == 0
+        {
             s.stroke(hr, HQ, 1.0, th.divider);
         }
-        let fg = if selected && !renaming { th.item_sel_text } else { th.text };
+        let fg = if selected && !renaming {
+            th.item_sel_text
+        } else {
+            th.text
+        };
         let opacity = if cut || e.hidden() { 0.5 } else { 1.0 };
         let name = e.display_name(show_ext).to_string();
         match g.mode {
@@ -2217,7 +2810,11 @@ impl App {
                         if renaming {
                             let max_r = (self.geo.items.r - 16.0).max(cr.r);
                             let box_r = (tr.l + 320.0).max(cr.r).min(max_r);
-                            self.paint_rename(s, m, Rect::new(tr.l - 3.0, cr.t + 2.0, box_r, cr.b - 2.0));
+                            self.paint_rename(
+                                s,
+                                m,
+                                Rect::new(tr.l - 3.0, cr.t + 2.0, box_r, cr.b - 2.0),
+                            );
                         } else {
                             s.text(tr, name.clone(), Font::Ui, fg, Align::Left);
                         }
@@ -2240,7 +2837,13 @@ impl App {
                     } else {
                         (Align::Left, Rect::new(cr.l + 10.0, cr.t, cr.r - 6.0, cr.b))
                     };
-                    s.text(tr, text, Font::Ui, if selected { fg } else { th.text_dim }, align);
+                    s.text(
+                        tr,
+                        text,
+                        Font::Ui,
+                        if selected { fg } else { th.text_dim },
+                        align,
+                    );
                 }
             }
             ViewMode::List | ViewMode::Small => {
@@ -2248,7 +2851,11 @@ impl App {
                 self.paint_icon(s, &e, ir, 16.0, opacity);
                 let tr = Rect::new(ir.r + 6.0, hr.t, hr.r - 4.0, hr.b);
                 if renaming {
-                    self.paint_rename(s, m, Rect::new(tr.l - 3.0, hr.t + 2.0, tr.r + 40.0, hr.b - 2.0));
+                    self.paint_rename(
+                        s,
+                        m,
+                        Rect::new(tr.l - 3.0, hr.t + 2.0, tr.r + 40.0, hr.b - 2.0),
+                    );
                 } else {
                     s.text(tr, name, Font::Ui, fg, Align::Left);
                 }
@@ -2259,24 +2866,62 @@ impl App {
                 let x = ir.r + 10.0;
                 let tx = Rect::new(x, hr.t, hr.r - 8.0, hr.b);
                 if let Some((total, free)) = e.drive {
-                    s.text(Rect::new(tx.l, hr.t + 8.0, tx.r, hr.t + 26.0), name, Font::Ui, fg, Align::Left);
+                    s.text(
+                        Rect::new(tx.l, hr.t + 8.0, tx.r, hr.t + 26.0),
+                        name,
+                        Font::Ui,
+                        fg,
+                        Align::Left,
+                    );
                     if total > 0 {
                         let bar = Rect::new(tx.l, hr.t + 30.0, tx.r.min(tx.l + 190.0), hr.t + 42.0);
                         let used = 1.0 - free as f32 / total as f32;
                         s.fill(bar, th.usage_track);
-                        let color = if (free as f32) < total as f32 * 0.1 { th.usage_full } else { th.usage };
-                        s.fill(Rect::new(bar.l, bar.t, bar.l + bar.w() * used, bar.b), color);
+                        let color = if (free as f32) < total as f32 * 0.1 {
+                            th.usage_full
+                        } else {
+                            th.usage
+                        };
+                        s.fill(
+                            Rect::new(bar.l, bar.t, bar.l + bar.w() * used, bar.b),
+                            color,
+                        );
                         s.stroke(bar, 0.0, 1.0, th.usage_border);
-                        let info = format!("{} free of {}", format_bytes(free), format_bytes(total));
-                        s.text(Rect::new(tx.l, hr.t + 44.0, tx.r, hr.t + 62.0), info, Font::Small, th.text_dim, Align::Left);
+                        let info =
+                            format!("{} free of {}", format_bytes(free), format_bytes(total));
+                        s.text(
+                            Rect::new(tx.l, hr.t + 44.0, tx.r, hr.t + 62.0),
+                            info,
+                            Font::Small,
+                            th.text_dim,
+                            Align::Left,
+                        );
                     }
                 } else if renaming {
                     self.paint_rename(s, m, Rect::new(tx.l - 3.0, hr.t + 6.0, tx.r, hr.t + 30.0));
                 } else {
-                    s.text(Rect::new(tx.l, hr.t + 8.0, tx.r, hr.t + 26.0), name, Font::Ui, fg, Align::Left);
-                    s.text(Rect::new(tx.l, hr.t + 26.0, tx.r, hr.t + 44.0), e.type_name.to_string(), Font::Small, th.text_dim, Align::Left);
+                    s.text(
+                        Rect::new(tx.l, hr.t + 8.0, tx.r, hr.t + 26.0),
+                        name,
+                        Font::Ui,
+                        fg,
+                        Align::Left,
+                    );
+                    s.text(
+                        Rect::new(tx.l, hr.t + 26.0, tx.r, hr.t + 44.0),
+                        e.type_name.to_string(),
+                        Font::Small,
+                        th.text_dim,
+                        Align::Left,
+                    );
                     if !e.is_dir {
-                        s.text(Rect::new(tx.l, hr.t + 43.0, tx.r, hr.t + 61.0), format_bytes(e.size), Font::Small, th.text_dim, Align::Left);
+                        s.text(
+                            Rect::new(tx.l, hr.t + 43.0, tx.r, hr.t + 61.0),
+                            format_bytes(e.size),
+                            Font::Small,
+                            th.text_dim,
+                            Align::Left,
+                        );
                     }
                 }
             }
@@ -2301,7 +2946,11 @@ impl App {
                 if e.is_admin {
                     if let Some(shield) = crate::icons::shield_icon_key() {
                         let b = (dip * 0.42).clamp(10.0, 18.0);
-                        s.image(Rect::xywh(r.r - b + 2.0, r.b - b + 2.0, b, b), shield, opacity);
+                        s.image(
+                            Rect::xywh(r.r - b + 2.0, r.b - b + 2.0, b, b),
+                            shield,
+                            opacity,
+                        );
                     }
                 }
                 return;
@@ -2314,14 +2963,25 @@ impl App {
         if e.is_admin {
             if let Some(shield) = crate::icons::shield_icon_key() {
                 let b = (dip * 0.56).clamp(10.0, 18.0);
-                s.image(Rect::xywh(r.r - b + 3.0, r.b - b + 2.0, b, b), shield, opacity);
+                s.image(
+                    Rect::xywh(r.r - b + 3.0, r.b - b + 2.0, b, b),
+                    shield,
+                    opacity,
+                );
             }
         }
     }
 
     fn paint_rename(&mut self, s: &mut Scene, m: &dyn Measure, r: Rect) {
         let th = self.theme.clone();
-        s.fill(r, th.field.with_alpha(1.0).max_alpha(if th.dark { rgba(32, 32, 32, 1.0) } else { rgba(255, 255, 255, 1.0) }));
+        s.fill(
+            r,
+            th.field.with_alpha(1.0).max_alpha(if th.dark {
+                rgba(32, 32, 32, 1.0)
+            } else {
+                rgba(255, 255, 255, 1.0)
+            }),
+        );
         s.stroke(r, 2.0, 1.0, th.accent);
         let tr = Rect::new(r.l + 4.0, r.t, r.r - 4.0, r.b);
         self.geo.rename_text = tr;
@@ -2341,7 +3001,11 @@ impl App {
         let mut text = format!("{} {}", n, if n == 1 { "item" } else { "items" });
         let k = t.selection_count();
         if k > 0 {
-            text.push_str(&format!("    {} {} selected", k, if k == 1 { "item" } else { "items" }));
+            text.push_str(&format!(
+                "    {} {} selected",
+                k,
+                if k == 1 { "item" } else { "items" }
+            ));
             let files: Vec<&Entry> = t
                 .order
                 .iter()
@@ -2363,12 +3027,23 @@ impl App {
                 text.push_str("    (showing the first 200,000)");
             }
         }
-        s.text(Rect::new(r.l + 12.0, r.t, r.r - 90.0, r.b), text, Font::Small, th.text, Align::Left);
+        s.text(
+            Rect::new(r.l + 12.0, r.t, r.r - 90.0, r.b),
+            text,
+            Font::Small,
+            th.text,
+            Align::Left,
+        );
         let mode = t.view.mode;
         let b1 = Rect::xywh(r.r - 66.0, r.t + 1.0, 28.0, r.h() - 2.0);
         let b2 = Rect::xywh(r.r - 36.0, r.t + 1.0, 28.0, r.h() - 2.0);
         for (b, hit, g, on) in [
-            (b1, Hit::StatusDetails, glyph::DETAILS, mode == ViewMode::Details),
+            (
+                b1,
+                Hit::StatusDetails,
+                glyph::DETAILS,
+                mode == ViewMode::Details,
+            ),
             (b2, Hit::StatusTiles, glyph::TILES, mode == ViewMode::Large),
         ] {
             if on {

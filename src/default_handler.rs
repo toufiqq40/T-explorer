@@ -26,8 +26,7 @@ const KEY_DRIVE_OPEN: PCWSTR = w!(r"SOFTWARE\Classes\Drive\shell\open\command");
 const KEY_WINE: PCWSTR = w!(
     r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command"
 );
-const KEY_WINE_ROOT: PCWSTR =
-    w!(r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}");
+const KEY_WINE_ROOT: PCWSTR = w!(r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}");
 const KEY_APP_PATHS: PCWSTR =
     w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\T-explorer.exe");
 const KEY_REGISTERED_APPS: PCWSTR = w!(r"SOFTWARE\RegisteredApplications");
@@ -127,7 +126,9 @@ pub fn parse_args() -> LaunchIntent {
             intent.new_window = true;
         } else if lower == "/select," || lower == "/select" {
             pending_select = true;
-        } else if lower.starts_with("/select,") || lower.starts_with("/e,") || lower.starts_with("/root,")
+        } else if lower.starts_with("/select,")
+            || lower.starts_with("/e,")
+            || lower.starts_with("/root,")
         {
             intent.raw_target = a.to_string();
             let (folder, select) = parse_target_str(a);
@@ -194,7 +195,12 @@ fn read_value(subkey: PCWSTR, name: PCWSTR) -> Option<String> {
     Some(from_wide(&buf[..valid_u16]))
 }
 
-fn set_sz_value(subkey: PCWSTR, name: PCWSTR, value: &str, delete_delegate: bool) -> Result<(), String> {
+fn set_sz_value(
+    subkey: PCWSTR,
+    name: PCWSTR,
+    value: &str,
+    delete_delegate: bool,
+) -> Result<(), String> {
     let mut hkey = HKEY::default();
     let status = unsafe {
         RegCreateKeyExW(
@@ -248,7 +254,10 @@ fn delete_value(subkey: PCWSTR, name: PCWSTR) {
 fn value_matches_exe(value: &str, exe_lower: &str) -> bool {
     let v = value.trim().to_lowercase();
     let quoted = format!("\"{exe_lower}\"");
-    v == quoted || v.starts_with(&format!("{quoted} ")) || v == exe_lower || v.starts_with(&format!("{exe_lower} "))
+    v == quoted
+        || v.starts_with(&format!("{quoted} "))
+        || v == exe_lower
+        || v.starts_with(&format!("{exe_lower} "))
 }
 
 fn backup_previous_values(exe_lower: &str) {
@@ -304,8 +313,8 @@ pub fn is_default_explorer() -> bool {
     let exe_lower = exe.to_lowercase();
     let folder_ok = read_value(KEY_FOLDER_OPEN, PCWSTR::null())
         .is_some_and(|v| value_matches_exe(&v, &exe_lower));
-    let wine_ok = read_value(KEY_WINE, PCWSTR::null())
-        .is_some_and(|v| value_matches_exe(&v, &exe_lower));
+    let wine_ok =
+        read_value(KEY_WINE, PCWSTR::null()).is_some_and(|v| value_matches_exe(&v, &exe_lower));
     folder_ok && wine_ok
 }
 
@@ -382,8 +391,8 @@ pub fn is_autostart_enabled() -> bool {
 /// Enables or disables silent background auto-start strictly under `HKCU\...\Run`.
 pub fn set_autostart(enable: bool) -> Result<(), String> {
     if enable {
-        let exe = current_exe_str()
-            .ok_or_else(|| "Unable to determine executable path".to_string())?;
+        let exe =
+            current_exe_str().ok_or_else(|| "Unable to determine executable path".to_string())?;
         if exe.contains('"') || exe.chars().any(char::is_control) {
             return Err("Current executable path contains invalid characters".to_string());
         }

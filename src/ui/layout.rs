@@ -123,8 +123,16 @@ impl Grid {
     }
 
     pub fn extent(&self) -> f32 {
-        let pad = if self.horizontal { self.pad_x } else { self.pad_y };
-        let len = if self.horizontal { self.cell_w } else { self.cell_h };
+        let pad = if self.horizontal {
+            self.pad_x
+        } else {
+            self.pad_y
+        };
+        let len = if self.horizontal {
+            self.cell_w
+        } else {
+            self.cell_h
+        };
         pad * 2.0 + self.lines() as f32 * len
     }
 
@@ -141,11 +149,21 @@ impl Grid {
     }
 
     pub fn visible(&self, scroll: f32) -> Range<usize> {
-        let len = (if self.horizontal { self.cell_w } else { self.cell_h }).max(1.0);
-        let pad = if self.horizontal { self.pad_x } else { self.pad_y };
+        let len = (if self.horizontal {
+            self.cell_w
+        } else {
+            self.cell_h
+        })
+        .max(1.0);
+        let pad = if self.horizontal {
+            self.pad_x
+        } else {
+            self.pad_y
+        };
         let first = (((scroll - pad) / len).floor().max(0.0)) as usize;
         let last = (((scroll + self.viewport() - pad) / len).ceil().max(0.0)) as usize + 1;
-        first.saturating_mul(self.per_line).min(self.n)..last.saturating_mul(self.per_line).min(self.n)
+        first.saturating_mul(self.per_line).min(self.n)
+            ..last.saturating_mul(self.per_line).min(self.n)
     }
 
     /// Item under a screen point.
@@ -155,9 +173,15 @@ impl Grid {
             return None;
         }
         let (cx, cy) = if self.horizontal {
-            (x - self.area.l + scroll - self.pad_x, y - self.area.t - self.pad_y)
+            (
+                x - self.area.l + scroll - self.pad_x,
+                y - self.area.t - self.pad_y,
+            )
         } else {
-            (x - self.area.l - self.pad_x, y - self.area.t + scroll - self.pad_y)
+            (
+                x - self.area.l - self.pad_x,
+                y - self.area.t + scroll - self.pad_y,
+            )
         };
         if cx < 0.0 || cy < 0.0 {
             return None;
@@ -180,9 +204,21 @@ impl Grid {
     /// Items whose cells intersect a content-space rectangle.
     pub fn intersecting(&self, r: Rect) -> Vec<usize> {
         let mut out = Vec::new();
-        let (along0, along1) = if self.horizontal { (r.l, r.r) } else { (r.t, r.b) };
-        let len = if self.horizontal { self.cell_w } else { self.cell_h };
-        let pad = if self.horizontal { self.pad_x } else { self.pad_y };
+        let (along0, along1) = if self.horizontal {
+            (r.l, r.r)
+        } else {
+            (r.t, r.b)
+        };
+        let len = if self.horizontal {
+            self.cell_w
+        } else {
+            self.cell_h
+        };
+        let pad = if self.horizontal {
+            self.pad_x
+        } else {
+            self.pad_y
+        };
         let first = (((along0 - pad) / len).floor().max(0.0)) as usize;
         let last = (((along1 - pad) / len).ceil().max(0.0)) as usize;
         for line in first..=last.min(self.lines()) {
@@ -233,8 +269,15 @@ impl Grid {
     }
 
     pub fn page_items(&self) -> usize {
-        let len = (if self.horizontal { self.cell_w } else { self.cell_h }).max(1.0);
-        (((self.viewport() / len).floor().max(1.0)) as usize).saturating_mul(self.per_line).max(1)
+        let len = (if self.horizontal {
+            self.cell_w
+        } else {
+            self.cell_h
+        })
+        .max(1.0);
+        (((self.viewport() / len).floor().max(1.0)) as usize)
+            .saturating_mul(self.per_line)
+            .max(1)
     }
 
     /// Scroll offset that brings `pos` fully into view.
@@ -245,11 +288,24 @@ impl Grid {
             return scroll.clamp(0.0, max);
         }
         let c = self.cell(pos);
-        let (a, b) = if self.horizontal { (c.l, c.r) } else { (c.t, c.b) };
+        let (a, b) = if self.horizontal {
+            (c.l, c.r)
+        } else {
+            (c.t, c.b)
+        };
         let s = if a - self.pad_y.min(4.0) < scroll {
-            a - if self.horizontal { self.pad_x } else { self.pad_y }
+            a - if self.horizontal {
+                self.pad_x
+            } else {
+                self.pad_y
+            }
         } else if b > scroll + vp {
-            b - vp + if self.horizontal { self.pad_x } else { self.pad_y }
+            b - vp
+                + if self.horizontal {
+                    self.pad_x
+                } else {
+                    self.pad_y
+                }
         } else {
             scroll
         };

@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+};
 use windows::Win32::Storage::FileSystem::{
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
     GetDiskFreeSpaceExW, GetLogicalDrives, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
@@ -85,17 +87,49 @@ impl Entry {
 pub fn is_image_ext(e: &str) -> bool {
     matches!(
         e,
-        ".jpg" | ".jpeg" | ".png" | ".gif" | ".bmp" | ".webp" | ".heic" | ".heif" | ".avif"
-            | ".tif" | ".tiff" | ".ico" | ".jxr" | ".dng" | ".cr2" | ".cr3" | ".nef" | ".arw"
-            | ".raf" | ".orf" | ".rw2" | ".svg" | ".jfif"
+        ".jpg"
+            | ".jpeg"
+            | ".png"
+            | ".gif"
+            | ".bmp"
+            | ".webp"
+            | ".heic"
+            | ".heif"
+            | ".avif"
+            | ".tif"
+            | ".tiff"
+            | ".ico"
+            | ".jxr"
+            | ".dng"
+            | ".cr2"
+            | ".cr3"
+            | ".nef"
+            | ".arw"
+            | ".raf"
+            | ".orf"
+            | ".rw2"
+            | ".svg"
+            | ".jfif"
     )
 }
 
 pub fn is_video_ext(e: &str) -> bool {
     matches!(
         e,
-        ".mp4" | ".mkv" | ".mov" | ".avi" | ".wmv" | ".webm" | ".m4v" | ".mpg" | ".mpeg"
-            | ".3gp" | ".ts" | ".m2ts" | ".mts" | ".flv"
+        ".mp4"
+            | ".mkv"
+            | ".mov"
+            | ".avi"
+            | ".wmv"
+            | ".webm"
+            | ".m4v"
+            | ".mpg"
+            | ".mpeg"
+            | ".3gp"
+            | ".ts"
+            | ".m2ts"
+            | ".mts"
+            | ".flv"
     )
 }
 
@@ -140,9 +174,8 @@ pub fn calc_folder_size(dir: &Path, cancel: &AtomicBool) -> u64 {
                             stack.push(cur.join(&name));
                         }
                     } else {
-                        total = total.saturating_add(
-                            (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64,
-                        );
+                        total = total
+                            .saturating_add((d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64);
                     }
                 }
                 if FindNextFileW(h, &mut d).is_err() {
@@ -215,8 +248,18 @@ pub fn date_group_label(ft: u64) -> String {
         }
     }
     const MONTHS: [&str; 12] = [
-        "January", "February", "March", "April", "May", "June",
-        "July", "August", "September", "October", "November", "December",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
     ];
     let m = MONTHS
         .get((local.wMonth as usize).saturating_sub(1))
@@ -286,7 +329,10 @@ pub fn entry_from_find(dir: &Path, d: &WIN32_FIND_DATAW) -> Option<Entry> {
             (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64
         },
         size_known: !is_dir,
-        modified: filetime(d.ftLastWriteTime.dwLowDateTime, d.ftLastWriteTime.dwHighDateTime),
+        modified: filetime(
+            d.ftLastWriteTime.dwLowDateTime,
+            d.ftLastWriteTime.dwHighDateTime,
+        ),
         attrs,
         type_name,
         icon,
@@ -543,15 +589,9 @@ pub fn sort(entries: &[Entry], order: &mut [u32], key: Column, asc: bool, folder
             Column::Name if a.drive.is_some() && b.drive.is_some() => a.path.cmp(&b.path),
             Column::Name => by_name(ia as usize, ib as usize),
             Column::Modified => a.modified.cmp(&b.modified),
-            Column::Type => a
-                .type_name
-                .to_lowercase()
-                .cmp(&b.type_name.to_lowercase()),
+            Column::Type => a.type_name.to_lowercase().cmp(&b.type_name.to_lowercase()),
             Column::Size => a.size.cmp(&b.size),
-            Column::Folder => a
-                .path
-                .parent()
-                .cmp(&b.path.parent()),
+            Column::Folder => a.path.parent().cmp(&b.path.parent()),
             Column::Total => a.drive.map(|d| d.0).cmp(&b.drive.map(|d| d.0)),
             Column::Free => a.drive.map(|d| d.1).cmp(&b.drive.map(|d| d.1)),
         };
@@ -582,7 +622,11 @@ mod tests {
             drive: Some((0, 0)),
             ext: String::new(),
         };
-        let e = [drive("WD2TB (D:)", "D:\\"), drive("XBOX (E:)", "E:\\"), drive("Windows (C:)", "C:\\")];
+        let e = [
+            drive("WD2TB (D:)", "D:\\"),
+            drive("XBOX (E:)", "E:\\"),
+            drive("Windows (C:)", "C:\\"),
+        ];
         let mut order = [0u32, 1, 2];
         sort(&e, &mut order, Column::Name, true, true);
         assert_eq!(order, [2, 0, 1]);
@@ -607,7 +651,13 @@ mod tests {
 }
 
 /// An entry built from indexed data (search results).
-pub fn entry_from_parts(path: PathBuf, name: String, attrs: u32, size: u64, modified: u64) -> Entry {
+pub fn entry_from_parts(
+    path: PathBuf,
+    name: String,
+    attrs: u32,
+    size: u64,
+    modified: u64,
+) -> Entry {
     let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
     let ext = ext_of(&name, is_dir);
     let (type_name, icon) = if is_dir {
@@ -711,8 +761,22 @@ impl KindFilter {
             _ if e.is_dir => false,
             KindFilter::Document => matches!(
                 x,
-                ".doc" | ".docx" | ".pdf" | ".txt" | ".md" | ".rtf" | ".odt" | ".xls" | ".xlsx"
-                    | ".ppt" | ".pptx" | ".csv" | ".ods" | ".odp" | ".epub" | ".xps"
+                ".doc"
+                    | ".docx"
+                    | ".pdf"
+                    | ".txt"
+                    | ".md"
+                    | ".rtf"
+                    | ".odt"
+                    | ".xls"
+                    | ".xlsx"
+                    | ".ppt"
+                    | ".pptx"
+                    | ".csv"
+                    | ".ods"
+                    | ".odp"
+                    | ".epub"
+                    | ".xps"
             ),
             KindFilter::Picture => is_image_ext(x),
             KindFilter::Video => is_video_ext(x),
@@ -726,7 +790,16 @@ impl KindFilter {
             ),
             KindFilter::Compressed => matches!(
                 x,
-                ".zip" | ".7z" | ".rar" | ".tar" | ".gz" | ".tgz" | ".xz" | ".bz2" | ".cab" | ".iso"
+                ".zip"
+                    | ".7z"
+                    | ".rar"
+                    | ".tar"
+                    | ".gz"
+                    | ".tgz"
+                    | ".xz"
+                    | ".bz2"
+                    | ".cab"
+                    | ".iso"
                     | ".zst"
             ),
         }
@@ -964,25 +1037,51 @@ mod search_filter_tests {
         let root = Path::new(r"C:\Users\me");
         let default = SearchOpts::default().compile(Path::new(""));
         assert!(default.accepts(&e(r"C:\Users\me\a.txt", 0, 10)));
-        assert!(!default.accepts(&e(r"C:\Windows\System32\a.dll", 0, 10)), "Windows folder");
+        assert!(
+            !default.accepts(&e(r"C:\Windows\System32\a.dll", 0, 10)),
+            "Windows folder"
+        );
         assert!(!default.accepts(&e(r"C:\Users\me\desktop.ini", FILE_ATTRIBUTE_SYSTEM.0, 10)));
         assert!(!default.accepts(&e(r"C:\$Recycle.Bin\x", 0, 10)));
-        let system = SearchOpts { system: true, ..Default::default() }.compile(Path::new(""));
+        let system = SearchOpts {
+            system: true,
+            ..Default::default()
+        }
+        .compile(Path::new(""));
         assert!(system.accepts(&e(r"C:\Windows\System32\a.dll", 0, 10)));
 
-        let here = SearchOpts { subfolders: false, ..Default::default() }.compile(root);
+        let here = SearchOpts {
+            subfolders: false,
+            ..Default::default()
+        }
+        .compile(root);
         assert!(here.accepts(&e(r"C:\Users\me\a.txt", 0, 1)));
         assert!(!here.accepts(&e(r"C:\Users\me\sub\a.txt", 0, 1)));
 
-        let small = SearchOpts { size: Some(SizeFilter::Small), ..Default::default() }.compile(root);
+        let small = SearchOpts {
+            size: Some(SizeFilter::Small),
+            ..Default::default()
+        }
+        .compile(root);
         assert!(small.accepts(&e(r"C:\Users\me\a.bin", 0, 500 * 1024)));
         assert!(!small.accepts(&e(r"C:\Users\me\a.bin", 0, 2 * 1024 * 1024)));
 
-        let pics = SearchOpts { kind: Some(KindFilter::Picture), ..Default::default() }.compile(root);
+        let pics = SearchOpts {
+            kind: Some(KindFilter::Picture),
+            ..Default::default()
+        }
+        .compile(root);
         assert!(pics.accepts(&e(r"C:\Users\me\p.JPG", 0, 1)));
         assert!(!pics.accepts(&e(r"C:\Users\me\p.txt", 0, 1)));
 
-        let today = SearchOpts { date: Some(DateFilter::Today), ..Default::default() }.compile(root);
-        assert!(!today.accepts(&e(r"C:\Users\me\old.txt", 0, 1)), "modified in 1601");
+        let today = SearchOpts {
+            date: Some(DateFilter::Today),
+            ..Default::default()
+        }
+        .compile(root);
+        assert!(
+            !today.accepts(&e(r"C:\Users\me\old.txt", 0, 1)),
+            "modified in 1601"
+        );
     }
 }

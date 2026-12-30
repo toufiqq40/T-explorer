@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::w;
+use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -24,8 +25,9 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::Foundation::GlobalFree;
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -99,7 +101,9 @@ impl ClipEntry {
     }
     fn byte_size(&self) -> usize {
         match &self.data {
-            ClipData::Image { png_bytes, thumb, .. } => png_bytes.len() + thumb.data.len(),
+            ClipData::Image {
+                png_bytes, thumb, ..
+            } => png_bytes.len() + thumb.data.len(),
             ClipData::Text(s) => s.len(),
         }
     }
@@ -281,9 +285,11 @@ pub fn spawn_screenshot_watcher(notifier: crate::msg::Notifier) {
                 FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME,
             };
             use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-            let Ok(h) =
-                FindFirstChangeNotificationW(windows::core::PCWSTR(wdir.as_ptr()), false, FILE_NOTIFY_CHANGE_FILE_NAME)
-            else {
+            let Ok(h) = FindFirstChangeNotificationW(
+                windows::core::PCWSTR(wdir.as_ptr()),
+                false,
+                FILE_NOTIFY_CHANGE_FILE_NAME,
+            ) else {
                 return;
             };
             loop {
@@ -396,12 +402,17 @@ pub fn smart_popup_origin(w: i32, h: i32) -> (i32, i32) {
         let mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
         if GetMonitorInfoW(mon, &mut mi).as_bool() {
             let work = mi.rcWork;
-            let x = anchor.x.clamp(work.left + 8, (work.right - w - 8).max(work.left + 8));
+            let x = anchor
+                .x
+                .clamp(work.left + 8, (work.right - w - 8).max(work.left + 8));
             let mut y = anchor.y;
             if y + h > work.bottom - 8 {
                 y = (anchor.y - h - 24).max(work.top + 8);
             }
-            return (x, y.clamp(work.top + 8, (work.bottom - h - 8).max(work.top + 8)));
+            return (
+                x,
+                y.clamp(work.top + 8, (work.bottom - h - 8).max(work.top + 8)),
+            );
         }
     }
     (anchor.x, anchor.y)
@@ -417,12 +428,7 @@ fn d2c(c: Color) -> D2D1_COLOR_F {
 }
 
 /// Encodes a premultiplied BGRA32 buffer into lossless PNG bytes via WIC.
-fn encode_pbgra_to_png(
-    wic: &IWICImagingFactory,
-    w: u32,
-    h: u32,
-    px: &[u8],
-) -> Option<Vec<u8>> {
+fn encode_pbgra_to_png(wic: &IWICImagingFactory, w: u32, h: u32, px: &[u8]) -> Option<Vec<u8>> {
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
     if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
         return None;
@@ -445,7 +451,13 @@ fn encode_pbgra_to_png(
         frame.Initialize(props.as_ref()).ok()?;
         frame.SetSize(w, h).ok()?;
         let src = wic
-            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, stride, &px[..expected])
+            .CreateBitmapFromMemory(
+                w,
+                h,
+                &GUID_WICPixelFormat32bppPBGRA,
+                stride,
+                &px[..expected],
+            )
             .ok()?;
         let target = GUID_WICPixelFormat32bppBGRA;
         let conv = wic.CreateFormatConverter().ok()?;
@@ -525,11 +537,7 @@ fn png_to_cf_dib(png: &[u8]) -> Option<Vec<u8>> {
             biSizeImage: img_bytes_u32,
             ..Default::default()
         };
-        std::ptr::copy_nonoverlapping(
-            &bi as *const _ as *const u8,
-            out.as_mut_ptr(),
-            hdr_len,
-        );
+        std::ptr::copy_nonoverlapping(&bi as *const _ as *const u8, out.as_mut_ptr(), hdr_len);
         conv.CopyPixels(std::ptr::null(), stride_u32, &mut out[hdr_len..])
             .ok()?;
         Some(out)
@@ -614,7 +622,11 @@ fn capture_image_from_encoded(bytes: &[u8], is_png: bool) -> Option<ClipData> {
         let mut px = vec![0u8; (nw as usize).checked_mul(nh as usize)?.checked_mul(4)?];
         scaler.CopyPixels(std::ptr::null(), nw * 4, &mut px).ok()?;
         sanitize_pbgra(&mut px, true);
-        let thumb = Arc::new(Bitmap { w: nw, h: nh, data: px });
+        let thumb = Arc::new(Bitmap {
+            w: nw,
+            h: nh,
+            data: px,
+        });
 
         // Store compact lossless PNG in RAM (1080p DIB 8.3 MB -> ~200 KB PNG!).
         let png_bytes = if is_png && bytes.len() <= MAX_TOTAL_IMAGE_BYTES {
@@ -622,7 +634,11 @@ fn capture_image_from_encoded(bytes: &[u8], is_png: bool) -> Option<ClipData> {
         } else {
             let mut full_px = vec![0u8; full_bytes];
             conv_full
-                .CopyPixels(std::ptr::null(), u32::try_from(full_stride).ok()?, &mut full_px)
+                .CopyPixels(
+                    std::ptr::null(),
+                    u32::try_from(full_stride).ok()?,
+                    &mut full_px,
+                )
                 .ok()?;
             sanitize_pbgra(&mut full_px, true);
             encode_pbgra_to_png(&wic, w, h, &full_px)?
@@ -670,7 +686,11 @@ fn capture_image_from_pbgra(w: u32, h: u32, mut full_px: Vec<u8>) -> Option<Clip
         Some(ClipData::Image {
             png_bytes,
             is_png: true,
-            thumb: Arc::new(Bitmap { w: nw, h: nh, data: px }),
+            thumb: Arc::new(Bitmap {
+                w: nw,
+                h: nh,
+                data: px,
+            }),
             w,
             h,
         })
@@ -720,8 +740,11 @@ fn send_ctrl_v() {
 impl ClipboardManager {
     pub fn new(host_hwnd: HWND, theme: Theme, clear_on_reboot: bool) -> Box<Self> {
         let listener_registered = unsafe { AddClipboardFormatListener(host_hwnd).is_ok() };
-        let d2d = unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok() };
-        let dwrite = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).ok() };
+        let d2d = unsafe {
+            D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()
+        };
+        let dwrite =
+            unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).ok() };
         let mut mgr = Box::new(ClipboardManager {
             items: Vec::new(),
             next_id: 1,
@@ -872,7 +895,11 @@ impl ClipboardManager {
             .map(ClipEntry::byte_size)
             .sum();
         while img_bytes > MAX_TOTAL_IMAGE_BYTES {
-            if let Some(pos) = self.items.iter().rposition(|it| it.is_image() && !it.pinned) {
+            if let Some(pos) = self
+                .items
+                .iter()
+                .rposition(|it| it.is_image() && !it.pinned)
+            {
                 img_bytes = img_bytes.saturating_sub(self.items.remove(pos).byte_size());
             } else {
                 break;
@@ -901,7 +928,13 @@ impl ClipboardManager {
         let Some(data) = capture_image_from_encoded(&bytes, true) else {
             return;
         };
-        if let ClipData::Image { ref png_bytes, w, h, .. } = data {
+        if let ClipData::Image {
+            ref png_bytes,
+            w,
+            h,
+            ..
+        } = data
+        {
             if let Some(first) = self.items.first() {
                 if let ClipData::Image {
                     png_bytes: ref prev_bytes,
@@ -1086,7 +1119,13 @@ impl ClipboardManager {
             }
         }
         // Deduplicate identical consecutive screenshots (e.g. Win+PrtSc writing both DIB & PNG).
-        if let ClipData::Image { ref png_bytes, w, h, .. } = data {
+        if let ClipData::Image {
+            ref png_bytes,
+            w,
+            h,
+            ..
+        } = data
+        {
             if let Some(first) = self.items.first() {
                 if let ClipData::Image {
                     png_bytes: ref prev_bytes,
@@ -1245,7 +1284,11 @@ impl ClipboardManager {
 
         // Decode PNG -> CF_DIB outside OpenClipboard so we never block copy/paste OS-wide.
         let pre_dib = match &entry.data {
-            ClipData::Image { png_bytes, is_png: true, .. } => png_to_cf_dib(png_bytes),
+            ClipData::Image {
+                png_bytes,
+                is_png: true,
+                ..
+            } => png_to_cf_dib(png_bytes),
             _ => None,
         };
 
@@ -1259,11 +1302,14 @@ impl ClipboardManager {
                     ClipData::Text(s) => {
                         let w = wide(&s);
                         if let Some(byte_len) = w.len().checked_mul(2) {
-                            let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, byte_len);
+                            let bytes =
+                                std::slice::from_raw_parts(w.as_ptr() as *const u8, byte_len);
                             wrote = set_clipboard_bytes(13, bytes);
                         }
                     }
-                    ClipData::Image { png_bytes, is_png, .. } => {
+                    ClipData::Image {
+                        png_bytes, is_png, ..
+                    } => {
                         // Put PNG for lossless apps AND CF_DIB for universal compatibility.
                         let fmt = if is_png { png_format() } else { 8 };
                         wrote |= set_clipboard_bytes(fmt, &png_bytes);
@@ -1288,7 +1334,9 @@ impl ClipboardManager {
 
     fn paint(&mut self, hwnd: HWND) {
         let Some(d2d) = self.d2d.clone() else { return };
-        let Some(dwrite) = self.dwrite.clone() else { return };
+        let Some(dwrite) = self.dwrite.clone() else {
+            return;
+        };
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
@@ -1308,13 +1356,21 @@ impl ClipboardManager {
             };
             let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
-                pixelSize: D2D_SIZE_U { width: w, height: h },
+                pixelSize: D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             self.rt = unsafe { d2d.CreateHwndRenderTarget(&props, &hprops).ok() };
         }
         let Some(rt) = self.rt.clone() else { return };
-        let _ = unsafe { rt.Resize(&D2D_SIZE_U { width: w, height: h }) };
+        let _ = unsafe {
+            rt.Resize(&D2D_SIZE_U {
+                width: w,
+                height: h,
+            })
+        };
         let s = unsafe { GetDpiForWindow(hwnd).max(96) as f32 / 96.0 };
         let wf = w as f32;
         let hf = h as f32;
@@ -1432,7 +1488,11 @@ impl ClipboardManager {
             };
             brush.SetColor(&d2c(card_bg));
             rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: clr, radiusX: 4.0 * s, radiusY: 4.0 * s },
+                &D2D1_ROUNDED_RECT {
+                    rect: clr,
+                    radiusX: 4.0 * s,
+                    radiusY: 4.0 * s,
+                },
                 &brush,
             );
             if let Some(ref f) = fmt_center {
@@ -1477,7 +1537,11 @@ impl ClipboardManager {
                 let active = self.filter == fil;
                 brush.SetColor(&d2c(if active { th.accent } else { card_bg }));
                 rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: tr, radiusX: 4.0 * s, radiusY: 4.0 * s },
+                    &D2D1_ROUNDED_RECT {
+                        rect: tr,
+                        radiusX: 4.0 * s,
+                        radiusY: 4.0 * s,
+                    },
                     &brush,
                 );
                 if let Some(ref f) = fmt_center {
@@ -1514,8 +1578,14 @@ impl ClipboardManager {
             };
             brush.SetColor(&d2c(th.divider));
             rt.DrawLine(
-                windows_numerics::Vector2 { X: 0.0, Y: hf - footer_h - 2.0 },
-                windows_numerics::Vector2 { X: wf, Y: hf - footer_h - 2.0 },
+                windows_numerics::Vector2 {
+                    X: 0.0,
+                    Y: hf - footer_h - 2.0,
+                },
+                windows_numerics::Vector2 {
+                    X: wf,
+                    Y: hf - footer_h - 2.0,
+                },
                 &brush,
                 1.0,
                 None,
@@ -1590,8 +1660,7 @@ impl ClipboardManager {
                             } else {
                                 28.0 * s
                             };
-                            (measured + 18.0 * s)
-                                .clamp(TEXT_CARD_MIN_H * s, TEXT_CARD_MAX_H * s)
+                            (measured + 18.0 * s).clamp(TEXT_CARD_MIN_H * s, TEXT_CARD_MAX_H * s)
                         }
                     };
                     let card = D2D_RECT_F {
@@ -1604,13 +1673,21 @@ impl ClipboardManager {
                         let hot = self.hover == Some(row_i) || self.selected == row_i;
                         brush.SetColor(&d2c(if hot { card_hot } else { card_bg }));
                         rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: card, radiusX: 6.0 * s, radiusY: 6.0 * s },
+                            &D2D1_ROUNDED_RECT {
+                                rect: card,
+                                radiusX: 6.0 * s,
+                                radiusY: 6.0 * s,
+                            },
                             &brush,
                         );
                         if self.selected == row_i {
                             brush.SetColor(&d2c(th.accent.with_alpha(0.75)));
                             rt.DrawRoundedRectangle(
-                                &D2D1_ROUNDED_RECT { rect: card, radiusX: 6.0 * s, radiusY: 6.0 * s },
+                                &D2D1_ROUNDED_RECT {
+                                    rect: card,
+                                    radiusX: 6.0 * s,
+                                    radiusY: 6.0 * s,
+                                },
                                 &brush,
                                 1.2 * s,
                                 None,
@@ -1638,7 +1715,8 @@ impl ClipboardManager {
                                     f,
                                     &pin_r,
                                     &brush,
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP
+                                        | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                                     DWRITE_MEASURING_MODE_NATURAL,
                                 );
                             } else if self.hover == Some(row_i) || self.selected == row_i {
@@ -1679,12 +1757,18 @@ impl ClipboardManager {
                                             bottom: card.bottom - 8.0 * s,
                                         },
                                         &brush,
-                                        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                                        D2D1_DRAW_TEXT_OPTIONS_CLIP
+                                            | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                                         DWRITE_MEASURING_MODE_NATURAL,
                                     );
                                 }
                             }
-                            ClipData::Image { thumb, w: iw, h: ih, .. } => {
+                            ClipData::Image {
+                                thumb,
+                                w: iw,
+                                h: ih,
+                                ..
+                            } => {
                                 let props = D2D1_BITMAP_PROPERTIES {
                                     pixelFormat: D2D1_PIXEL_FORMAT {
                                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1694,7 +1778,10 @@ impl ClipboardManager {
                                     dpiY: 96.0,
                                 };
                                 if let Ok(bmp) = rt.CreateBitmap(
-                                    D2D_SIZE_U { width: thumb.w, height: thumb.h },
+                                    D2D_SIZE_U {
+                                        width: thumb.w,
+                                        height: thumb.h,
+                                    },
                                     Some(thumb.data.as_ptr() as _),
                                     thumb.w * 4,
                                     &props,
@@ -1744,8 +1831,12 @@ impl ClipboardManager {
                             right: r.right as i32,
                             bottom: r.bottom as i32,
                         };
-                        self.item_rects
-                            .push((to_rect(card), item_idx, to_rect(pin_r), to_rect(del_r)));
+                        self.item_rects.push((
+                            to_rect(card),
+                            item_idx,
+                            to_rect(pin_r),
+                            to_rect(del_r),
+                        ));
                     }
                     y += card_h + 6.0 * s;
                     total_h += card_h + 6.0 * s;

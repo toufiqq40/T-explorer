@@ -18,12 +18,10 @@ use windows::Win32::System::Com::{
     CLSIDFromString, CoCreateInstance, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, STGM_READ,
     STGM_SHARE_DENY_NONE,
 };
-use windows::Win32::UI::Shell::PropertiesSystem::{
-    IInitializeWithFile, IInitializeWithStream,
-};
+use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithFile, IInitializeWithStream};
 use windows::Win32::UI::Shell::{
-    AssocQueryStringW, IInitializeWithItem, IPreviewHandler, IPreviewHandlerVisuals, SHCreateStreamOnFileEx,
-    ASSOCF_INIT_DEFAULTTOSTAR, ASSOCSTR_SHELLEXTENSION,
+    AssocQueryStringW, IInitializeWithItem, IPreviewHandler, IPreviewHandlerVisuals,
+    SHCreateStreamOnFileEx, ASSOCF_INIT_DEFAULTTOSTAR, ASSOCSTR_SHELLEXTENSION,
 };
 
 use crate::platform::{from_wide, wide};
@@ -86,7 +84,11 @@ pub fn load(path: &Path, ext: &str, is_dir: bool, w: u32, h: u32) -> Content {
     let (w, h) = (w.clamp(64, 4096), h.clamp(64, 4096));
     // Images: decode directly at pane size (fast); the shell is the fallback for formats WIC
     // can't read and for videos and other files with thumbnail providers.
-    let direct = if image { crate::thumbs::decode_file(path, w, h) } else { None };
+    let direct = if image {
+        crate::thumbs::decode_file(path, w, h)
+    } else {
+        None
+    };
     match direct.or_else(|| crate::thumbs::extract_any(path, w.max(h).min(1024))) {
         Some(b) => Content::Image(b),
         None => Content::Info,

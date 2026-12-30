@@ -6,23 +6,22 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_OEM_PERIOD, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIM_SETVERSION,
-    NOTIFYICONDATAW,
+    NIM_SETVERSION, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW,
-    GetMessageW, PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow,
+    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, GetCursorPos, GetMessageW,
+    PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow,
     SetWindowsHookExW, TrackPopupMenuEx, UnhookWindowsHookEx, HHOOK, HICON, KBDLLHOOKSTRUCT,
     MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 20;
 pub const WM_SHOW_CLIPBOARD: u32 = WM_APP + 21;
@@ -103,7 +102,12 @@ pub fn remove_tray_icon(hwnd: HWND) {
 pub fn show_tray_menu(hwnd: HWND) -> Option<u32> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_OPEN as usize, w!("Open T-explorer"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TRAY_CMD_OPEN as usize,
+            w!("Open T-explorer"),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(
             menu,

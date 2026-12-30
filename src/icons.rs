@@ -64,7 +64,12 @@ fn file_info(path: &str, attrs: u32, flags: SHGFI_FLAGS) -> Option<SHFILEINFOW> 
 
 /// Icon for files of this extension (no disk access).
 pub fn ext_icon(ext: &str) -> i32 {
-    if let Some(i) = cache().lock().unwrap_or_else(|e| e.into_inner()).ext_icon.get(ext) {
+    if let Some(i) = cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ext_icon
+        .get(ext)
+    {
         return *i;
     }
     let probe = if ext.is_empty() {
@@ -118,7 +123,12 @@ pub fn folder_type_name() -> Arc<str> {
 
 /// "JPEG File", "Text Document", ... as registered on this PC.
 pub fn type_name(ext: &str) -> Arc<str> {
-    if let Some(t) = cache().lock().unwrap_or_else(|e| e.into_inner()).type_name.get(ext) {
+    if let Some(t) = cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .type_name
+        .get(ext)
+    {
         return t.clone();
     }
     let probe = format!("file{ext}");
@@ -153,8 +163,17 @@ pub fn needs_own_icon(ext: &str, is_dir: bool, attrs: u32) -> bool {
     }
     matches!(
         ext,
-        ".exe" | ".lnk" | ".ico" | ".url" | ".cur" | ".ani" | ".msc" | ".scr" | ".cpl"
-            | ".appref-ms" | ".website"
+        ".exe"
+            | ".lnk"
+            | ".ico"
+            | ".url"
+            | ".cur"
+            | ".ani"
+            | ".msc"
+            | ".scr"
+            | ".cpl"
+            | ".appref-ms"
+            | ".website"
     )
 }
 
@@ -172,7 +191,11 @@ pub fn path_icon(path: &Path, is_dir: bool) -> i32 {
 
 /// Display name, icon and type for a drive root ("Local Disk (C:)").
 pub fn drive_info(root: &str) -> (String, i32, String) {
-    match file_info(root, 0, SHGFI_DISPLAYNAME | SHGFI_SYSICONINDEX | SHGFI_TYPENAME) {
+    match file_info(
+        root,
+        0,
+        SHGFI_DISPLAYNAME | SHGFI_SYSICONINDEX | SHGFI_TYPENAME,
+    ) {
         Some(s) => (
             from_wide(&s.szDisplayName),
             s.iIcon,
@@ -209,7 +232,10 @@ fn list_sizes() -> [i32; 3] {
     static S: OnceLock<[i32; 3]> = OnceLock::new();
     *S.get_or_init(|| {
         let mut out = [16, 32, 48];
-        for (i, list) in [SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE].into_iter().enumerate() {
+        for (i, list) in [SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE]
+            .into_iter()
+            .enumerate()
+        {
             if let Ok(il) = unsafe { SHGetImageList::<IImageList>(list as i32) } {
                 let (mut cx, mut cy) = (0, 0);
                 if unsafe { il.GetIconSize(&mut cx, &mut cy) }.is_ok() && cx > 0 {
@@ -294,7 +320,10 @@ pub fn hicon_to_bitmap(hicon: HICON) -> Option<Bitmap> {
                         }
                     }
                 } else {
-                    px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
+                    px.as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .for_each(|p| p[3] = 255);
                 }
             }
             premultiply(&mut px);
@@ -392,7 +421,13 @@ pub fn sanitize_pbgra(px: &mut [u8], force_opaque_if_mixed_zero: bool) {
     if force_opaque_if_mixed_zero && zero_alpha > 0 && opaque_alpha == 0 && !needs_premul {
         // Some video/shell thumbnail providers return sparse garbage alpha values without
         // genuine transparency; treat as opaque if there is no RGB > A transparency signature.
-        let max_a = px.as_chunks::<4>().0.iter().map(|p| p[3]).max().unwrap_or(0);
+        let max_a = px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3])
+            .max()
+            .unwrap_or(0);
         if max_a < 16 {
             for p in px.as_chunks_mut::<4>().0 {
                 p[3] = 255;
@@ -441,7 +476,11 @@ pub fn known_folder_icon(id: &windows::core::GUID) -> i32 {
             SHGFI_PIDL | SHGFI_SYSICONINDEX,
         );
         windows::Win32::System::Com::CoTaskMemFree(Some(pidl as _));
-        if r != 0 { sfi.iIcon } else { folder_icon() }
+        if r != 0 {
+            sfi.iIcon
+        } else {
+            folder_icon()
+        }
     }
 }
 

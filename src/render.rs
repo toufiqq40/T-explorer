@@ -122,7 +122,13 @@ impl Gfx {
         }
     }
 
-    fn format(&self, font: Font, align: Align, wrap: bool, pixel_scale: f32) -> Option<IDWriteTextFormat> {
+    fn format(
+        &self,
+        font: Font,
+        align: Align,
+        wrap: bool,
+        pixel_scale: f32,
+    ) -> Option<IDWriteTextFormat> {
         let key_scale = (pixel_scale * 100.0).round() as u32;
         if let Some(f) = self.formats.borrow().get(&(font, align, wrap, key_scale)) {
             return Some(f.clone());
@@ -131,7 +137,11 @@ impl Gfx {
         let (family, weight, base_size) = match font {
             Font::Ui => (w!("Segoe UI"), DWRITE_FONT_WEIGHT_NORMAL, 12.0 * ts),
             Font::UiSemibold => (w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0 * ts),
-            Font::Small => (w!("Segoe UI"), DWRITE_FONT_WEIGHT_NORMAL, 11.5 * ts.max(1.0)),
+            Font::Small => (
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                11.5 * ts.max(1.0),
+            ),
             Font::Icon16 => (self.icon_family, DWRITE_FONT_WEIGHT_NORMAL, 16.0),
             Font::Icon14 => (self.icon_family, DWRITE_FONT_WEIGHT_NORMAL, 14.0),
             Font::Mono => (self.mono_family, DWRITE_FONT_WEIGHT_NORMAL, 12.0),
@@ -246,7 +256,8 @@ impl Gfx {
     /// Drops stale GPU-side textures when the window goes idle or is minimized.
     pub fn trim_bitmaps(&mut self) {
         let f = self.frame;
-        self.bitmaps.retain(|_, (_, used)| f.saturating_sub(*used) < 4);
+        self.bitmaps
+            .retain(|_, (_, used)| f.saturating_sub(*used) < 4);
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -324,7 +335,8 @@ impl Gfx {
         // Evict GPU bitmaps aggressively to keep idle RAM/VRAM super low.
         if self.bitmaps.len() > 256 {
             let f = self.frame;
-            self.bitmaps.retain(|_, (_, used)| f.saturating_sub(*used) < 25);
+            self.bitmaps
+                .retain(|_, (_, used)| f.saturating_sub(*used) < 25);
         }
         self.set_dpi_scale(scale);
         let s = scale;
@@ -351,7 +363,12 @@ impl Gfx {
                         }
                     }
                 }
-                Cmd::ImageCrop { r, key, opacity, radius } => {
+                Cmd::ImageCrop {
+                    r,
+                    key,
+                    opacity,
+                    radius,
+                } => {
                     if let Some(bmp) = self.bitmap(*key, provider) {
                         if let Some(t) = self.target.as_ref() {
                             draw_bitmap_crop(t, &bmp, *r, s, *opacity, *radius);
@@ -398,7 +415,8 @@ impl Gfx {
                                     &fmt,
                                     &rr,
                                     &t.brush,
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP
+                                        | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                                     DWRITE_MEASURING_MODE_NATURAL,
                                 );
                             }
@@ -474,14 +492,7 @@ fn draw_bitmap(t: &Target, bmp: &ID2D1Bitmap, r: Rect, s: f32, opacity: f32) {
 /// Center-cropped ("cover") bitmap draw for Gallery tiles.
 /// Uses direct `ID2D1RenderTarget::DrawBitmap` with `PushAxisAlignedClip` — zero `CreateBitmapBrush`,
 /// zero `PushLayer`, zero driver layer/cubic-sampler bugs that cause black or solid-color tiles.
-fn draw_bitmap_crop(
-    t: &Target,
-    bmp: &ID2D1Bitmap,
-    r: Rect,
-    s: f32,
-    opacity: f32,
-    _radius: f32,
-) {
+fn draw_bitmap_crop(t: &Target, bmp: &ID2D1Bitmap, r: Rect, s: f32, opacity: f32, _radius: f32) {
     unsafe {
         let size = bmp.GetPixelSize();
         if size.width == 0 || size.height == 0 {
