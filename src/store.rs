@@ -694,3 +694,23 @@ mod tests {
         assert!(db.lookup("keep.jpg", 1, 1, 1).is_some());
     }
 }
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+
+    /// Standard CRC-32 check value.
+    #[test]
+    fn crc32_matches_reference_value() {
+        assert_eq!(crc32(&[b"123456789"]), 0xCBF4_3926);
+        assert_eq!(crc32(&[b"12345", b"6789"]), 0xCBF4_3926, "parts concatenate");
+    }
+
+    #[test]
+    fn parse_kv_skips_comments_and_sections() {
+        let m = parse_kv("a = 1\n# comment\n; other\n[section]\nb=two\nnoequals\n");
+        assert_eq!(m.get("a").map(String::as_str), Some("1"));
+        assert_eq!(m.get("b").map(String::as_str), Some("two"));
+        assert_eq!(m.len(), 2);
+    }
+}

@@ -279,3 +279,15 @@ pub fn get_clipboard_text() -> Option<String> {
         r
     }
 }
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+
+    /// FNV-1a 64-bit reference values.
+    #[test]
+    fn fnv1a64_reference_values() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+}

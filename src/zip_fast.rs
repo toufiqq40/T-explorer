@@ -1948,3 +1948,43 @@ mod stored_entry_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod path_safety_tests {
+    use super::*;
+
+    /// Archive entry names are attacker-controlled; every unsafe form must be refused.
+    #[test]
+    fn unsafe_entry_names_are_rejected() {
+        for bad in [
+            "../evil.txt",
+            "a/../../b",
+            "/abs/x",
+            "\\\\server\\share\\x",
+            "C:/x",
+            "stream.txt:hidden",
+            "CON.txt",
+            "nul",
+            "name.",
+            "trail ",
+            "a?b",
+            "",
+            ".",
+        ] {
+            assert!(safe_rel_path(bad).is_none(), "accepted unsafe name {bad:?}");
+        }
+    }
+
+    #[test]
+    fn plain_nested_names_are_kept() {
+        assert_eq!(safe_rel_path("ok/file.txt"), Some(PathBuf::from(r"ok\file.txt")));
+        assert_eq!(safe_rel_path("./x"), Some(PathBuf::from("x")));
+    }
+
+    #[test]
+    fn reserved_names_match_case_and_extension_insensitively() {
+        assert!(is_reserved_windows_name("nul"));
+        assert!(is_reserved_windows_name("LPT9.log"));
+        assert!(!is_reserved_windows_name("nullable"));
+    }
+}
