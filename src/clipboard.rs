@@ -252,11 +252,13 @@ pub fn spawn_screenshot_watcher(notifier: crate::msg::Notifier) {
         return;
     };
     let shots_dir = pics.join("Screenshots");
-    if !shots_dir.is_dir() {
-        return;
-    }
     std::thread::spawn(move || {
         use std::collections::HashSet;
+        // Windows creates `Pictures\Screenshots` on the first capture, so it may not exist yet at
+        // startup. Check again every 30 s instead of giving up for the whole session.
+        while !shots_dir.is_dir() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
         let snapshot = |dir: &std::path::Path| -> HashSet<PathBuf> {
             std::fs::read_dir(dir)
                 .ok()

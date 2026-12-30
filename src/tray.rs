@@ -2,7 +2,7 @@
 //! (`WH_KEYBOARD_LL`) that intercepts `Win+V` (Clipboard History) and `Win+.` (Emoji Picker)
 //! cleanly even when `TextInputHost.exe` is disabled.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -16,11 +16,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowsHookExW, TrackPopupMenuEx,
-    UnhookWindowsHookEx, HHOOK, HICON, KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP,
-    WM_NULL, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetMessageW, PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowsHookExW, TrackPopupMenuEx, UnhookWindowsHookEx, HHOOK, HICON, KBDLLHOOKSTRUCT,
+    MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 20;
 pub const WM_SHOW_CLIPBOARD: u32 = WM_APP + 21;
@@ -36,8 +37,8 @@ const TRAY_UID: u32 = 1001;
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static KEY_HOOK: AtomicIsize = AtomicIsize::new(0);
-static LWIN_DOWN: AtomicBool = AtomicBool::new(false);
-static RWIN_DOWN: AtomicBool = AtomicBool::new(false);
+/// Thread id of the thread that owns the keyboard hook (0 = none).
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
 fn tip_buf(s: &str) -> [u16; 128] {
     let mut buf = [0u16; 128];
@@ -155,21 +156,11 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
         let msg = wparam.0 as u32;
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-        let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-        if kb.vkCode == VK_LWIN.0 as u32 {
-            LWIN_DOWN.store(is_down && !is_up, Ordering::Relaxed);
-        } else if kb.vkCode == VK_RWIN.0 as u32 {
-            RWIN_DOWN.store(is_down && !is_up, Ordering::Relaxed);
-        } else if is_down {
-            // Rely on live hardware/OS state to avoid stuck Win flags after Win+L / UAC desktop switches.
+        // Win state comes from live OS state (GetAsyncKeyState), so it cannot get stuck after
+        // Win+L or a UAC desktop switch.
+        if is_down && kb.vkCode != VK_LWIN.0 as u32 && kb.vkCode != VK_RWIN.0 as u32 {
             let lwin_async = GetAsyncKeyState(VK_LWIN.0 as i32) < 0;
             let rwin_async = GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
-            if !lwin_async {
-                LWIN_DOWN.store(false, Ordering::Relaxed);
-            }
-            if !rwin_async {
-                RWIN_DOWN.store(false, Ordering::Relaxed);
-            }
             let win_down = lwin_async || rwin_async;
             if win_down {
                 let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
@@ -199,22 +190,42 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
 }
 
 /// Installs the lightweight in-process `WH_KEYBOARD_LL` hook for `Win+V` and `Win+.`.
-/// Uses zero DLL injection and 0% idle CPU.
+///
+/// The hook lives on its own thread with a message loop. Windows calls a low-level hook back on
+/// the thread that installed it, and drops the hook if that thread is slow to answer. Running it
+/// on the UI thread would let a busy UI (a big folder listing, a repaint) make the system drop
+/// the hook silently, so it runs on a dedicated thread that does nothing else.
 pub fn install_hotkeys(hwnd: HWND, instance: HINSTANCE) {
     uninstall_hotkeys();
     TARGET_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-    unsafe {
-        if let Ok(hh) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook_proc), Some(instance), 0) {
-            KEY_HOOK.store(hh.0 as isize, Ordering::Relaxed);
-        }
-    }
+    let instance_raw = instance.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let module = HINSTANCE(instance_raw as *mut _);
+        let Ok(hh) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook_proc), Some(module), 0) else {
+            return;
+        };
+        KEY_HOOK.store(hh.0 as isize, Ordering::Relaxed);
+        HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
+        // Pump messages until uninstall posts WM_QUIT. The hook is called during this loop.
+        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+        // Only clear the shared state if it still refers to this hook.
+        let _ = KEY_HOOK.compare_exchange(hh.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = HOOK_THREAD.compare_exchange(
+            GetCurrentThreadId(),
+            0,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        let _ = UnhookWindowsHookEx(hh);
+    });
 }
 
 pub fn uninstall_hotkeys() {
-    let raw = KEY_HOOK.swap(0, Ordering::Relaxed);
-    if raw != 0 {
+    let tid = HOOK_THREAD.swap(0, Ordering::Relaxed);
+    if tid != 0 {
         unsafe {
-            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
     }
 }

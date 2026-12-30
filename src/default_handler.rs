@@ -288,6 +288,10 @@ fn restore_or_delete_default_keys() {
         } else {
             delete_key_tree(subkey);
         }
+        // The saved values have been applied (or there were none). Remove them so a later
+        // enable/disable cycle does not restore values captured long ago.
+        delete_value(KEY_BACKUP, PCWSTR(def_name.as_ptr()));
+        delete_value(KEY_BACKUP, PCWSTR(del_name.as_ptr()));
     }
 }
 

@@ -22,18 +22,32 @@ use crate::msg::{Msg, Notifier};
 use crate::platform::long_path;
 
 pub struct Watcher {
-    stop: HANDLE,
+    stop: Arc<EventHandle>,
     stopped: Arc<AtomicBool>,
 }
 
-// The event handle is only signaled/closed, which is thread-safe.
-unsafe impl Send for Watcher {}
+/// An event handle shared by the watcher and its worker thread. It is closed only when the last
+/// owner drops it, so `SetEvent` can never hit a handle the worker already closed (and whose
+/// number Windows may have reused for something else).
+struct EventHandle(HANDLE);
+
+// The event handle is only signaled, waited on and closed, which is thread-safe.
+unsafe impl Send for EventHandle {}
+unsafe impl Sync for EventHandle {}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 impl Drop for Watcher {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
         unsafe {
-            let _ = SetEvent(self.stop);
+            let _ = SetEvent(self.stop.0);
         }
     }
 }
@@ -63,14 +77,17 @@ pub fn watch(dir: &Path, tab: u64, gen: u64, notifier: Notifier) -> Option<Watch
             return None;
         };
         let stopped = Arc::new(AtomicBool::new(false));
-        let (dir_h, stop_h, ev_h) = (SendHandle(h), SendHandle(stop), SendHandle(io_event));
+        let stop = Arc::new(EventHandle(stop));
+        let (dir_h, ev_h) = (SendHandle(h), SendHandle(io_event));
         let stopped2 = stopped.clone();
+        let stop2 = stop.clone();
         std::thread::spawn(move || {
-            let (dir_h, stop_h, ev_h) = (dir_h, stop_h, ev_h);
+            let (dir_h, ev_h) = (dir_h, ev_h);
+            let stop_h = stop2;
             run(dir_h.0, stop_h.0, ev_h.0, tab, gen, notifier, stopped2);
             let _ = CloseHandle(dir_h.0);
             let _ = CloseHandle(ev_h.0);
-            let _ = CloseHandle(stop_h.0);
+            // `stop_h` drops here; the event closes once the watcher is gone too.
         });
         Some(Watcher { stop, stopped })
     }

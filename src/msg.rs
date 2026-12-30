@@ -14,6 +14,14 @@ use crate::scene::ImageKey;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 
 pub enum Msg {
+    /// Subfolders for a breadcrumb drop-down, listed off the UI thread. `cur` is the folder the
+    /// tab is showing (its crumb is ticked).
+    CrumbMenu {
+        dirs: Vec<(std::path::PathBuf, String)>,
+        cur: Option<std::path::PathBuf>,
+        x: f32,
+        y: f32,
+    },
     /// A folder listing finished (or failed).
     Listed {
         tab: u64,

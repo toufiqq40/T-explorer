@@ -46,6 +46,18 @@ fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
         .is_some_and(|rest| rest.starts_with('\\'))
 }
 
+/// True when `a` and `b` name the same folder. Compares normalized Windows paths, so
+/// `C:\Foo\` and `c:/foo` count as equal.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
 fn is_reparse_point(p: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     std::fs::symlink_metadata(p)
@@ -396,7 +408,7 @@ pub fn fast_copy(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
             if ctrl.is_cancelled() || !s.exists() {
                 continue;
             }
-            let same_dir = s.parent() == Some(dst_dir.as_path());
+            let same_dir = s.parent().is_some_and(|p| same_folder(p, &dst_dir));
             let name = s
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -471,7 +483,7 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 continue;
             }
             if let Some(parent) = s.parent() {
-                if parent == dst_dir {
+                if same_folder(parent, &dst_dir) {
                     continue;
                 }
                 refresh.push(parent.to_path_buf());

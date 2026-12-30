@@ -416,6 +416,12 @@ impl ThumbDb {
     pub fn prune(&mut self, keep: &dyn Fn(&str) -> bool) {
         let gone: Vec<String> = self.index.keys().filter(|k| !keep(k)).cloned().collect();
         for k in gone {
+            // Write a tombstone so the next scan does not resurrect the thumbnail from the
+            // older THUMB record. Best effort: if the append fails, the index still forgets it
+            // for this session.
+            if let Err(e) = self.append(K_DELETE, k.as_bytes(), &[]) {
+                eprintln!("thumbs26: could not write tombstone: {e}");
+            }
             if let Some(old) = self.index.remove(&k) {
                 self.live -= old.record_len;
                 self.dead += old.record_len;
@@ -647,5 +653,20 @@ mod tests {
         let mut db = ThumbDb::open(&p, "C:\\w");
         assert!(db.put("a", 1, 1, 1, 1, 1, ThumbFmt::Jpeg, b"x").is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"something else entirely, not ours");
+    }
+
+    #[test]
+    fn pruned_thumbnails_stay_gone_after_reopen() {
+        let p = tmp("prune");
+        {
+            let mut db = ThumbDb::open(&p, "C:\\prune");
+            db.put("keep.jpg", 1, 1, 256, 1, 1, ThumbFmt::Jpeg, b"keep").unwrap();
+            db.put("gone.jpg", 2, 2, 256, 1, 1, ThumbFmt::Jpeg, b"gone").unwrap();
+            db.prune(&|n| n == "keep.jpg");
+        }
+        // The tombstone must survive a rescan, otherwise the old THUMB record comes back.
+        let mut db = ThumbDb::open(&p, "C:\\prune");
+        assert!(db.lookup("gone.jpg", 2, 2, 1).is_none(), "pruned thumb resurrected");
+        assert!(db.lookup("keep.jpg", 1, 1, 1).is_some());
     }
 }

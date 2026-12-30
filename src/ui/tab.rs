@@ -1228,6 +1228,7 @@ impl App {
                 Msg::QuickAccess(items) => {
                     self.nav.set_quick_access(items);
                 }
+                Msg::CrumbMenu { dirs, cur, x, y } => self.on_crumb_menu(dirs, cur, x, y),
                 Msg::TrashChanged => {
                     for ti in 0..self.tabs.len() {
                         if matches!(self.tabs[ti].loc, Location::RecycleBin | Location::Gallery) {
