@@ -1,18 +1,16 @@
 name: Test
 
 # Runs the test suite on demand from the Actions tab ("Run workflow").
-# Builds nothing for release and publishes nothing.
-# With `apply_format` set, it runs `cargo fmt --all` and commits the result to the branch.
+# Builds nothing for release and publishes nothing, and never writes to the repository.
+#
+# Formatting is checked, not repaired: `cargo fmt --all -- --check` prints the exact file, line and
+# replacement layout, so the fix is `cargo fmt --all` locally (or by hand from that diff). A job
+# that reformatted and pushed would also make its own Format check incapable of failing.
 on:
   workflow_dispatch:
-    inputs:
-      apply_format:
-        description: "Apply rustfmt and commit the result to this branch"
-        type: boolean
-        default: false
 
 permissions:
-  contents: write
+  contents: read
   # Lets the "Publish failing test output" step attach the log to the Checks tab.
   checks: write
 
@@ -27,24 +25,6 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Apply rustfmt
-        if: inputs.apply_format
-        run: cargo fmt --all
-
-      - name: Commit formatting
-        if: inputs.apply_format
-        shell: bash
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git diff --quiet; then
-            echo "Already formatted."
-          else
-            git add -A
-            git commit -m "Apply rustfmt"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-          fi
 
       - name: Format check
         run: cargo fmt --all -- --check
