@@ -877,6 +877,58 @@ mod path_rule_tests {
         dir
     }
 
+    /// A file another program holds open must not fail the whole copy: Explorer asks, and Skip
+    /// leaves the rest of the job running. `share_mode(0)` denies every further open, which is
+    /// what makes `CopyFileExW` return ERROR_SHARING_VIOLATION here.
+    #[test]
+    fn locked_file_asks_and_skip_lets_the_job_finish() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = scratch("locked");
+        let src = dir.join("held.txt");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(&src, b"keep out").unwrap();
+        let _hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&src)
+            .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        fast_copy(vec![src.clone()], out.clone(), Notifier::new(tx));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(25);
+        let mut asked = false;
+        let mut finished = false;
+        while Instant::now() < deadline && !finished {
+            let msg = match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(m) => m,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            match msg {
+                Msg::JobLocked(l) => {
+                    asked = true;
+                    assert_eq!(l.file_name, "held.txt");
+                    if let Some(ctrl) = ops::get(l.id) {
+                        ctrl.resolve_locked(LockAction::Skip);
+                    }
+                }
+                Msg::JobDone { .. } => finished = true,
+                _ => {}
+            }
+        }
+        assert!(asked, "the locked file never raised a question");
+        assert!(finished, "the job never finished after Skip");
+        assert!(
+            !out.join("held.txt").exists(),
+            "Skip must not write the file"
+        );
+        drop(_hold);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn same_or_descendant_respects_separator_boundaries() {
         assert!(is_same_or_descendant(
