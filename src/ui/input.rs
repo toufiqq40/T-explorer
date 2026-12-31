@@ -1037,13 +1037,7 @@ impl App {
                 }
             }
             Hit::JobCancel(id) => {
-                if let Some(ctrl) = crate::ops::get(id) {
-                    ctrl.cancel();
-                }
-                self.jobs.retain(|j| j.id != id);
-                if self.active_conflict.as_ref().is_some_and(|c| c.id == id) {
-                    self.active_conflict = None;
-                }
+                self.cancel_job(id);
                 if self.jobs.is_empty() {
                     self.jobs_minimized = false;
                 }
@@ -1070,6 +1064,37 @@ impl App {
             }
             Hit::ConflictChoice(id, choice) => {
                 self.answer_conflict(id, choice);
+            }
+            Hit::ConflictCompare(_) => {
+                self.conflict_compare = true;
+                self.conflict_pick = crate::ops::ConflictChoice::Replace;
+                self.invalidate();
+            }
+            Hit::ConflictPick(choice) => {
+                self.conflict_pick = choice;
+                self.invalidate();
+            }
+            Hit::ConflictSkipSame => {
+                if let Some(id) = self.active_conflict.as_ref().map(|c| c.id) {
+                    if let Some(ctrl) = crate::ops::get(id) {
+                        let on = !ctrl.skip_identical();
+                        ctrl.set_skip_identical(on);
+                    }
+                }
+                self.invalidate();
+            }
+            Hit::ConflictContinue => {
+                if let Some(conf) = self.active_conflict.clone() {
+                    let pick = self.conflict_pick;
+                    self.conflict_compare = false;
+                    self.answer_conflict(conf.id, pick);
+                }
+            }
+            Hit::ConflictCompareCancel => {
+                if let Some(id) = self.active_conflict.as_ref().map(|c| c.id) {
+                    self.cancel_job(id);
+                    self.invalidate();
+                }
             }
             Hit::CtxBackdrop => {
                 self.ctx_menu = None;
@@ -1884,6 +1909,15 @@ impl App {
             return;
         }
         if let Some(conf) = self.active_conflict.clone() {
+            if self.conflict_compare {
+                // The compare view answers with Continue / Cancel only.
+                match vk {
+                    VK_RETURN => self.click_conflict_continue(),
+                    VK_ESCAPE => self.click_conflict_cancel(conf.id),
+                    _ => return,
+                }
+                return;
+            }
             match vk {
                 VK_RETURN => {
                     self.answer_conflict(conf.id, crate::ops::ConflictChoice::Replace);
@@ -3851,6 +3885,31 @@ impl App {
 
     /// Applies the user's choice to a pending copy/move conflict, honouring the
     /// "Do this for all conflicts" checkbox exactly like Explorer's dialog does.
+    /// Cancels one background job and dismisses anything waiting on it.
+    pub fn cancel_job(&mut self, id: u64) {
+        if let Some(ctrl) = crate::ops::get(id) {
+            ctrl.cancel();
+        }
+        self.jobs.retain(|j| j.id != id);
+        if self.active_conflict.as_ref().is_some_and(|c| c.id == id) {
+            self.active_conflict = None;
+            self.conflict_compare = false;
+        }
+    }
+
+    fn click_conflict_continue(&mut self) {
+        if let Some(conf) = self.active_conflict.clone() {
+            let pick = self.conflict_pick;
+            self.conflict_compare = false;
+            self.answer_conflict(conf.id, pick);
+        }
+    }
+
+    fn click_conflict_cancel(&mut self, id: u64) {
+        self.conflict_compare = false;
+        self.cancel_job(id);
+    }
+
     fn answer_conflict(&mut self, id: u64, choice: crate::ops::ConflictChoice) {
         let apply_all = self.conflict_apply_all;
         self.active_conflict = None;

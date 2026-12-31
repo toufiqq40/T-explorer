@@ -404,12 +404,18 @@ pub(crate) fn resolve_dest_conflict(
             .or_else(|| Some(numbered_copy_dest(&dst.parent()?, &dst_name, src.is_dir())));
     }
     let src_size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    let src_label = src
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let choice = ask_conflict(
         ctrl,
         notifier,
         dst_name.clone(),
         src_size,
         filetime_of(src),
+        src_label,
         &dst,
         remaining,
     )?;
@@ -432,6 +438,7 @@ pub(crate) fn ask_conflict(
     file_name: String,
     src_size: u64,
     src_mtime: u64,
+    src_label: String,
     dst: &Path,
     remaining: usize,
 ) -> Option<ConflictChoice> {
@@ -442,6 +449,11 @@ pub(crate) fn ask_conflict(
             return Some(c);
         }
         let dst_size = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+        // Ticked in Explorer's compare view: identical files are skipped without asking again.
+        let dst_mtime = filetime_of(dst);
+        if ctrl.skip_identical() && dst_size == src_size && dst_mtime == src_mtime {
+            return Some(ConflictChoice::Skip);
+        }
         let dst_folder = dst
             .parent()
             .and_then(|p| p.file_name())
@@ -453,8 +465,9 @@ pub(crate) fn ask_conflict(
             src_size,
             dst_size,
             src_mtime,
-            dst_mtime: filetime_of(dst),
+            dst_mtime,
             dst_folder,
+            src_label,
             remaining,
         }));
         ctrl.wait_conflict()

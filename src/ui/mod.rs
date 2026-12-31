@@ -227,6 +227,13 @@ pub enum Hit {
     JobsCancelAll,
     ConflictChoice(u64, crate::ops::ConflictChoice),
     ConflictApplyAll,
+    /// "Compare info for both files" opens Explorer's second window.
+    ConflictCompare(u64),
+    /// Which side to keep inside the compare view.
+    ConflictPick(crate::ops::ConflictChoice),
+    ConflictSkipSame,
+    ConflictContinue,
+    ConflictCompareCancel,
     Command(Cmd),
     Nav(usize),
     NavExpand(usize),
@@ -296,6 +303,11 @@ impl Hit {
                 | Hit::JobsCancelAll
                 | Hit::ConflictChoice(_, _)
                 | Hit::ConflictApplyAll
+                | Hit::ConflictCompare(_)
+                | Hit::ConflictPick(_)
+                | Hit::ConflictSkipSame
+                | Hit::ConflictContinue
+                | Hit::ConflictCompareCancel
                 | Hit::Command(_)
                 | Hit::Nav(_)
                 | Hit::NavExpand(_)
@@ -581,6 +593,11 @@ pub struct App {
     pub jobs: Vec<crate::ops::JobProgress>,
     pub jobs_minimized: bool,
     pub active_conflict: Option<crate::ops::JobConflict>,
+    /// True while the wider "Which files do you want to keep?" compare view is shown instead of
+    /// the Replace-or-Skip card.
+    pub conflict_compare: bool,
+    /// The side selected in the compare view; Continue applies it.
+    pub conflict_pick: crate::ops::ConflictChoice,
     pub conflict_apply_all: bool,
     /// Pending slow-click inline rename (item position).
     pub rename_pending_pos: Option<usize>,
@@ -653,6 +670,8 @@ impl App {
             jobs: Vec::new(),
             jobs_minimized: false,
             active_conflict: None,
+            conflict_compare: false,
+            conflict_pick: crate::ops::ConflictChoice::Replace,
             conflict_apply_all: false,
             rename_pending_pos: None,
             open_anim: 0.0,

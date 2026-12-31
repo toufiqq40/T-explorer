@@ -609,6 +609,10 @@ fn extract_zip_parallel(
     }
 
     let total_files = files.len();
+    let zip_label = zip_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".into());
     let done_bytes = Arc::new(AtomicU64::new(0));
     let done_files = Arc::new(AtomicUsize::new(0));
     let current_name = Arc::new(Mutex::new(String::new()));
@@ -737,6 +741,7 @@ fn extract_zip_parallel(
                                 file_name.clone(),
                                 item.uncompressed,
                                 dos_to_filetime(item.dos_date, item.dos_time),
+                                zip_label.clone(),
                                 &dst,
                                 remaining,
                             );

@@ -1357,6 +1357,12 @@ impl App {
                     }
                 }
                 Msg::JobConflict(c) => {
+                    // A conflict for the next file keeps the compare view open; a different job
+                    // starts from the plain Replace-or-Skip card again.
+                    if !self.active_conflict.as_ref().is_some_and(|p| p.id == c.id) {
+                        self.conflict_compare = false;
+                        self.conflict_pick = crate::ops::ConflictChoice::Replace;
+                    }
                     self.active_conflict = Some(c);
                     self.conflict_apply_all = false;
                 }
@@ -1368,6 +1374,7 @@ impl App {
                     self.jobs.retain(|j| j.id != id);
                     if self.active_conflict.as_ref().is_some_and(|c| c.id == id) {
                         self.active_conflict = None;
+                        self.conflict_compare = false;
                     }
                     invalidate_folder_sizes(&folders);
                     for (p, sz) in &computed_sizes {

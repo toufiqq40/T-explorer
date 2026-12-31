@@ -34,6 +34,9 @@ pub struct JobControl {
     pub kind: JobKind,
     pub paused: AtomicBool,
     pub cancelled: AtomicBool,
+    /// Explorer's compare view offers "Skip file(s) with the same date and size"; once ticked,
+    /// identical items are skipped without another question.
+    skip_identical: AtomicBool,
     conflict: (Mutex<ConflictSlot>, Condvar),
     /// Serializes the conflict dialog across the worker threads of one job. The UI keeps a single
     /// card, so two threads asking at once would overwrite one another and leave the loser waiting
@@ -48,11 +51,20 @@ impl JobControl {
             kind,
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            skip_identical: AtomicBool::new(false),
             conflict: (Mutex::new(ConflictSlot::default()), Condvar::new()),
             conflict_gate: Mutex::new(()),
         });
         register(ctrl.clone());
         ctrl
+    }
+
+    pub fn skip_identical(&self) -> bool {
+        self.skip_identical.load(Ordering::Relaxed)
+    }
+
+    pub fn set_skip_identical(&self, on: bool) {
+        self.skip_identical.store(on, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -209,6 +221,9 @@ pub struct JobConflict {
     pub dst_mtime: u64,
     /// Destination folder name, used in the "The destination already has a file named ..." line.
     pub dst_folder: String,
+    /// Where the incoming version came from (source folder, or the archive for an extract), shown
+    /// as Explorer's "Files from ..." column in the compare view.
+    pub src_label: String,
     /// Conflicts still queued behind this one (Explorer pluralises its buttons with it).
     pub remaining: usize,
 }
