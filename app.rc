@@ -1,5 +1,10 @@
 // Windows resources embedded into T-explorer.exe (compiled by build.rs, which defines
 // VERSION_NUM and VERSION_STR from Cargo.toml).
+// RT_MANIFEST (24) with the CREATEPROCESS id (1): this replaces the linker's default manifest,
+// so it must keep everything the default already provided (asInvoker, supportedOS) and adds
+// longPathAware on top. See app.manifest.
+1 24 "app.manifest"
+
 1 ICON "assets/t-explorer.ico"
 
 1 VERSIONINFO

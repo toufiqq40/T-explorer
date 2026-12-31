@@ -359,6 +359,31 @@ pub fn file_in_use_by(path: &Path) -> Option<String> {
 mod hash_tests {
     use super::*;
 
+    #[test]
+    fn the_embedded_manifest_allows_paths_beyond_max_path() {
+        // A tree whose deepest file path is longer than 260 characters can only be created when the
+        // process is long-path aware, which app.manifest declares (build.rs links that resource into
+        // the test binary as well). If it ever stops being embedded, this fails here instead of
+        // failing for a user inside a deep folder.
+        let root = std::env::temp_dir().join(format!("tx-longpath-{}", std::process::id()));
+        let mut deep = root.clone();
+        for i in 0..12 {
+            deep.push(format!("segment-{i:02}-aaaaaaaaaaaaaaaa"));
+        }
+        let file = deep.join("target.txt");
+        assert!(
+            file.to_string_lossy().chars().count() > 260,
+            "the test must actually exceed MAX_PATH: {}",
+            file.display()
+        );
+        let written = std::fs::create_dir_all(&deep).and_then(|_| std::fs::write(&file, b"deep"));
+        let read_back = std::fs::read_to_string(&file);
+        let cleaned = std::fs::remove_dir_all(&root);
+        assert!(written.is_ok(), "create/write beyond MAX_PATH failed: {written:?}");
+        assert_eq!(read_back.as_deref().ok(), Some("deep"));
+        assert!(cleaned.is_ok(), "cleanup failed: {cleaned:?}");
+    }
+
     /// FNV-1a 64-bit reference values.
     #[test]
     fn fnv1a64_reference_values() {
