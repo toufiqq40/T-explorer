@@ -250,7 +250,7 @@ fn delete_key_tree(subkey: PCWSTR) {
 /// survives because it is not empty.
 fn delete_key_if_empty(subkey: PCWSTR) {
     unsafe {
-        let _ = RegDeleteKeyExW(HKEY_CURRENT_USER, subkey, KEY_WOW64_64KEY, None);
+        let _ = RegDeleteKeyExW(HKEY_CURRENT_USER, subkey, KEY_WOW64_64KEY.0, None);
     }
 }
 
