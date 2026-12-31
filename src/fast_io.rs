@@ -22,7 +22,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use crate::msg::{Msg, Notifier};
-use crate::ops::{self, ConflictChoice, JobConflict, JobControl, JobKind, JobProgress};
+use crate::ops::{
+    self, ConflictChoice, JobConflict, JobControl, JobKind, JobLocked, JobProgress, LockAction,
+};
 use crate::platform::{from_wide, long_path};
 
 /// Returns true if `src` is the same path as `dst` or an ancestor directory of `dst`.
@@ -308,6 +310,21 @@ struct CopyBatchCtx<'a> {
     notifier: &'a Notifier,
 }
 
+/// Explorer's "file is open" question for one file, answered by the UI on the same job handle the
+/// conflict card uses.
+fn ask_locked(batch: &CopyBatchCtx<'_>, src: &Path, remaining: usize) -> LockAction {
+    let file_name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    batch.notifier.send(Msg::JobLocked(JobLocked {
+        id: batch.ctrl.id,
+        file_name,
+        remaining,
+    }));
+    batch.ctrl.wait_locked()
+}
+
 fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
     if !batch.ctrl.wait_if_paused() {
         return false;
@@ -334,16 +351,48 @@ fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
     let ws = long_path(src);
     let wd = long_path(dst);
     let mut cancel_flag = BOOL(0);
-    let ok = unsafe {
-        CopyFileExW(
-            PCWSTR(ws.as_ptr()),
-            PCWSTR(wd.as_ptr()),
-            Some(copy_progress_cb),
-            Some(&mut ctx as *mut _ as *const c_void),
-            Some(&mut cancel_flag),
-            COPYFILE_FLAGS(0),
-        )
-        .is_ok()
+    let ok = 'copy: loop {
+        cancel_flag = BOOL(0);
+        let res = unsafe {
+            CopyFileExW(
+                PCWSTR(ws.as_ptr()),
+                PCWSTR(wd.as_ptr()),
+                Some(copy_progress_cb),
+                Some(&mut ctx as *mut _ as *const c_void),
+                Some(&mut cancel_flag),
+                COPYFILE_FLAGS(0),
+            )
+        };
+        match res {
+            Ok(()) => break 'copy true,
+            Err(e) => {
+                // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION: Explorer asks what to do instead
+                // of dropping the file on the floor. Any other error keeps failing as before.
+                let code = (e.code().0 & 0x0000_FFFF) as u32;
+                if !matches!(code, 32 | 33) || batch.ctrl.is_cancelled() {
+                    break 'copy false;
+                }
+                let remaining = batch
+                    .totals
+                    .total_files
+                    .saturating_sub(batch.totals.files_base + batch.done_files.load(Ordering::Relaxed));
+                match ask_locked(batch, src, remaining) {
+                    LockAction::Retry => continue 'copy,
+                    LockAction::Cancel => {
+                        batch.ctrl.cancel();
+                        break 'copy false;
+                    }
+                    LockAction::Skip => {
+                        // Explorer moves on: the file is not copied, but it is not a failure and it
+                        // still uses its share of the progress bar.
+                        let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+                        batch.done_bytes.fetch_add(size, Ordering::Relaxed);
+                        batch.done_files.fetch_add(1, Ordering::Relaxed);
+                        break 'copy true;
+                    }
+                }
+            }
+        }
     };
     if ok {
         let df = batch.done_files.fetch_add(1, Ordering::Relaxed) + 1;

@@ -1356,6 +1356,9 @@ impl App {
                         self.jobs.push(p);
                     }
                 }
+                Msg::JobLocked(l) => {
+                    self.active_locked = Some(l);
+                }
                 Msg::JobConflict(c) => {
                     // A conflict for the next file keeps the compare view open; a different job
                     // starts from the plain Replace-or-Skip card again.
@@ -1375,6 +1378,9 @@ impl App {
                     if self.active_conflict.as_ref().is_some_and(|c| c.id == id) {
                         self.active_conflict = None;
                         self.conflict_compare = false;
+                    }
+                    if self.active_locked.as_ref().is_some_and(|l| l.id == id) {
+                        self.active_locked = None;
                     }
                     invalidate_folder_sizes(&folders);
                     for (p, sz) in &computed_sizes {

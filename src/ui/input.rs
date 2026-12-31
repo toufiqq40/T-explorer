@@ -1057,8 +1057,12 @@ impl App {
                 }
                 self.jobs.clear();
                 self.active_conflict = None;
+                self.active_locked = None;
                 self.jobs_minimized = false;
             }
+            Hit::LockedRetry => self.answer_locked(crate::ops::LockAction::Retry),
+            Hit::LockedSkip => self.answer_locked(crate::ops::LockAction::Skip),
+            Hit::LockedCancel => self.answer_locked(crate::ops::LockAction::Cancel),
             Hit::ConflictApplyAll => {
                 self.conflict_apply_all = !self.conflict_apply_all;
             }
@@ -1895,6 +1899,15 @@ impl App {
             match vk {
                 VK_RETURN => self.run_confirm_delete(),
                 VK_ESCAPE => self.confirm_del = None,
+                _ => return,
+            }
+            return;
+        }
+        // Explorer's "File In Use" question: Enter retries, Escape cancels the whole operation.
+        if self.active_locked.is_some() {
+            match vk {
+                VK_RETURN => self.answer_locked(crate::ops::LockAction::Retry),
+                VK_ESCAPE => self.answer_locked(crate::ops::LockAction::Cancel),
                 _ => return,
             }
             return;
@@ -3885,6 +3898,18 @@ impl App {
 
     /// Applies the user's choice to a pending copy/move conflict, honouring the
     /// "Do this for all conflicts" checkbox exactly like Explorer's dialog does.
+    /// Answers the "file is open in another program" question. Retry sends the worker back to
+    /// CopyFileExW, which asks again if the file is still held; Cancel ends the whole job.
+    fn answer_locked(&mut self, action: crate::ops::LockAction) {
+        let Some(locked) = self.active_locked.take() else {
+            return;
+        };
+        if let Some(ctrl) = crate::ops::get(locked.id) {
+            ctrl.resolve_locked(action);
+        }
+        self.invalidate();
+    }
+
     /// Cancels one background job and dismisses anything waiting on it.
     pub fn cancel_job(&mut self, id: u64) {
         if let Some(ctrl) = crate::ops::get(id) {
@@ -3894,6 +3919,9 @@ impl App {
         if self.active_conflict.as_ref().is_some_and(|c| c.id == id) {
             self.active_conflict = None;
             self.conflict_compare = false;
+        }
+        if self.active_locked.as_ref().is_some_and(|l| l.id == id) {
+            self.active_locked = None;
         }
     }
 

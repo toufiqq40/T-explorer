@@ -225,6 +225,9 @@ pub enum Hit {
     JobsMinimize,
     JobsRestore,
     JobsCancelAll,
+    LockedRetry,
+    LockedSkip,
+    LockedCancel,
     ConflictChoice(u64, crate::ops::ConflictChoice),
     ConflictApplyAll,
     /// "Compare info for both files" opens Explorer's second window.
@@ -301,6 +304,9 @@ impl Hit {
                 | Hit::JobsMinimize
                 | Hit::JobsRestore
                 | Hit::JobsCancelAll
+                | Hit::LockedRetry
+                | Hit::LockedSkip
+                | Hit::LockedCancel
                 | Hit::ConflictChoice(_, _)
                 | Hit::ConflictApplyAll
                 | Hit::ConflictCompare(_)
@@ -595,6 +601,8 @@ pub struct App {
     pub active_conflict: Option<crate::ops::JobConflict>,
     /// True while the wider "Which files do you want to keep?" compare view is shown instead of
     /// the Replace-or-Skip card.
+    /// Explorer's "file is open in another program" question, answered Try again / Skip / Cancel.
+    pub active_locked: Option<crate::ops::JobLocked>,
     pub conflict_compare: bool,
     /// The side selected in the compare view; Continue applies it.
     pub conflict_pick: crate::ops::ConflictChoice,
@@ -670,6 +678,7 @@ impl App {
             jobs: Vec::new(),
             jobs_minimized: false,
             active_conflict: None,
+            active_locked: None,
             conflict_compare: false,
             conflict_pick: crate::ops::ConflictChoice::Replace,
             conflict_apply_all: false,
@@ -854,6 +863,7 @@ impl App {
             self.confirm_ext = None;
             self.confirm_del = None;
             self.rename_ask = None;
+            self.active_locked = None;
         }
         self.release_thumbnails();
         self.sync_title();
@@ -871,6 +881,7 @@ impl App {
             self.confirm_ext = None;
             self.confirm_del = None;
             self.rename_ask = None;
+            self.active_locked = None;
             self.active = i;
             self.sync_title();
             self.request_thumbnails();

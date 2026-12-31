@@ -178,6 +178,10 @@ impl App {
         if !self.jobs.is_empty() || self.active_conflict.is_some() {
             self.paint_jobs_popup(s, m, w, h);
         }
+        if self.active_locked.is_some() {
+            self.paint_locked_card(s, m, w, h);
+            return;
+        }
         if self.rename_ask.is_some() {
             self.paint_rename_ask(s, m, w, h);
             return;
@@ -2379,6 +2383,107 @@ impl App {
         self.hit(no_r, Hit::DelWarnNo);
     }
 
+    /// Explorer's locked-file question: "The action can't be completed because the file is open in
+    /// another program" with Try again / Skip / Cancel.
+    fn paint_locked_card(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
+        let Some(locked) = self.active_locked.clone() else {
+            return;
+        };
+        let th = self.theme.clone();
+        let full = Rect::new(0.0, 0.0, w, h);
+        s.fill(full, rgba(0, 0, 0, if th.dark { 0.62 } else { 0.30 }));
+        self.hit(full, Hit::None);
+
+        let cw = 440.0f32.min((w - 40.0).max(240.0));
+        let ch = 208.0;
+        let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
+        let bg = if th.dark && th.content.r < 0.05 {
+            rgba(18, 18, 18, 1.0)
+        } else if th.dark {
+            rgba(40, 40, 40, 1.0)
+        } else {
+            rgba(250, 250, 250, 1.0)
+        };
+        s.round(card.offset(0.0, 6.0), 10.0, rgba(0, 0, 0, 0.45));
+        s.round(card, 10.0, bg);
+        s.stroke(card, 10.0, 1.0, th.divider.with_alpha(2.0));
+        self.hit(card, Hit::None);
+
+        s.glyph(
+            Rect::xywh(card.l + 20.0, card.t + 18.0, 24.0, 24.0),
+            '\u{E783}',
+            Font::Icon16,
+            rgba(245, 190, 65, 1.0),
+        );
+        s.text(
+            Rect::new(card.l + 52.0, card.t + 16.0, card.r - 20.0, card.t + 44.0),
+            "File In Use",
+            Font::UiSemibold,
+            th.text,
+            Align::Left,
+        );
+        s.text_wrap(
+            Rect::new(card.l + 22.0, card.t + 48.0, card.r - 22.0, card.t + 92.0),
+            "The action can\'t be completed because the file is open in another program. Close the file and then try again.",
+            Font::Small,
+            th.text,
+        );
+        s.text(
+            Rect::new(card.l + 22.0, card.t + 94.0, card.r - 22.0, card.t + 110.0),
+            locked.file_name,
+            Font::Small,
+            th.text_dim,
+            Align::Left,
+        );
+
+        let plural = locked.remaining > 0;
+        let rows: [(Hit, &str, bool); 3] = [
+            (Hit::LockedRetry, "Try again", true),
+            (
+                Hit::LockedSkip,
+                if plural {
+                    "Skip these files"
+                } else {
+                    "Skip this file"
+                },
+                false,
+            ),
+            (Hit::LockedCancel, "Cancel", false),
+        ];
+        let row_w = cw - 40.0;
+        let first_row = card.t + 116.0;
+        for (idx, (hit, lbl, primary)) in rows.into_iter().enumerate() {
+            let br = Rect::xywh(card.l + 20.0, first_row + idx as f32 * 30.0, row_w, 26.0);
+            let fill = if primary {
+                if self.hover == hit {
+                    th.accent
+                } else {
+                    th.accent.with_alpha(0.86)
+                }
+            } else if self.hover == hit {
+                th.item_hover
+            } else {
+                rgba(128, 128, 128, 0.12)
+            };
+            s.round(br, 5.0, fill);
+            if !primary {
+                s.stroke(br, 5.0, 1.0, th.divider);
+            }
+            s.text(
+                Rect::new(br.l + 12.0, br.t, br.r - 12.0, br.b),
+                lbl,
+                Font::Small,
+                if primary {
+                    rgba(255, 255, 255, 1.0)
+                } else {
+                    th.text
+                },
+                Align::Left,
+            );
+            self.hit(br, hit);
+        }
+    }
+
     /// Explorer's rename collision prompt: "An item named ... already exists in this location. Do
     /// you want to replace it?" with Yes / No.
     fn paint_rename_ask(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
@@ -2805,7 +2910,7 @@ impl App {
         let mut cur_y = ((h - total_h) * 0.5).max(48.0);
 
         // Centered conflict resolution prompt.
-        if let Some(conf) = self.active_conflict.clone() {
+        if let Some(conf) = self.active_conflict.clone().filter(|_| self.active_locked.is_none()) {
             // The compare view needs room for both file panels; Explorer grows too.
             let ch = if self.conflict_compare { 250.0 } else { 212.0 };
             let card = Rect::xywh(left_x, cur_y, card_w, ch);
@@ -2890,7 +2995,6 @@ impl App {
             let plural = conf.remaining > 0;
             if self.conflict_compare {
                 self.paint_compare_card(s, &card, &conf);
-                cur_y = card.b + gap;
             } else {
                 // Explorer lists its commands as full-width rows, which also gives the long labels
                 // room that three side-by-side buttons never have.

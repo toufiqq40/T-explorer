@@ -21,6 +21,28 @@ pub enum ConflictChoice {
     KeepBoth,
 }
 
+/// Explorer's answer to a file another program is holding open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockAction {
+    Retry,
+    Skip,
+    Cancel,
+}
+
+/// A file the copy engine could not read because something else has it open.
+#[derive(Clone, Debug)]
+pub struct JobLocked {
+    pub id: u64,
+    pub file_name: String,
+    /// Conflicts still queued behind this one, so the card can pluralise like Explorer's.
+    pub remaining: usize,
+}
+
+#[derive(Default)]
+struct LockSlot {
+    response: Option<LockAction>,
+}
+
 #[derive(Default)]
 struct ConflictSlot {
     pending: bool,
@@ -38,6 +60,7 @@ pub struct JobControl {
     /// identical items are skipped without another question.
     skip_identical: AtomicBool,
     conflict: (Mutex<ConflictSlot>, Condvar),
+    lock: (Mutex<LockSlot>, Condvar),
     /// Serializes the conflict dialog across the worker threads of one job. The UI keeps a single
     /// card, so two threads asking at once would overwrite one another and leave the loser waiting
     /// on a question that is no longer on screen.
@@ -54,6 +77,7 @@ impl JobControl {
             skip_identical: AtomicBool::new(false),
             conflict: (Mutex::new(ConflictSlot::default()), Condvar::new()),
             conflict_gate: Mutex::new(()),
+            lock: (Mutex::new(LockSlot::default()), Condvar::new()),
         });
         register(ctrl.clone());
         ctrl
@@ -130,6 +154,33 @@ impl JobControl {
             slot.remembered = Some(choice);
         }
         Some(choice)
+    }
+
+    /// Blocks the worker until the UI answers the "file is open" question. Cancelling the job
+    /// counts as Cancel, so a worker can never wait forever on a dismissed card.
+    pub fn wait_locked(&self) -> LockAction {
+        let (m, cv) = &self.lock;
+        let mut slot = m.lock().unwrap_or_else(|e| e.into_inner());
+        while slot.response.is_none() {
+            if self.is_cancelled() {
+                return LockAction::Cancel;
+            }
+            let (s, _) = cv
+                .wait_timeout(slot, std::time::Duration::from_millis(120))
+                .unwrap_or_else(|e| e.into_inner());
+            slot = s;
+        }
+        slot.response.take().unwrap_or(LockAction::Cancel)
+    }
+
+    /// Called by the UI thread when the user picks Try again / Skip / Cancel.
+    pub fn resolve_locked(&self, action: LockAction) {
+        let (m, cv) = &self.lock;
+        {
+            let mut slot = m.lock().unwrap_or_else(|e| e.into_inner());
+            slot.response = Some(action);
+        }
+        cv.notify_all();
     }
 
     /// Called by the UI thread when the user picks Replace / Skip / Keep both.

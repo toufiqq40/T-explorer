@@ -609,10 +609,12 @@ fn extract_zip_parallel(
     }
 
     let total_files = files.len();
-    let zip_label = zip_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "archive".into());
+    let zip_label: Arc<str> = Arc::from(
+        zip_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".to_string()),
+    );
     let done_bytes = Arc::new(AtomicU64::new(0));
     let done_files = Arc::new(AtomicUsize::new(0));
     let current_name = Arc::new(Mutex::new(String::new()));
@@ -712,6 +714,7 @@ fn extract_zip_parallel(
                 let err_flag = had_error.clone();
                 let ctrl = ctrl.clone();
                 let notifier = notifier.clone();
+                let zip_label = zip_label.clone();
                 scope.spawn(move || {
                     lower_thread_priority();
                     let Ok(mut zf) = File::open(zip_path) else {
@@ -741,7 +744,7 @@ fn extract_zip_parallel(
                                 file_name.clone(),
                                 item.uncompressed,
                                 dos_to_filetime(item.dos_date, item.dos_time),
-                                zip_label.clone(),
+                                zip_label.to_string(),
                                 &dst,
                                 remaining,
                             );
