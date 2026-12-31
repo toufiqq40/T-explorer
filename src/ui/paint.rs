@@ -1444,7 +1444,7 @@ impl App {
         }
 
         let cw = 540.0f32.min((w - 40.0).max(240.0));
-        let ch = 602.0f32.min((h - 32.0).max(240.0));
+        let ch = 624.0f32.min((h - 32.0).max(240.0));
         let lift = (1.0 - a) * 14.0;
         let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5 + lift, cw, ch);
         self.geo.settings_card = card;
@@ -1683,6 +1683,47 @@ impl App {
         );
         if self.settings_open {
             self.hit(cr, Hit::SettingsClipboardRebootToggle);
+        }
+        y += 50.0;
+
+        // 7. Global chords: each one can be handed back to Windows.
+        let hr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 44.0);
+        s.round(hr, 6.0, row_bg);
+        s.stroke(hr, 6.0, 1.0, th.divider.with_alpha(a));
+        s.text(
+            Rect::new(hr.l + 14.0, hr.t + 4.0, hr.r - 14.0, hr.t + 18.0),
+            "T-explorer takes over these system shortcuts",
+            Font::Small,
+            th.text_dim.with_alpha(a),
+            Align::Left,
+        );
+        let gw = (hr.w() - 28.0) / 2.0 - 6.0;
+        let groups: [(Hit, &str, bool); 2] = [
+            (
+                Hit::SettingsHotkeyClipboardToggle,
+                "Win+V clipboard",
+                self.cfg.hotkey_clipboard,
+            ),
+            (
+                Hit::SettingsHotkeyEmojiToggle,
+                "Win+. emoji",
+                self.cfg.hotkey_emoji,
+            ),
+        ];
+        for (gi, (hit, lbl, on)) in groups.into_iter().enumerate() {
+            let g = Rect::xywh(hr.l + 14.0 + gi as f32 * (gw + 12.0), hr.t + 20.0, gw, 22.0);
+            let sw = Rect::xywh(g.r - 44.0, g.t, 44.0, 22.0);
+            s.text(
+                Rect::new(g.l, g.t, g.r - 52.0, g.b),
+                lbl,
+                Font::UiSemibold,
+                th.text.with_alpha(a),
+                Align::Left,
+            );
+            draw_toggle(s, sw, on);
+            if self.settings_open {
+                self.hit(g, hit);
+            }
         }
         y += 50.0;
 

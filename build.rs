@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");
+    println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=assets/t-explorer.ico");
     // The exe's version resource follows Cargo.toml, so a release only bumps one place.
     let v = env!("CARGO_PKG_VERSION");

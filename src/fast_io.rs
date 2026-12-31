@@ -8,7 +8,7 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -300,11 +300,20 @@ impl JobTotals {
     }
 }
 
+/// What a parallel copy achieved. `skipped` means at least one file was deliberately not written
+/// (the user answered Skip to a "File In Use" question), which is not a failure but must stop a
+/// move from deleting the source: the destination would be missing that file.
+pub struct CopyOutcome {
+    pub ok: bool,
+    pub skipped: bool,
+}
+
 struct CopyBatchCtx<'a> {
     totals: JobTotals,
     ctrl: &'a Arc<JobControl>,
     done_bytes: &'a Arc<AtomicU64>,
     done_files: &'a Arc<AtomicUsize>,
+    skipped: &'a AtomicBool,
     title: &'a str,
     started: Instant,
     notifier: &'a Notifier,
@@ -390,9 +399,12 @@ fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
                         break 'copy false;
                     }
                     LockAction::Skip => {
-                        // Explorer moves on: the file is not copied and is not a failure. Only the
-                        // bytes are added here; the shared bookkeeping below counts the file itself,
-                        // so counting it here too would push the bar past its total.
+                        // Explorer moves on: the file is not copied and is not a failure. It is
+                        // recorded as skipped, because a move must leave the source of a file it
+                        // never wrote exactly where it was. Only the bytes are added here; the
+                        // shared bookkeeping below counts the file itself, so counting it here too
+                        // would push the bar past its total.
+                        batch.skipped.store(true, Ordering::Relaxed);
                         let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
                         batch.done_bytes.fetch_add(size, Ordering::Relaxed);
                         break 'copy true;
@@ -537,12 +549,16 @@ fn copy_pairs_parallel(
     ctrl: &Arc<JobControl>,
     title: &str,
     notifier: &Notifier,
-) -> bool {
+) -> CopyOutcome {
     if pairs.is_empty() {
-        return true;
+        return CopyOutcome {
+            ok: true,
+            skipped: false,
+        };
     }
     let done_bytes = Arc::new(AtomicU64::new(0));
     let done_files = Arc::new(AtomicUsize::new(0));
+    let skipped = AtomicBool::new(false);
     let started = Instant::now();
 
     notifier.send(Msg::JobProgress(JobProgress {
@@ -568,13 +584,24 @@ fn copy_pairs_parallel(
         ctrl,
         done_bytes: &done_bytes,
         done_files: &done_files,
+        skipped: &skipped,
         title,
         started,
         notifier,
     };
 
     if pairs.len() <= 2 {
-        return pairs.iter().all(|(s, d, _)| copy_one_win32(s, d, &batch));
+        let mut ok = true;
+        for (s, d, _) in pairs.iter() {
+            if !copy_one_win32(s, d, &batch) {
+                ok = false;
+                break;
+            }
+        }
+        return CopyOutcome {
+            ok,
+            skipped: skipped.load(Ordering::Relaxed),
+        };
     }
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 6))
@@ -600,7 +627,10 @@ fn copy_pairs_parallel(
             });
         }
     });
-    ok.load(Ordering::Relaxed)
+    CopyOutcome {
+        ok: ok.load(Ordering::Relaxed),
+        skipped: skipped.load(Ordering::Relaxed),
+    }
 }
 
 /// Fast multithreaded Copy into `dst_dir` on a background thread with live progress + conflicts.
@@ -624,6 +654,13 @@ pub fn fast_copy(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
         let mut created_dirs: Vec<(PathBuf, u64)> = Vec::new();
         for s in &srcs {
             if ctrl.is_cancelled() || !s.exists() {
+                continue;
+            }
+            // This engine cannot copy a directory junction, and copying a folder into (or over)
+            // its own destination never ends. Refuse both up front: waiting until after the
+            // conflict question means a "Replace" answer has already deleted the file that is then
+            // left without a replacement.
+            if s.is_dir() && (is_reparse_point(s) || is_same_or_descendant(s, &dst_dir)) {
                 continue;
             }
             let same_dir = s.parent().is_some_and(|p| same_folder(p, &dst_dir));
@@ -665,9 +702,6 @@ pub fn fast_copy(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 }
             };
             if s.is_dir() {
-                if is_same_or_descendant(s, &dst_dir) || is_reparse_point(s) {
-                    continue;
-                }
                 let before = pairs.len();
                 collect_files(s, &target, &mut pairs);
                 let sz: u64 = pairs[before..]
@@ -850,8 +884,11 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 .map(|(_, _, b)| *b)
                 .fold(0u64, u64::saturating_add);
             let totals = JobTotals::single(&pairs);
-            if copy_pairs_parallel(pairs, totals, &ctrl, &title, &notifier) && !ctrl.is_cancelled()
-            {
+            let copied = copy_pairs_parallel(pairs, totals, &ctrl, &title, &notifier);
+            // `complete` covers files the user skipped at a name-conflict card; `copied.skipped`
+            // covers files skipped at a "File In Use" card. Either way the destination is missing
+            // something, so the source must survive.
+            if copied.ok && !copied.skipped && !ctrl.is_cancelled() {
                 if is_dir {
                     // `dir_sz` only counts the files this job moved, so it is not the size of a
                     // folder that already existed and was merged into.
@@ -935,6 +972,57 @@ mod path_rule_tests {
             "Skip must not write the file"
         );
         drop(_hold);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moving_a_locked_file_with_skip_keeps_the_source() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = scratch("move-locked");
+        let src = dir.join("precious.txt");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(&src, b"do not lose me").unwrap();
+        let _hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&src)
+            .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        fast_move(vec![src.clone()], out.clone(), Notifier::new(tx));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(25);
+        let mut asked = false;
+        let mut finished = false;
+        while Instant::now() < deadline && !finished {
+            let msg = match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(m) => m,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            match msg {
+                Msg::JobLocked(l) => {
+                    asked = true;
+                    if let Some(ctrl) = ops::get(l.id) {
+                        ctrl.resolve_locked(LockAction::Skip, false);
+                    }
+                }
+                Msg::JobDone { .. } => finished = true,
+                _ => {}
+            }
+        }
+        assert!(asked, "the locked file never raised a question");
+        assert!(finished, "the job never finished after Skip");
+        drop(_hold);
+        // Skip means "leave this one alone". Deleting the source here would destroy the only copy,
+        // because nothing was ever written to the destination.
+        assert!(
+            src.exists(),
+            "Skip must not delete the source of a file that was never copied"
+        );
+        assert!(!out.join("precious.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

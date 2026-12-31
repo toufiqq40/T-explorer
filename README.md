@@ -87,7 +87,7 @@ Measured directly from the stripped LTO release build (`target\release\T-explore
 - **Custom Windows 11-style themed context menu** with quick-action icon bar (`Cut`/`Copy`/`Rename`/`Copy path`/`Delete`), cascading **`WinRAR >`**, **`7-Zip >`**, **`View >`**, **`Sort by >`**, and **`New >`** submenus, dynamic installed-app detection (Notepad, Notepad++, VS Code, WinRAR, 7-Zip) with real shell icons, and click-through dismissal.
 - **Windows 11 address bar breadcrumbs** (`[PC] > This PC > OS (C:) > Users > ...` and compact `[PC] > Downloads > ...`) with DPI-accurate DirectWrite sizing so labels never prematurely truncate.
 - **Sharp vector UI scaling (`80%`–`175%`)** in Settings — crisp text and icons at any zoom level.
-- **Self-contained Recycle Bin** (instant same-volume rename) + **`Shift+Delete`** permanent delete everywhere.
+- **Windows' own Recycle Bin** — delete goes through `IFileOperation`, and the Recycle Bin view reads the shell namespace, so Explorer and T-explorer show and restore the very same items (per-drive `$RECYCLE.BIN`, shared quota and retention) + **`Shift+Delete`** permanent delete everywhere.
 - **Explorer-style inline rename** with extension-change confirmation warning, **UAC shield badges** on elevated `.exe` files, **Folders always on top** toggle (ON by default except **Downloads**), **double-click empty space to scroll to top** toggle, and **per-folder sort/view memory**.
 - **Safe 1-click "Set as default file manager" toggle** strictly under `HKEY_CURRENT_USER` (no admin required, 100% reversible), routing folders, drives, `Win+E`, and `/select,"<file>"` flags cleanly — including single-instance tab reuse so reopening T-explorer never spawns duplicate `Downloads` tabs.
 
@@ -118,7 +118,7 @@ To verify integrity, compare against `SHA256SUMS.txt` on the release page.
 | `Ctrl + T` / `Ctrl + W` / `Ctrl + Tab` | New / Close / Switch tab |
 | `Ctrl + Shift + N` | New folder |
 | `F2` / `F5` | Inline rename / Refresh (recomputes folder sizes) |
-| `Del` / `Shift + Del` | Recycle Bin / Delete permanently |
+| `Del` / `Shift + Del` | Windows Recycle Bin / Delete permanently |
 | `Alt + P` | Toggle Preview Pane |
 | `Ctrl + Shift + 1…7` | Switch view mode (XL, Large, Medium, Small, List, Details, Tiles) |
 | `Ctrl + Mouse Wheel` | Zoom icons / Gallery thumbnail size |
@@ -158,7 +158,7 @@ T-explorer.exe --background            # Start silently in system tray (Win+V / 
 
 ## Local Data & Privacy
 
-T-explorer runs **100% offline** with **zero telemetry, zero accounts, and zero cloud features**. All state stays in `%LOCALAPPDATA%\T-explorer` (`config.ini`, text-only `clipboard_history.tsv`, `folders\*.thumbs26.db`, and optional `RecycleBin\`). See [PRIVACY.md](PRIVACY.md) for details and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for internal design notes.
+T-explorer runs **100% offline** with **zero telemetry, zero accounts, and zero cloud features**. All state stays in `%LOCALAPPDATA%\T-explorer` (`config.ini`, text-only `clipboard_history.tsv`, `folders\*.thumbs26.db`). Deleted items are not app state: they live in Windows' own per-drive Recycle Bin. See [PRIVACY.md](PRIVACY.md) for details and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for internal design notes.
 
 ## Credits & Acknowledgements
 

@@ -41,6 +41,10 @@ pub struct Config {
     pub ui_scale: f32,
     /// Clear unpinned clipboard history items when starting after reboot.
     pub clipboard_clear_on_reboot: bool,
+    /// Take over the system `Win+V` chord for T-explorer's clipboard history.
+    pub hotkey_clipboard: bool,
+    /// Take over the system `Win+.` chord for T-explorer's emoji picker.
+    pub hotkey_emoji: bool,
     pub window: Option<[i32; 5]>,
 }
 
@@ -65,6 +69,8 @@ impl Default for Config {
             dblclick_scroll_top: true,
             ui_scale: 1.0,
             clipboard_clear_on_reboot: true,
+            hotkey_clipboard: true,
+            hotkey_emoji: true,
             window: None,
         }
     }
@@ -139,6 +145,8 @@ impl Config {
                 "clipboard_clear_on_reboot",
                 d.clipboard_clear_on_reboot,
             ),
+            hotkey_clipboard: b(&m, "hotkey_clipboard", d.hotkey_clipboard),
+            hotkey_emoji: b(&m, "hotkey_emoji", d.hotkey_emoji),
             window: m.get("window").and_then(|v| {
                 let p: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 (p.len() == 5).then(|| [p[0], p[1], p[2], p[3], p[4]])
@@ -184,6 +192,9 @@ impl Config {
              dblclick_scroll_top={}\n\
              ui_scale={:.2}\n\
              clipboard_clear_on_reboot={}\n\
+             ; global chords: 1 = T-explorer handles Win+V / Win+., 0 = Windows keeps them\n\
+             hotkey_clipboard={}\n\
+             hotkey_emoji={}\n\
              window={window}\n",
             self.mica,
             self.compact,
@@ -205,6 +216,8 @@ impl Config {
             self.dblclick_scroll_top,
             self.ui_scale,
             self.clipboard_clear_on_reboot,
+            self.hotkey_clipboard,
+            self.hotkey_emoji,
         );
         let p = path();
         if let Some(dir) = p.parent() {

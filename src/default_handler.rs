@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
+    RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WOW64_64KEY,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 
 use crate::platform::{from_wide, wide};
@@ -27,6 +27,10 @@ const KEY_WINE: PCWSTR = w!(
     r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command"
 );
 const KEY_WINE_ROOT: PCWSTR = w!(r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}");
+const KEY_WINE_SHELL: PCWSTR =
+    w!(r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell");
+const KEY_WINE_PARENT: PCWSTR =
+    w!(r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow");
 const KEY_APP_PATHS: PCWSTR =
     w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\T-explorer.exe");
 const KEY_REGISTERED_APPS: PCWSTR = w!(r"SOFTWARE\RegisteredApplications");
@@ -240,6 +244,16 @@ fn delete_key_tree(subkey: PCWSTR) {
     }
 }
 
+/// Removes a key only if it is empty, so cleaning up our own keys can never take anything of the
+/// user's with it. `RegDeleteKeyExW` refuses a key that still has sub-keys, which is exactly the
+/// check wanted here; values that belong to the key go with it, and any key we did not create
+/// survives because it is not empty.
+fn delete_key_if_empty(subkey: PCWSTR) {
+    unsafe {
+        let _ = RegDeleteKeyExW(HKEY_CURRENT_USER, subkey, KEY_WOW64_64KEY.0, None);
+    }
+}
+
 fn delete_value(subkey: PCWSTR, name: PCWSTR) {
     let mut hkey = HKEY::default();
     unsafe {
@@ -260,10 +274,27 @@ fn value_matches_exe(value: &str, exe_lower: &str) -> bool {
         || v.starts_with(&format!("{exe_lower} "))
 }
 
+/// True when a handler points at *any* T-explorer build, not only the running one.
+///
+/// A portable install can be moved or renamed while the override is on. Without this, enabling
+/// again from the new location treats the dead old path as "the handler that was there before",
+/// backs it up, and a later disable then restores a command pointing at a file that no longer
+/// exists - which leaves folders unopenable until the registry is repaired by hand.
+fn value_is_ours(value: &str) -> bool {
+    let v = value.trim().to_lowercase();
+    let prog = v
+        .strip_prefix('"')
+        .and_then(|r| r.split('"').next())
+        .unwrap_or_else(|| v.split(' ').next().unwrap_or(&v));
+    PathBuf::from(prog)
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy() == "t-explorer.exe")
+}
+
 fn backup_previous_values(exe_lower: &str) {
     for (subkey, prefix, _) in DEFAULT_KEYS {
         if let Some(prev) = read_value(subkey, PCWSTR::null()) {
-            if !value_matches_exe(&prev, exe_lower) {
+            if !value_matches_exe(&prev, exe_lower) && !value_is_ours(&prev) {
                 let name = wide(format!("{prefix}_Default"));
                 let _ = set_sz_value(KEY_BACKUP, PCWSTR(name.as_ptr()), &prev, false);
             }
@@ -293,7 +324,12 @@ fn restore_or_delete_default_keys() {
                 delete_value(subkey, w!("DelegateExecute"));
             }
         } else if is_wine {
-            delete_key_tree(KEY_WINE_ROOT);
+            // Only the command key was ever written here. Its parents are removed solely while
+            // they are empty, so per-user settings for this CLSID that came from elsewhere stay.
+            delete_key_tree(KEY_WINE);
+            delete_key_if_empty(KEY_WINE_PARENT);
+            delete_key_if_empty(KEY_WINE_SHELL);
+            delete_key_if_empty(KEY_WINE_ROOT);
         } else {
             delete_key_tree(subkey);
         }
@@ -401,5 +437,38 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
     } else {
         delete_value(KEY_RUN, RUN_VALUE);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod handler_tests {
+    use super::*;
+
+    #[test]
+    fn a_moved_install_is_still_recognised_as_ours() {
+        // Enabling again from a relocated exe must not save the dead path as the user\'s handler.
+        assert!(value_is_ours(r##""D:\old\T-explorer.exe" "%1""##));
+        assert!(value_is_ours(r"C:\Users\me\Downloads\t-explorer.exe"));
+        assert!(value_is_ours(
+            r##""C:\Program Files\T-explorer\T-EXPLORER.EXE" --background"##
+        ));
+        assert!(!value_is_ours(r##""C:\Windows\explorer.exe" "%1""##));
+        assert!(!value_is_ours(r##""D:\tools\notepad.exe""##));
+        // A directory that merely happens to be named T-explorer.exe is not our handler.
+        assert!(!value_is_ours(
+            r##""D:\backups\T-explorer.exe\nested\app.exe""##
+        ));
+    }
+
+    #[test]
+    fn current_path_still_matches_exactly() {
+        assert!(value_matches_exe(
+            r##""C:\a\T-explorer.exe" "%1""##,
+            r"c:\a\t-explorer.exe"
+        ));
+        assert!(!value_matches_exe(
+            r##""C:\a\T-explorer.exe.bak""##,
+            r"c:\a\t-explorer.exe"
+        ));
     }
 }

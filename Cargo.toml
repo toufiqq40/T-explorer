@@ -1,6 +1,6 @@
 [package]
 name = "t-explorer"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "T-explorer — ultra-fast, lightweight native Windows 11 file explorer in Rust with Direct2D, Everything IPC, parallel ZIP, Gallery, Win+V Clipboard History & Win+. Emoji Picker"
 license = "MIT"

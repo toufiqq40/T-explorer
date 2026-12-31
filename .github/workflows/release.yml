@@ -1,6 +1,8 @@
 name: Release
 
 # Push a version tag (e.g. `git tag v1.1.0 && git push origin v1.1.0`) to build and publish a release.
+# A tag with a suffix (`v1.3.0-beta.1`) publishes the same artifacts as a **pre-release** and leaves
+# the "Latest" badge on the newest stable release; Cargo.toml keeps the plain number either way.
 # "Run workflow" on the Actions tab builds the same artifacts without publishing.
 on:
   push:
@@ -25,10 +27,14 @@ jobs:
       - name: Check tag matches Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$version" -ne "${{ github.ref_name }}") {
-            Write-Error "Tag ${{ github.ref_name }} does not match Cargo.toml version $version"
+          # The crate version has to stay a plain number - WiX rejects anything else as the MSI
+          # product version - so an optional `-prerelease` suffix lives on the tag only.
+          if ($env:REF_NAME -notmatch "^v$([regex]::Escape($version))(-[0-9A-Za-z.-]+)?$") {
+            Write-Error "Tag $env:REF_NAME does not match Cargo.toml version $version"
             exit 1
           }
 
@@ -66,3 +72,4 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

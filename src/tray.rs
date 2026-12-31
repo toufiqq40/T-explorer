@@ -2,7 +2,7 @@
 //! (`WH_KEYBOARD_LL`) that intercepts `Win+V` (Clipboard History) and `Win+.` (Emoji Picker)
 //! cleanly even when `TextInputHost.exe` is disabled.
 
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::{
     NIM_SETVERSION, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, GetCursorPos, GetMessageW,
+    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, GetCursorPos, GetMessageW, IsWindow,
     PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow,
     SetWindowsHookExW, TrackPopupMenuEx, UnhookWindowsHookEx, HHOOK, HICON, KBDLLHOOKSTRUCT,
     MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
@@ -41,6 +41,16 @@ const TRAY_UID: u32 = 1001;
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static KEY_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// Window + module handed to us at startup, so a settings change can bring the hook back without
+/// the UI having to keep track of either.
+static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static HOST_MODULE: AtomicIsize = AtomicIsize::new(0);
+/// Which chord each switch in Settings controls. Both off means no hook is installed at all.
+static HK_CLIPBOARD: AtomicBool = AtomicBool::new(true);
+static HK_EMOJI: AtomicBool = AtomicBool::new(true);
+/// Whether the hook is supposed to be running, so repeated applies stay cheap and a race with the
+/// hook thread's own state cannot install a second hook.
+static HOOK_WANTED: AtomicBool = AtomicBool::new(false);
 /// Thread id of the thread that owns the keyboard hook (0 = none).
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -187,18 +197,24 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                 let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
                 if !ctrl && !alt && !shift {
                     let target = HWND(TARGET_HWND.load(Ordering::Relaxed) as *mut _);
-                    if !target.0.is_null() {
-                        if kb.vkCode == b'V' as u32 {
+                    // The window behind this handle can be gone while the process lives on (close to
+                    // tray, a second instance exiting). Swallowing the key then would leave Win+V and
+                    // Win+. dead for the user with nothing shown in their place, so a stale handle is
+                    // cleared and the keystroke goes through to Windows as if we were not running.
+                    if !target.0.is_null() && IsWindow(Some(target)).as_bool() {
+                        if kb.vkCode == b'V' as u32 && HK_CLIPBOARD.load(Ordering::Acquire) {
                             suppress_start_menu();
                             let _ =
                                 PostMessageW(Some(target), WM_SHOW_CLIPBOARD, WPARAM(0), LPARAM(0));
                             return LRESULT(1);
                         }
-                        if kb.vkCode == VK_OEM_PERIOD.0 as u32 {
+                        if kb.vkCode == VK_OEM_PERIOD.0 as u32 && HK_EMOJI.load(Ordering::Acquire) {
                             suppress_start_menu();
                             let _ = PostMessageW(Some(target), WM_SHOW_EMOJI, WPARAM(0), LPARAM(0));
                             return LRESULT(1);
                         }
+                    } else if !target.0.is_null() {
+                        TARGET_HWND.store(0, Ordering::Relaxed);
                     }
                 }
             }
@@ -214,13 +230,45 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
 /// the thread that installed it, and drops the hook if that thread is slow to answer. Running it
 /// on the UI thread would let a busy UI (a big folder listing, a repaint) make the system drop
 /// the hook silently, so it runs on a dedicated thread that does nothing else.
-pub fn install_hotkeys(hwnd: HWND, instance: HINSTANCE) {
-    uninstall_hotkeys();
-    TARGET_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-    let instance_raw = instance.0 as isize;
+pub fn install_hotkeys(hwnd: HWND, instance: HINSTANCE, clipboard: bool, emoji: bool) {
+    HOST_HWND.store(hwnd.0 as isize, Ordering::Release);
+    HOST_MODULE.store(instance.0 as isize, Ordering::Release);
+    apply_hotkeys(clipboard, emoji);
+}
+
+/// Turns the two global chords on or off, independently.
+///
+/// With both off the low-level hook is removed entirely rather than left installed and ignoring
+/// keys: no keyboard event on the machine passes through this process, Windows' own Clipboard
+/// History and Emoji panel keep working, and the hook thread exits.
+pub fn apply_hotkeys(clipboard: bool, emoji: bool) {
+    HK_CLIPBOARD.store(clipboard, Ordering::Release);
+    HK_EMOJI.store(emoji, Ordering::Release);
+    let want = clipboard || emoji;
+    if HOOK_WANTED.swap(want, Ordering::AcqRel) == want {
+        return;
+    }
+    if !want {
+        uninstall_hotkeys();
+        return;
+    }
+    let (hwnd, module) = (
+        HOST_HWND.load(Ordering::Acquire),
+        HOST_MODULE.load(Ordering::Acquire),
+    );
+    if hwnd == 0 {
+        // Started from Settings before the window existed; install_hotkeys applies again later.
+        HOOK_WANTED.store(false, Ordering::Release);
+        return;
+    }
+    let instance_raw = module;
+    TARGET_HWND.store(hwnd, Ordering::Relaxed);
     std::thread::spawn(move || unsafe {
         let module = HINSTANCE(instance_raw as *mut _);
         let Ok(hh) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook_proc), Some(module), 0) else {
+            // Let the next apply() try again instead of believing a hook is running.
+            HOOK_WANTED.store(false, Ordering::Release);
+            TARGET_HWND.store(0, Ordering::Relaxed);
             return;
         };
         KEY_HOOK.store(hh.0 as isize, Ordering::Relaxed);
@@ -241,6 +289,9 @@ pub fn install_hotkeys(hwnd: HWND, instance: HINSTANCE) {
 }
 
 pub fn uninstall_hotkeys() {
+    // Stop intercepting before anything else: with no target the hook must not swallow keys.
+    HOOK_WANTED.store(false, Ordering::Release);
+    TARGET_HWND.store(0, Ordering::Relaxed);
     let tid = HOOK_THREAD.swap(0, Ordering::Relaxed);
     if tid != 0 {
         unsafe {

@@ -199,6 +199,8 @@ pub enum Hit {
     SettingsScaleDown,
     SettingsScaleUp,
     SettingsClipboardRebootToggle,
+    SettingsHotkeyClipboardToggle,
+    SettingsHotkeyEmojiToggle,
     SettingsTheme(u32),
     SettingsMica,
     SettingsHidden,
@@ -282,6 +284,8 @@ impl Hit {
                 | Hit::SettingsScaleDown
                 | Hit::SettingsScaleUp
                 | Hit::SettingsClipboardRebootToggle
+                | Hit::SettingsHotkeyClipboardToggle
+                | Hit::SettingsHotkeyEmojiToggle
                 | Hit::SettingsTheme(_)
                 | Hit::SettingsMica
                 | Hit::SettingsHidden

@@ -215,7 +215,14 @@ pub fn run(intent: crate::default_handler::LaunchIntent) -> Result<()> {
 
         // Install system tray icon & global Win+V / Win+. keyboard hook (0% idle CPU).
         crate::tray::add_tray_icon(hwnd, app_icon(instance.into(), SM_CXSMICON));
-        crate::tray::install_hotkeys(hwnd, instance.into());
+        crate::tray::install_hotkeys(
+            hwnd,
+            instance.into(),
+            cfg.hotkey_clipboard,
+            cfg.hotkey_emoji,
+        );
+        // Hand anything the old private Recycle Bin still holds over to Windows' own bin, once.
+        crate::trash::migrate_legacy_bin(hwnd, notifier.clone());
         let clipboard = crate::clipboard::ClipboardManager::new(
             hwnd,
             theme.clone(),
@@ -1403,16 +1410,21 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
         Effect::Properties(paths) => shell::properties(hwnd, &paths),
         Effect::FileOp(op) => shell::run_op(hwnd, op, h.app.notifier.clone()),
         Effect::TrashMove(paths) => {
-            crate::trash::move_to_trash(paths, h.app.notifier.clone());
+            // Windows' own Recycle Bin, via IFileOperation, so Explorer sees the same items.
+            shell::run_op(
+                hwnd,
+                shell::Op::Delete(paths, false),
+                h.app.notifier.clone(),
+            );
         }
         Effect::TrashRestore(paths) => {
             crate::trash::restore_items(paths, h.app.notifier.clone());
         }
         Effect::TrashDelete(paths) => {
-            crate::trash::delete_from_trash(paths, h.app.notifier.clone());
+            crate::trash::delete_from_trash(hwnd, paths, h.app.notifier.clone());
         }
         Effect::TrashEmpty => {
-            crate::trash::empty_trash(h.app.notifier.clone());
+            crate::trash::empty_trash(hwnd, h.app.notifier.clone());
         }
         Effect::SetClipboard { paths, cut } => {
             if paths.iter().any(|p| shell::is_shell_path(p)) {

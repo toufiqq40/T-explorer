@@ -1653,6 +1653,154 @@ pub fn list_shell_folder(
     }
 }
 
+/// The system Recycle Bin, as the shell namespace folder Explorer itself shows. Deleting with
+/// `IFileOperation` + `FOF_ALLOWUNDO` and reading this folder back means both applications look at
+/// and change the same per-drive `$RECYCLE.BIN` store, with the same metadata and quota.
+pub const RECYCLE_BIN_PARSING: &str = r"::{645ff040-5081-101b-9f08-00aa002f9456}";
+
+/// Lists the system Recycle Bin and, in the same pass, where each item came from and when it was
+/// deleted. One enumeration only: the Folder column is filled from this result, never by a second
+/// query.
+pub fn list_recycle_bin(
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (
+    Vec<crate::fs::Entry>,
+    std::collections::HashMap<PathBuf, String>,
+) {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
+    let mut out: Vec<crate::fs::Entry> = Vec::new();
+    let mut origins: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
+    unsafe {
+        let Ok(folder) = resolve_shell_item(RECYCLE_BIN_PARSING) else {
+            return (out, origins);
+        };
+        let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else {
+            return (out, origins);
+        };
+        // Canonical names, resolved by the shell itself: no hardcoded property GUIDs to get wrong.
+        let mut from_key = PROPERTYKEY::default();
+        let have_from =
+            PSGetPropertyKeyFromName(w!("System.Recycle.DeletedFrom"), &mut from_key).is_ok();
+        let mut date_key = PROPERTYKEY::default();
+        let have_date =
+            PSGetPropertyKeyFromName(w!("System.Recycle.DateDeleted"), &mut date_key).is_ok();
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            if items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(it) = batch[0].take() else { break };
+            let Some(mut entry) = entry_from_shell_item(&it, Some(RECYCLE_BIN_PARSING.to_string()))
+            else {
+                continue;
+            };
+            if let Ok(i2) = it.cast::<IShellItem2>() {
+                if have_from {
+                    if let Ok(p) = i2.GetString(&from_key) {
+                        let origin = String::from_utf16_lossy(p.as_wide());
+                        CoTaskMemFree(Some(p.0 as _));
+                        if !origin.trim().is_empty() {
+                            origins.insert(entry.path.clone(), origin);
+                        }
+                    }
+                }
+                if have_date {
+                    // Explorer's bin sorts and labels by the deletion time, not the old
+                    // last-write time, so the Details view has to agree with it.
+                    if let Ok(ft) = i2.GetFileTime(&date_key) {
+                        let v = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+                        if v != 0 {
+                            entry.modified = v;
+                        }
+                    }
+                }
+            }
+            out.push(entry);
+        }
+    }
+    (out, origins)
+}
+
+/// Emptying through the shell, so every drive's bin is emptied under the shell's own quota and
+/// retention rules, exactly as Explorer's "Empty Recycle Bin" does. `silent` skips the OS
+/// confirmation for callers that already asked.
+pub fn empty_recycle_bin(hwnd: HWND, silent: bool) -> Result<()> {
+    unsafe {
+        use windows::Win32::UI::Shell::{
+            SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+        };
+        let mut flags = SHERB_NOPROGRESSUI;
+        if silent {
+            flags |= SHERB_NOCONFIRMATION;
+        }
+        // ERROR_NO_WORK_DONE (0x8000FFFF family) simply means the bin was already empty.
+        let r = SHEmptyRecycleBinW(Some(hwnd), PCWSTR::null(), flags);
+        match r {
+            Ok(()) => Ok(()),
+            Err(e) if e.code().0 == 0x8007_0091u32 as i32 => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Recycles one path through the shell. Used only to hand the old private bin's contents over to
+/// the real one, so it reports success truthfully: the payload must actually be gone.
+pub fn recycle_path(hwnd: HWND, path: &Path) -> bool {
+    unsafe {
+        let Ok(fo): windows::core::Result<IFileOperation> =
+            CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let _ = fo.SetOwnerWindow(hwnd);
+        let flags = FOF_ALLOWUNDO
+            | FOFX_RECYCLEONDELETE
+            | FOF_SILENT
+            | FOF_NOCONFIRMATION
+            | FOF_NOCONFIRMMKDIR;
+        if fo.SetOperationFlags(flags).is_err() {
+            return false;
+        }
+        let Ok(arr) = item_array(&[path.to_path_buf()]) else {
+            return false;
+        };
+        if fo.DeleteItems(&arr).is_err() {
+            return false;
+        }
+        fo.PerformOperations().is_ok() && !path.exists()
+    }
+}
+
+/// Permanently removes items that are already in the bin, without a second confirmation: the UI
+/// has already asked, and `Op::Delete(.., true)` deliberately adds the OS nuke warning for
+/// ordinary Shift+Delete instead.
+pub fn purge_items(hwnd: HWND, paths: Vec<PathBuf>, notifier: Notifier) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+        let hwnd = HWND(h as *mut _);
+        let folders: Vec<PathBuf> = paths
+            .iter()
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+        let r = (|| -> Result<()> {
+            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            fo.SetOwnerWindow(hwnd)?;
+            fo.SetOperationFlags(FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR)?;
+            fo.DeleteItems(&item_array(&paths)?)?;
+            fo.PerformOperations()
+        })();
+        let _ = r;
+        notifier.send(Msg::OpDone { folders });
+        notifier.send(Msg::TrashChanged);
+    });
+}
+
 /// Cached (or queried) display name for a shell parsing path.
 pub fn shell_display_name(parsing: &str) -> String {
     if let Some(n) = shell_meta()

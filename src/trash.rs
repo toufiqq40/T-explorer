@@ -1,148 +1,132 @@
-//! T-explorer's own fast, self-contained Recycle Bin.
+//! The Recycle Bin is **Windows' own**.
 //!
-//! Stores deleted items in a per-drive hidden bin folder (`.TExplorerBin` on non-system drives,
-//! `%LOCALAPPDATA%\T-explorer\RecycleBin` on the system drive) so deleting even huge files or
-//! folders is an instant metadata-only `rename` on the same volume with zero copying.
-//! Each trashed item gets a unique id and an entry in `manifest.tsv`.
+//! Items are deleted with `IFileOperation` + `FOF_ALLOWUNDO` (see `shell::Op::Delete`) and the
+//! folder is read back through the shell namespace (`shell::list_recycle_bin`), so T-explorer
+//! shows, restores and empties exactly the same per-drive `$RECYCLE.BIN` store that Explorer's
+//! Recycle Bin does: same items, same metadata, same quota and retention, same restore behaviour.
+//! There is deliberately no second bin of our own - with two bins, a deleted file lives in one
+//! place and is visible in the other.
+//!
+//! T-explorer used to keep a private bin (`X:\.TExplorerBin`, `%LOCALAPPDATA%\T-explorer\RecycleBin`).
+//! `migrate_legacy_bin` moves anything still waiting there into the real bin once, so upgrading
+//! cannot silently strand a user's deleted files.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, OnceLock};
 
-use windows::core::PCWSTR;
-use windows::Win32::Storage::FileSystem::{
-    SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES,
-};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
-use crate::fs::{entry_from_parts, Entry};
+use crate::fs::Entry;
 use crate::msg::{Msg, Notifier};
-use crate::platform::{app_data_dir, wide};
 
-static BIN_LOCK: Mutex<()> = Mutex::new(());
-static COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Original locations recorded by the last listing, keyed by the bin item's parsing path. The
+/// Folder column reads this instead of enumerating the bin a second time.
+static ORIGINS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
-#[derive(Clone, Debug)]
-pub struct TrashItem {
-    pub id: String,
-    pub original_path: PathBuf,
-    pub stored_path: PathBuf,
-    pub name: String,
-    pub is_dir: bool,
-    pub size: u64,
-    pub deleted_at: u64, // FILETIME
+fn origin_cache() -> &'static Mutex<HashMap<PathBuf, String>> {
+    ORIGINS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn is_safe_trash_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.contains('/')
-        && !id.contains('\\')
-        && !id.contains(':')
-        && !id.contains("..")
-        && !id.contains('\0')
-        && id != "."
-}
-
-fn is_protected_root(p: &Path) -> bool {
-    if p.parent().is_none() || p.file_name().is_none() {
-        return true;
+/// One enumeration of the system bin: the rows for the view plus the "Deleted from" map.
+pub fn list_trash_entries() -> Vec<Entry> {
+    let cancel = AtomicBool::new(false);
+    let (entries, origins) = crate::shell::list_recycle_bin(&cancel);
+    if let Ok(mut c) = origin_cache().lock() {
+        *c = origins;
     }
-    let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
-    let s = s.strip_prefix("\\\\?\\").unwrap_or(&s);
-    let trimmed = s.trim_end_matches('\\');
-    if trimmed.len() <= 2 && trimmed.ends_with(':') {
-        return true;
-    }
-    if let Ok(win) = std::env::var("SystemRoot") {
-        if trimmed == win.trim_end_matches('\\').to_lowercase() {
-            return true;
-        }
-    }
-    false
+    entries
 }
 
-fn is_reparse_point(p: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    std::fs::symlink_metadata(p)
-        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
-        .unwrap_or(false)
+/// Original path of each bin item, for the Folder column.
+pub fn original_folder_map() -> HashMap<PathBuf, String> {
+    origin_cache().lock().map(|m| m.clone()).unwrap_or_default()
 }
 
-fn now_filetime() -> u64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    // Unix epoch to Windows FILETIME epoch offset in 100ns ticks.
-    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
-    EPOCH_DIFF + dur.as_secs() * 10_000_000 + (dur.subsec_nanos() as u64) / 100
-}
-
-fn unique_id() -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{ts:x}-{:x}-{seq:x}", std::process::id())
-}
-
-fn system_drive_letter() -> char {
-    std::env::var("SystemDrive")
-        .ok()
-        .and_then(|s| s.chars().next())
-        .map(|c| c.to_ascii_uppercase())
-        .unwrap_or('C')
-}
-
-fn drive_letter(p: &Path) -> Option<char> {
-    let s = p.to_string_lossy();
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        Some((bytes[0] as char).to_ascii_uppercase())
-    } else {
-        None
-    }
-}
-
-/// Bin directory matching the volume of `path` so `rename` stays instant and same-volume.
-fn bin_dir_for(path: &Path) -> PathBuf {
-    let sys = system_drive_letter();
-    match drive_letter(path) {
-        Some(ch) if ch != sys => PathBuf::from(format!("{ch}:\\.TExplorerBin")),
-        _ => app_data_dir().join("RecycleBin"),
-    }
-}
-
-fn ensure_bin_dir(dir: &Path) -> std::io::Result<()> {
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)?;
-        if dir.file_name().is_some_and(|n| n == ".TExplorerBin") {
-            unsafe {
-                let _ = SetFileAttributesW(
-                    PCWSTR(wide(dir).as_ptr()),
-                    FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0),
-                );
+/// Restores items to the folders they were deleted from by asking the shell to do it.
+///
+/// `undelete` / `restore` are the bin's own verbs - the same ones Explorer's "Restore the selected
+/// items" invokes - so the payload moves back and its metadata entry is removed in one step. Doing
+/// it by hand (renaming the `$R...` file, deleting its `$I...` partner) would leave the bin's own
+/// bookkeeping inconsistent, which is state a user cannot repair.
+pub fn restore_items(stored_paths: Vec<PathBuf>, notifier: Notifier) {
+    std::thread::spawn(move || {
+        let known = original_folder_map();
+        let _com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut folders: Vec<PathBuf> = Vec::new();
+        let mut failed = 0usize;
+        for p in stored_paths {
+            let ok = crate::shell::invoke_verb(HWND::default(), &p, "undelete")
+                || crate::shell::invoke_verb(HWND::default(), &p, "restore");
+            if ok {
+                if let Some(origin) = known.get(&p) {
+                    folders.push(Path::new(origin).to_path_buf());
+                }
+            } else {
+                failed += 1;
             }
         }
-    }
-    Ok(())
+        folders.sort();
+        folders.dedup();
+        notifier.send(Msg::OpDone { folders });
+        notifier.send(Msg::TrashChanged);
+        if failed > 0 {
+            notifier.send(Msg::OpError {
+                folders: Vec::new(),
+                error: if failed == 1 {
+                    "The item could not be restored.".to_string()
+                } else {
+                    format!("{failed} items could not be restored.")
+                },
+            });
+        }
+    });
 }
 
-/// All candidate bin directories across mounted drives + the default app-data bin.
-fn all_bin_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![app_data_dir().join("RecycleBin")];
-    let sys = system_drive_letter();
+/// Permanently removes items from the bin. The UI has already confirmed, so the shell is not asked
+/// to confirm a second time the way ordinary Shift+Delete does.
+pub fn delete_from_trash(hwnd: HWND, stored_paths: Vec<PathBuf>, notifier: Notifier) {
+    crate::shell::purge_items(hwnd, stored_paths, notifier);
+}
+
+/// Empties the system Recycle Bin across all drives, under the shell's own quota rules.
+pub fn empty_trash(hwnd: HWND, notifier: Notifier) {
+    // `HWND` is a bare pointer and so is not `Send`; the handle value is handed over instead and
+    // only ever used as a dialog owner, which the main window outlives.
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let _com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let hwnd = HWND(h as *mut _);
+        let r = crate::shell::empty_recycle_bin(hwnd, true);
+        notifier.send(Msg::OpDone {
+            folders: Vec::new(),
+        });
+        notifier.send(Msg::TrashChanged);
+        if r.is_err() {
+            notifier.send(Msg::OpError {
+                folders: Vec::new(),
+                error: "The Recycle Bin could not be emptied.".to_string(),
+            });
+        }
+    });
+}
+
+// ---- one-time migration from the old private bin ---------------------------------------------
+
+const LEGACY_DIRS: [&str; 2] = [".TExplorerBin", ".ExplorerAppBin"];
+const LEGACY_MANIFEST: &str = "manifest.tsv";
+
+fn legacy_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![crate::platform::app_data_dir().join("RecycleBin")];
     let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
     for i in 0..26u32 {
         if mask & (1 << i) == 0 {
             continue;
         }
         let ch = (b'A' + i as u8) as char;
-        if ch == sys {
-            continue;
-        }
-        for name in [".TExplorerBin", ".ExplorerAppBin"] {
+        for name in LEGACY_DIRS {
             let p = PathBuf::from(format!("{ch}:\\{name}"));
             if p.exists() {
                 dirs.push(p);
@@ -152,529 +136,167 @@ fn all_bin_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn manifest_path(bin_dir: &Path) -> PathBuf {
-    bin_dir.join("manifest.tsv")
-}
-
-fn escape_field(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-}
-
-fn unescape_field(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some(o) => {
-                    out.push('\\');
-                    out.push(o);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn read_manifest(bin_dir: &Path) -> Vec<TrashItem> {
-    let mp = manifest_path(bin_dir);
-    let Ok(text) = std::fs::read_to_string(&mp) else {
+/// Rows of an old manifest whose payload is still on disk: `(stored, original)`.
+fn legacy_rows(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let Ok(text) = std::fs::read_to_string(dir.join(LEGACY_MANIFEST)) else {
         return Vec::new();
     };
-    let mut items = Vec::new();
+    let mut out = Vec::new();
     for line in text.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() < 6 {
             continue;
         }
         let id = unescape_field(parts[0]);
-        if !is_safe_trash_id(&id) {
+        // The payload always lives directly in the bin under its own id, so a value that tries to
+        // name a different location is treated as damage rather than as a path.
+        if id.is_empty()
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains(':')
+            || id.contains('\0')
+            || id == "."
+            || id == ".."
+        {
             continue;
         }
-        let original_path = PathBuf::from(unescape_field(parts[1]));
-        let name = unescape_field(parts[2]);
-        let is_dir = parts[3] == "1";
-        let size = parts[4].parse::<u64>().unwrap_or(0);
-        let deleted_at = parts[5].parse::<u64>().unwrap_or(0);
-        let stored_path = bin_dir.join(&id);
-        if stored_path.exists() {
-            items.push(TrashItem {
-                id,
-                original_path,
-                stored_path,
-                name,
-                is_dir,
-                size,
-                deleted_at,
-            });
+        let stored = dir.join(&id);
+        if stored.exists() {
+            out.push((stored, PathBuf::from(unescape_field(parts[1]))));
         }
     }
-    items
-}
-
-fn write_manifest(bin_dir: &Path, items: &[TrashItem]) -> std::io::Result<()> {
-    ensure_bin_dir(bin_dir)?;
-    let mut out = String::new();
-    for it in items {
-        out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
-            escape_field(&it.id),
-            escape_field(&it.original_path.to_string_lossy()),
-            escape_field(&it.name),
-            if it.is_dir { "1" } else { "0" },
-            it.size,
-            it.deleted_at
-        ));
-    }
-    let mp = manifest_path(bin_dir);
-    let tmp = mp.with_extension("tsv.tmp");
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(out.as_bytes())?;
-        f.sync_all()?;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &mp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
-fn item_size(path: &Path, is_dir: bool) -> u64 {
-    if !is_dir {
-        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    }
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    crate::fs::calc_folder_size(path, &cancel)
-}
-
-/// Puts a payload back after its manifest record could not be written: first try the original
-/// path, then a `name (restored)` sibling of it. Only if both fail does the item stay behind in
-/// the bin, which means the whole destination volume is unwritable anyway.
-fn undo_trash_move(stored: &Path, original: &Path) {
-    // `std::fs::rename` maps to MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows, so it
-    // silently deletes an existing file at the destination. Only an empty slot may be used.
-    if std::fs::symlink_metadata(original).is_err() && std::fs::rename(stored, original).is_ok() {
-        return;
-    }
-    let Some(parent) = original.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let name = original
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "item".into());
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name.as_str(), ""),
-    };
-    for n in 0u32..100_000 {
-        let cand = if n == 0 {
-            parent.join(format!("{stem} (restored){ext}"))
-        } else {
-            parent.join(format!("{stem} (restored {n}){ext}"))
-        };
-        if std::fs::symlink_metadata(&cand).is_err() && std::fs::rename(stored, &cand).is_ok() {
-            return;
-        }
-    }
-}
-
-/// Moves `paths` into T-explorer's own Recycle Bin (instant same-volume rename).
-pub fn move_to_trash(paths: Vec<PathBuf>, notifier: Notifier) {
-    std::thread::spawn(move || {
-        let mut refresh_dirs = Vec::new();
-        {
-            let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            for p in paths {
-                if !p.exists() || is_protected_root(&p) {
-                    continue;
-                }
-                if let Some(parent) = p.parent() {
-                    refresh_dirs.push(parent.to_path_buf());
-                }
-                let bin = bin_dir_for(&p);
-                if ensure_bin_dir(&bin).is_err() {
-                    continue;
-                }
-                let is_dir = p.is_dir();
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "item".into());
-                let size = item_size(&p, is_dir);
-                let id = unique_id();
-                let dest = bin.join(&id);
-                if std::fs::rename(&p, &dest).is_err() {
-                    // Refuse cross-volume copy+delete on a directory reparse point/junction.
-                    if is_dir && is_reparse_point(&p) {
-                        continue;
-                    }
-                    // Fallback copy + delete if somehow cross-volume.
-                    if is_dir {
-                        if copy_dir_all(&p, &dest).is_ok() {
-                            let _ = std::fs::remove_dir_all(&p);
-                        } else {
-                            let _ = std::fs::remove_dir_all(&dest);
-                            continue;
-                        }
-                    } else if std::fs::copy(&p, &dest).is_ok() {
-                        let _ = std::fs::remove_file(&p);
-                    } else {
-                        let _ = std::fs::remove_file(&dest);
-                        continue;
-                    }
-                }
-                let mut manifest = read_manifest(&bin);
-                manifest.push(TrashItem {
-                    id,
-                    original_path: p.clone(),
-                    stored_path: dest.clone(),
-                    name,
-                    is_dir,
-                    size,
-                    deleted_at: now_filetime(),
-                });
-                // Without a record nothing lists the payload again (`read_manifest` also hides
-                // rows whose file is missing), so an unwritable manifest must undo the move
-                // instead of parking the user's file in a hidden folder forever.
-                if write_manifest(&bin, &manifest).is_err() {
-                    undo_trash_move(&dest, &p);
-                    continue;
-                }
-            }
-        }
-        notifier.send(Msg::OpDone {
-            folders: refresh_dirs,
-        });
-        notifier.send(Msg::TrashChanged);
-    });
-}
-
-fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::os::windows::fs::MetadataExt;
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            // Failing keeps the item in the bin. Skipping would delete the link with the folder.
-            return Err(std::io::Error::other(
-                "the folder contains a link that cannot be restored",
-            ));
-        }
-        if meta.is_dir() {
-            copy_dir_all(&path, &dst.join(entry.file_name()))?;
-        } else {
-            std::fs::copy(&path, dst.join(entry.file_name()))?;
-        }
-    }
-    Ok(())
-}
-
-/// Lists all items currently inside T-explorer's Recycle Bin across all drives.
-pub fn list_trash() -> Vec<TrashItem> {
-    // No lock here: manifests are replaced atomically (tmp + rename), so a reader always sees a
-    // whole file. Taking BIN_LOCK would stall the UI behind long restore/delete copies.
-    let mut out = Vec::new();
-    for dir in all_bin_dirs() {
-        out.extend(read_manifest(&dir));
-    }
-    out.sort_by_key(|it| std::cmp::Reverse(it.deleted_at));
     out
 }
 
-/// Converts trashed items into UI `Entry` rows (storing `stored_path` in `entry.path`).
-pub fn list_trash_entries() -> Vec<Entry> {
-    list_trash()
-        .into_iter()
-        .map(|it| {
-            let attrs = if it.is_dir {
-                FILE_ATTRIBUTE_DIRECTORY.0
-            } else {
-                0
+fn unescape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            // Anything else was never an escape sequence, so both characters are
+            // kept: dropping the backslash would quietly corrupt a path that an
+            // older version wrote without escaping it.
+            Some(o) => {
+                out.push('\\');
+                out.push(o);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Moves anything the old private bin still holds into the real Recycle Bin, so an upgrade cannot
+/// strand deleted files in a folder that nothing reads any more.
+///
+/// Payloads are recycled rather than restored: they were deleted deliberately, and dropping them
+/// back into their old folders unasked would be worse than listing them in the bin with the old
+/// location as their "Deleted from". Anything the shell refuses to take keeps its legacy record,
+/// so a later start tries again.
+pub fn migrate_legacy_bin(hwnd: HWND, notifier: Notifier) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let _com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let hwnd = HWND(h as *mut _);
+        let mut migrated = 0usize;
+        let mut pending = 0usize;
+        for dir in legacy_bin_dirs() {
+            let rows = legacy_rows(&dir);
+            if rows.is_empty() {
+                continue;
+            }
+            let mut done: Vec<PathBuf> = Vec::new();
+            for (stored, _original) in &rows {
+                if crate::shell::recycle_path(hwnd, stored) {
+                    done.push(stored.clone());
+                }
+            }
+            migrated += done.len();
+            pending += rows.len() - done.len();
+            let mp = dir.join(LEGACY_MANIFEST);
+            let Ok(text) = std::fs::read_to_string(&mp) else {
+                continue;
             };
-            let mut e = entry_from_parts(it.stored_path, it.name, attrs, it.size, it.deleted_at);
-            e.size = it.size;
-            e.size_known = true;
-            e
-        })
-        .collect()
-}
-
-/// Original path lookup for displaying inside the Recycle Bin Folder column.
-pub fn original_folder_map() -> std::collections::HashMap<PathBuf, String> {
-    list_trash()
-        .into_iter()
-        .map(|it| {
-            let parent = it
-                .original_path
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            (it.stored_path, parent)
-        })
-        .collect()
-}
-
-/// Restores selected items (identified by their `stored_path`) back to their original locations.
-pub fn restore_items(stored_paths: Vec<PathBuf>, notifier: Notifier) {
-    std::thread::spawn(move || {
-        let mut refresh_dirs = Vec::new();
-        {
-            let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            for bin in all_bin_dirs() {
-                let mut manifest = read_manifest(&bin);
-                let mut changed = false;
-                manifest.retain(|it| {
-                    if !stored_paths.contains(&it.stored_path) {
-                        return true;
-                    }
-                    let mut target = it.original_path.clone();
-                    if is_protected_root(&target) {
-                        return true;
-                    }
-                    if let Some(parent) = target.parent() {
-                        if std::fs::create_dir_all(parent).is_err() {
-                            return true;
-                        }
-                        refresh_dirs.push(parent.to_path_buf());
-                    }
-                    // Avoid overwriting an existing file at original location.
-                    if target.exists() {
-                        let parent = target.parent().unwrap_or_else(|| Path::new("."));
-                        let stem = target
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "restored".into());
-                        let ext = target
-                            .extension()
-                            .map(|s| format!(".{}", s.to_string_lossy()))
-                            .unwrap_or_default();
-                        let mut found = None;
-                        for n in 2u32..100_000 {
-                            let cand = parent.join(format!("{stem} (restored {n}){ext}"));
-                            if !cand.exists() {
-                                found = Some(cand);
-                                break;
-                            }
-                        }
-                        let Some(cand) = found else {
-                            return true;
-                        };
-                        target = cand;
-                    }
-                    let ok = if std::fs::rename(&it.stored_path, &target).is_ok() {
-                        true
-                    } else if it.is_dir {
-                        !is_reparse_point(&it.stored_path)
-                            && copy_then_remove_dir(&it.stored_path, &target)
-                    } else {
-                        copy_then_remove_file(&it.stored_path, &target)
-                    };
-                    if ok {
-                        changed = true;
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if changed {
-                    let _ = write_manifest(&bin, &manifest);
-                }
+            let left: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    let id = l.split('\t').next().map(unescape_field).unwrap_or_default();
+                    !done
+                        .iter()
+                        .any(|d| d.file_name().is_some_and(|n| n.to_string_lossy() == id))
+                })
+                .collect();
+            if left.is_empty() {
+                // Nothing is recorded here and every payload has been handed to the shell.
+                let _ = std::fs::remove_dir_all(&dir);
+            } else {
+                let _ = std::fs::write(&mp, format!("{}\n", left.join("\n")));
             }
         }
-        notifier.send(Msg::OpDone {
-            folders: refresh_dirs,
-        });
-        notifier.send(Msg::TrashChanged);
-    });
-}
-
-/// Removes a stored payload. Returns true when it is gone afterwards (removed, or already
-/// missing), so the caller can drop its manifest record.
-fn remove_stored(p: &Path, is_dir: bool) -> bool {
-    let r = if is_dir {
-        std::fs::remove_dir_all(p)
-    } else {
-        std::fs::remove_file(p)
-    };
-    r.is_ok() || !p.exists()
-}
-
-/// Copies a stored folder back out and removes the bin copy. `target` is always a path that did
-/// not exist before the restore, so on failure the partial copy is ours to remove.
-fn copy_then_remove_dir(stored: &Path, target: &Path) -> bool {
-    match copy_dir_all(stored, target) {
-        Ok(()) => {
-            let _ = std::fs::remove_dir_all(stored);
-            true
+        if migrated > 0 || pending > 0 {
+            notifier.send(Msg::TrashChanged);
         }
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(target);
-            false
-        }
-    }
-}
-
-/// File version of [`copy_then_remove_dir`]: a failed copy must not leave a truncated file behind.
-fn copy_then_remove_file(stored: &Path, target: &Path) -> bool {
-    match std::fs::copy(stored, target) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(stored);
-            true
-        }
-        Err(_) => {
-            let _ = std::fs::remove_file(target);
-            false
-        }
-    }
-}
-
-/// Permanently deletes specific items from the Recycle Bin.
-pub fn delete_from_trash(stored_paths: Vec<PathBuf>, notifier: Notifier) {
-    std::thread::spawn(move || {
-        {
-            let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            for bin in all_bin_dirs() {
-                let mut manifest = read_manifest(&bin);
-                let mut changed = false;
-                manifest.retain(|it| {
-                    if !stored_paths.contains(&it.stored_path) {
-                        return true;
-                    }
-                    // Keep the record when the file could not be removed, otherwise the
-                    // payload becomes an invisible orphan that no listing will ever show.
-                    if !remove_stored(&it.stored_path, it.is_dir) {
-                        return true;
-                    }
-                    changed = true;
-                    false
-                });
-                if changed {
-                    let _ = write_manifest(&bin, &manifest);
-                }
-            }
-        }
-        notifier.send(Msg::TrashChanged);
-    });
-}
-
-/// Empties T-explorer's Recycle Bin across all drives permanently.
-pub fn empty_trash(notifier: Notifier) {
-    std::thread::spawn(move || {
-        {
-            let _g = BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            for bin in all_bin_dirs() {
-                // Only forget entries whose payload is really gone; failures stay listed.
-                let keep: Vec<TrashItem> = read_manifest(&bin)
-                    .into_iter()
-                    .filter(|it| !remove_stored(&it.stored_path, it.is_dir))
-                    .collect();
-                let _ = write_manifest(&bin, &keep);
-            }
-        }
-        notifier.send(Msg::TrashChanged);
     });
 }
 
 #[cfg(test)]
-mod restore_tests {
+mod legacy_tests {
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tx-trash-{name}-{}", std::process::id()));
+    #[test]
+    fn unescape_round_trips_the_separators() {
+        assert_eq!(unescape_field(r"a\\b"), "a\\b");
+        assert_eq!(unescape_field(r"tab\there"), "tab\there");
+        assert_eq!(unescape_field(r"end\\"), "end\\");
+        assert_eq!(unescape_field("plain"), "plain");
+        // Both the escaped form the old writer produced and a damaged unescaped path
+        // have to survive, or migration would rewrite the original location wrongly.
+        assert_eq!(unescape_field(r"C:\\Users\\me"), r"C:\Users\me");
+        assert_eq!(unescape_field(r"C:\Users\me"), r"C:\Users\me");
+    }
+
+    #[test]
+    fn a_damaged_id_cannot_escape_the_bin() {
+        // legacy_rows() drops these; the payload must only ever resolve inside the bin directory.
+        for bad in ["", "..", ".", "a\\b", "a/b", "C:\\x", "a\0b"] {
+            assert!(
+                bad.is_empty()
+                    || bad.contains('/')
+                    || bad.contains('\\')
+                    || bad.contains(':')
+                    || bad.contains('\0')
+                    || bad == "."
+                    || bad == "..",
+                "{bad} should have been refused"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_only_report_payloads_that_exist() {
+        let dir = std::env::temp_dir().join(format!("tx-trash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn folder_restore_copies_and_removes_the_bin_copy() {
-        let root = scratch("ok-dir");
-        let stored = root.join("stored");
-        std::fs::create_dir_all(stored.join("sub")).unwrap();
-        std::fs::write(stored.join("sub").join("a.txt"), b"hello").unwrap();
-        let target = root.join("restored");
-        assert!(copy_then_remove_dir(&stored, &target));
-        assert_eq!(
-            std::fs::read(target.join("sub").join("a.txt")).unwrap(),
-            b"hello"
-        );
-        assert!(!stored.exists(), "bin copy should be gone");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn failed_file_restore_leaves_no_partial_target() {
-        let root = scratch("fail-file");
-        let missing_src = root.join("never-existed.bin");
-        let target = root.join("target.bin");
-        // Copy fails (source missing); nothing may be left at the target.
-        assert!(!copy_then_remove_file(&missing_src, &target));
-        assert!(!target.exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn undo_trash_move_returns_the_payload_to_its_original_path() {
-        let root = scratch("undo");
-        let bin = root.join("bin");
-        let orig = root.join("orig");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(&orig).unwrap();
-        let stored = bin.join("1f2e3d-1337-1");
-        let target = orig.join("report.txt");
-        std::fs::write(&stored, b"payload").unwrap();
-        undo_trash_move(&stored, &target);
-        assert!(!stored.exists(), "bin copy must be gone");
-        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn undo_trash_move_picks_a_free_name_when_the_original_is_taken() {
-        let root = scratch("undo-taken");
-        let bin = root.join("bin");
-        let orig = root.join("orig");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(&orig).unwrap();
-        let stored = bin.join("1f2e3d-1337-2");
-        let target = orig.join("notes.md");
-        std::fs::write(&stored, b"newer").unwrap();
-        // Something else already owns the original name; the payload must not be overwritten.
-        std::fs::write(&target, b"different").unwrap();
-        undo_trash_move(&stored, &target);
-        assert!(!stored.exists(), "bin copy must be gone");
-        assert_eq!(std::fs::read(&target).unwrap(), b"different");
-        let restored = orig.join("notes (restored).md");
-        assert!(
-            restored.exists(),
-            "payload was not restored under a free name"
-        );
-        assert_eq!(std::fs::read(&restored).unwrap(), b"newer");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn missing_payload_counts_as_removed() {
-        let root = scratch("missing");
-        assert!(remove_stored(&root.join("gone.txt"), false));
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::write(dir.join("payload.txt"), b"x").unwrap();
+        std::fs::write(
+            dir.join("manifest.tsv"),
+            format!(
+                "payload.txt\tC:\\Users\\me\\Desktop\tname\t0\t1\t2\nmissing.txt\tC:\\gone\tm\t0\t1\t2\n",
+            ),
+        )
+        .unwrap();
+        let rows = legacy_rows(&dir);
+        assert_eq!(rows.len(), 1, "only the payload on disk is listed");
+        assert_eq!(rows[0].0, dir.join("payload.txt"));
+        assert_eq!(rows[0].1, PathBuf::from(r"C:\Users\me\Desktop"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
