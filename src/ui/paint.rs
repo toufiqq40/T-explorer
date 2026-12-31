@@ -2284,23 +2284,14 @@ impl App {
             rgba(245, 190, 65, 1.0),
         );
         let (title, msg) = match &conf {
-            super::ConfirmDel::Empty => (
-                "Recycle Bin",
-                EMPTY_BIN_PROMPT.to_string(),
-            ),
+            super::ConfirmDel::Empty => ("Recycle Bin", EMPTY_BIN_PROMPT.to_string()),
             super::ConfirmDel::Items(paths) => {
                 let n = paths.len();
                 if n == 1 {
-                    let what = if paths[0].is_dir() {
-                        "folder"
-                    } else {
-                        "file"
-                    };
+                    let what = if paths[0].is_dir() { "folder" } else { "file" };
                     (
                         "File Explorer",
-                        format!(
-                            "Are you sure that you want to permanently delete this {what}?"
-                        ),
+                        format!("Are you sure that you want to permanently delete this {what}?"),
                     )
                 } else {
                     (
@@ -2570,7 +2561,10 @@ impl App {
             );
             // Explorer names the clashing file here regardless of how many conflicts are queued;
             // only its command rows change to the plural forms.
-            let head = format!("The destination already has a file named \"{}\"", conf.file_name);
+            let head = format!(
+                "The destination already has a file named \"{}\"",
+                conf.file_name
+            );
             s.text(
                 Rect::new(card.l + 18.0, card.t + 34.0, card.r - 18.0, card.t + 52.0),
                 head,
@@ -2645,7 +2639,11 @@ impl App {
                 ),
                 (
                     crate::ops::ConflictChoice::Skip,
-                    if plural { "Skip these files" } else { "Skip this file" },
+                    if plural {
+                        "Skip these files"
+                    } else {
+                        "Skip this file"
+                    },
                 ),
                 (crate::ops::ConflictChoice::KeepBoth, "Keep both files"),
             ]

@@ -759,8 +759,7 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 .map(|(_, _, b)| *b)
                 .fold(0u64, u64::saturating_add);
             let totals = JobTotals::single(&pairs);
-            if copy_pairs_parallel(pairs, totals, &ctrl, &title, &notifier)
-                && !ctrl.is_cancelled()
+            if copy_pairs_parallel(pairs, totals, &ctrl, &title, &notifier) && !ctrl.is_cancelled()
             {
                 if is_dir {
                     // `dir_sz` only counts the files this job moved, so it is not the size of a
@@ -897,7 +896,10 @@ mod path_rule_tests {
         );
         // Pre-existing files that are not in the source survive untouched.
         let (clean, clash) = partition_conflicts(pairs);
-        assert!(clash.is_empty(), "only readme.md could clash and it is new here");
+        assert!(
+            clash.is_empty(),
+            "only readme.md could clash and it is new here"
+        );
         assert_eq!(clean.len(), 2);
         assert!(existing.join("keep.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
