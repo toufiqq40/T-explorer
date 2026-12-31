@@ -308,7 +308,8 @@ pub fn file_in_use_by(path: &Path) -> Option<String> {
     let mut key = vec![0u16; key_len];
     let mut handle = 0u32;
     unsafe {
-        if RmStartSession(&mut handle, None, windows::core::PWSTR(key.as_mut_ptr())) != ERROR_SUCCESS
+        if RmStartSession(&mut handle, None, windows::core::PWSTR(key.as_mut_ptr()))
+            != ERROR_SUCCESS
         {
             return None;
         }

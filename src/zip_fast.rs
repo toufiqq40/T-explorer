@@ -839,7 +839,12 @@ fn tar_members(zip_path: &Path) -> Option<Vec<String>> {
 /// Explorer asks about files an extraction would overwrite. tar.exe cannot be interrupted per
 /// file, so the question is asked once for the archive and the answer is expressed as tar's own
 /// `--skip-old-files`. Returns true when existing files must be left alone.
-fn tar_skip_existing(zip_path: &Path, dest_dir: &Path, ctrl: &Arc<JobControl>, notifier: &Notifier) -> bool {
+fn tar_skip_existing(
+    zip_path: &Path,
+    dest_dir: &Path,
+    ctrl: &Arc<JobControl>,
+    notifier: &Notifier,
+) -> bool {
     let Some(members) = tar_members(zip_path) else {
         return false;
     };
@@ -2520,7 +2525,9 @@ mod rewrite_safety_tests {
                     "missing one.txt in {names:?}"
                 );
                 assert!(
-                    names.iter().any(|n| n.trim_end_matches('/') == "dir/two.txt"),
+                    names
+                        .iter()
+                        .any(|n| n.trim_end_matches('/') == "dir/two.txt"),
                     "missing dir/two.txt in {names:?}"
                 );
             }

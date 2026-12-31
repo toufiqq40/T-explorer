@@ -2488,7 +2488,12 @@ impl App {
         ];
         let first_row = card.t + 156.0;
         for (idx, (hit, lbl, primary)) in rows.into_iter().enumerate() {
-            let br = Rect::xywh(card.l + 20.0, first_row + idx as f32 * 26.0, cw - 40.0, 24.0);
+            let br = Rect::xywh(
+                card.l + 20.0,
+                first_row + idx as f32 * 26.0,
+                cw - 40.0,
+                24.0,
+            );
             let fill = if primary {
                 if self.hover == hit {
                     th.accent
