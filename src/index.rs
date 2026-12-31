@@ -1250,7 +1250,10 @@ mod rescan_error_tests {
             .into_iter()
             .map(|c| v.name(c).to_string())
             .collect();
-        assert!(names.iter().any(|n| n == "keep.txt"), "missing file: {names:?}");
+        assert!(
+            names.iter().any(|n| n == "keep.txt"),
+            "missing file: {names:?}"
+        );
         assert!(names.iter().any(|n| n == "sub"), "missing dir: {names:?}");
 
         // A folder that is gone really is dropped from the index.

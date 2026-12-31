@@ -1531,9 +1531,7 @@ where
             if remaining != 0 {
                 return Err(format!(
                     "ZIP entry {:?} is truncated: {} of {} stored bytes are missing.",
-                    updated.name,
-                    remaining,
-                    updated.compressed
+                    updated.name, remaining, updated.compressed
                 ));
             }
             out_entries.push(updated);
@@ -2096,8 +2094,8 @@ mod rewrite_safety_tests {
     /// One directory per test case: the tests of a binary run concurrently in the same process,
     /// so they must not clean up after each other.
     fn tmp_zip(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("zipfast-rewrite-{}-{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("zipfast-rewrite-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(format!("{tag}.zip"))
@@ -2158,10 +2156,7 @@ mod rewrite_safety_tests {
 
         let r = rewrite_zip(&zip, |e| Some(e.name.clone()), |_, _, _| Ok(()));
         let err = r.expect_err("a truncated entry must abort the rewrite");
-        assert!(
-            err.contains("truncated"),
-            "unexpected error text: {err}"
-        );
+        assert!(err.contains("truncated"), "unexpected error text: {err}");
         assert_eq!(std::fs::read(&zip).unwrap(), before, "archive was modified");
         assert!(
             !zip.with_extension("zip.tmp_edit").exists(),
@@ -2244,8 +2239,14 @@ mod rewrite_safety_tests {
         let mut writer = BufWriter::new(out);
         let mut offset = 0u64;
         let mut entries = Vec::new();
-        write_file_entry(&mut writer, &mut offset, &mut entries, "dir/big.bin".into(), &src)
-            .unwrap();
+        write_file_entry(
+            &mut writer,
+            &mut offset,
+            &mut entries,
+            "dir/big.bin".into(),
+            &src,
+        )
+        .unwrap();
         write_empty_entry(
             &mut writer,
             &mut offset,
@@ -2264,7 +2265,10 @@ mod rewrite_safety_tests {
             .into_iter()
             .map(|i| i.name)
             .collect();
-        assert_eq!(names, vec!["dir/big.bin".to_string(), "dir/empty/".to_string()]);
+        assert_eq!(
+            names,
+            vec!["dir/big.bin".to_string(), "dir/empty/".to_string()]
+        );
         assert_eq!(
             read_central_dir(&zip)
                 .unwrap()
