@@ -16,8 +16,8 @@ use windows::Win32::UI::Shell::{
     NIM_SETVERSION, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, GetCursorPos, GetMessageW,
-    IsWindow, PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow,
+    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, GetCursorPos, GetMessageW, IsWindow,
+    PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow,
     SetWindowsHookExW, TrackPopupMenuEx, UnhookWindowsHookEx, HHOOK, HICON, KBDLLHOOKSTRUCT,
     MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,

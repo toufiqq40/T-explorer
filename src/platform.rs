@@ -379,7 +379,10 @@ mod hash_tests {
         let written = std::fs::create_dir_all(&deep).and_then(|_| std::fs::write(&file, b"deep"));
         let read_back = std::fs::read_to_string(&file);
         let cleaned = std::fs::remove_dir_all(&root);
-        assert!(written.is_ok(), "create/write beyond MAX_PATH failed: {written:?}");
+        assert!(
+            written.is_ok(),
+            "create/write beyond MAX_PATH failed: {written:?}"
+        );
         assert_eq!(read_back.as_deref().ok(), Some("deep"));
         assert!(cleaned.is_ok(), "cleanup failed: {cleaned:?}");
     }

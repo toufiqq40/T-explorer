@@ -11,10 +11,9 @@ use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WOW64_64KEY,
-    REG_OPTION_NON_VOLATILE, REG_SZ,
-    RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
+    RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WOW64_64KEY,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 
 use crate::platform::{from_wide, wide};
@@ -30,9 +29,8 @@ const KEY_WINE: PCWSTR = w!(
 const KEY_WINE_ROOT: PCWSTR = w!(r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}");
 const KEY_WINE_SHELL: PCWSTR =
     w!(r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell");
-const KEY_WINE_PARENT: PCWSTR = w!(
-    r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow"
-);
+const KEY_WINE_PARENT: PCWSTR =
+    w!(r"SOFTWARE\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow");
 const KEY_APP_PATHS: PCWSTR =
     w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\T-explorer.exe");
 const KEY_REGISTERED_APPS: PCWSTR = w!(r"SOFTWARE\RegisteredApplications");
@@ -451,11 +449,15 @@ mod handler_tests {
         // Enabling again from a relocated exe must not save the dead path as the user\'s handler.
         assert!(value_is_ours(r##""D:\old\T-explorer.exe" "%1""##));
         assert!(value_is_ours(r"C:\Users\me\Downloads\t-explorer.exe"));
-        assert!(value_is_ours(r##""C:\Program Files\T-explorer\T-EXPLORER.EXE" --background"##));
+        assert!(value_is_ours(
+            r##""C:\Program Files\T-explorer\T-EXPLORER.EXE" --background"##
+        ));
         assert!(!value_is_ours(r##""C:\Windows\explorer.exe" "%1""##));
         assert!(!value_is_ours(r##""D:\tools\notepad.exe""##));
         // A directory that merely happens to be named T-explorer.exe is not our handler.
-        assert!(!value_is_ours(r##""D:\backups\T-explorer.exe\nested\app.exe""##));
+        assert!(!value_is_ours(
+            r##""D:\backups\T-explorer.exe\nested\app.exe""##
+        ));
     }
 
     #[test]
