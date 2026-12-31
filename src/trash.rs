@@ -42,10 +42,7 @@ pub fn list_trash_entries() -> Vec<Entry> {
 
 /// Original path of each bin item, for the Folder column.
 pub fn original_folder_map() -> HashMap<PathBuf, String> {
-    origin_cache()
-        .lock()
-        .map(|m| m.clone())
-        .unwrap_or_default()
+    origin_cache().lock().map(|m| m.clone()).unwrap_or_default()
 }
 
 /// Restores items to the folders they were deleted from by asking the shell to do it.
@@ -99,7 +96,9 @@ pub fn empty_trash(hwnd: HWND, notifier: Notifier) {
     std::thread::spawn(move || {
         let _com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let r = crate::shell::empty_recycle_bin(hwnd, true);
-        notifier.send(Msg::OpDone { folders: Vec::new() });
+        notifier.send(Msg::OpDone {
+            folders: Vec::new(),
+        });
         notifier.send(Msg::TrashChanged);
         if r.is_err() {
             notifier.send(Msg::OpError {

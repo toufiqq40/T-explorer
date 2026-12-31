@@ -215,7 +215,12 @@ pub fn run(intent: crate::default_handler::LaunchIntent) -> Result<()> {
 
         // Install system tray icon & global Win+V / Win+. keyboard hook (0% idle CPU).
         crate::tray::add_tray_icon(hwnd, app_icon(instance.into(), SM_CXSMICON));
-        crate::tray::install_hotkeys(hwnd, instance.into(), cfg.hotkey_clipboard, cfg.hotkey_emoji);
+        crate::tray::install_hotkeys(
+            hwnd,
+            instance.into(),
+            cfg.hotkey_clipboard,
+            cfg.hotkey_emoji,
+        );
         // Hand anything the old private Recycle Bin still holds over to Windows' own bin, once.
         crate::trash::migrate_legacy_bin(hwnd, notifier.clone());
         let clipboard = crate::clipboard::ClipboardManager::new(
@@ -1406,7 +1411,11 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
         Effect::FileOp(op) => shell::run_op(hwnd, op, h.app.notifier.clone()),
         Effect::TrashMove(paths) => {
             // Windows' own Recycle Bin, via IFileOperation, so Explorer sees the same items.
-            shell::run_op(hwnd, shell::Op::Delete(paths, false), h.app.notifier.clone());
+            shell::run_op(
+                hwnd,
+                shell::Op::Delete(paths, false),
+                h.app.notifier.clone(),
+            );
         }
         Effect::TrashRestore(paths) => {
             crate::trash::restore_items(paths, h.app.notifier.clone());

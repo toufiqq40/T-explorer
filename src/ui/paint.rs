@@ -1699,8 +1699,16 @@ impl App {
         );
         let gw = (hr.w() - 28.0) / 2.0 - 6.0;
         let groups: [(Hit, &str, bool); 2] = [
-            (Hit::SettingsHotkeyClipboardToggle, "Win+V clipboard", self.cfg.hotkey_clipboard),
-            (Hit::SettingsHotkeyEmojiToggle, "Win+. emoji", self.cfg.hotkey_emoji),
+            (
+                Hit::SettingsHotkeyClipboardToggle,
+                "Win+V clipboard",
+                self.cfg.hotkey_clipboard,
+            ),
+            (
+                Hit::SettingsHotkeyEmojiToggle,
+                "Win+. emoji",
+                self.cfg.hotkey_emoji,
+            ),
         ];
         for (gi, (hit, lbl, on)) in groups.into_iter().enumerate() {
             let g = Rect::xywh(hr.l + 14.0 + gi as f32 * (gw + 12.0), hr.t + 20.0, gw, 22.0);

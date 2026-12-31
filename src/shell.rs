@@ -1731,7 +1731,9 @@ pub fn list_recycle_bin(
 /// confirmation for callers that already asked.
 pub fn empty_recycle_bin(hwnd: HWND, silent: bool) -> Result<()> {
     unsafe {
-        use windows::Win32::UI::Shell::{SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHEmptyRecycleBinW};
+        use windows::Win32::UI::Shell::{
+            SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+        };
         let mut flags = SHERB_NOPROGRESSUI;
         if silent {
             flags |= SHERB_NOCONFIRMATION;

@@ -252,7 +252,10 @@ pub fn apply_hotkeys(clipboard: bool, emoji: bool) {
         uninstall_hotkeys();
         return;
     }
-    let (hwnd, module) = (HOST_HWND.load(Ordering::Acquire), HOST_MODULE.load(Ordering::Acquire));
+    let (hwnd, module) = (
+        HOST_HWND.load(Ordering::Acquire),
+        HOST_MODULE.load(Ordering::Acquire),
+    );
     if hwnd == 0 {
         // Started from Settings before the window existed; install_hotkeys applies again later.
         HOOK_WANTED.store(false, Ordering::Release);
