@@ -810,6 +810,7 @@ impl App {
             }
             self.ctx_menu = None;
             self.confirm_ext = None;
+            self.confirm_del = None;
         }
         self.release_thumbnails();
         self.sync_title();
@@ -825,6 +826,7 @@ impl App {
             }
             self.ctx_menu = None;
             self.confirm_ext = None;
+            self.confirm_del = None;
             self.active = i;
             self.sync_title();
             self.request_thumbnails();
