@@ -266,7 +266,9 @@ fn undo_trash_move(stored: &Path, original: &Path) {
     if std::fs::rename(stored, original).is_ok() {
         return;
     }
-    let Some(parent) = original.parent() else { return };
+    let Some(parent) = original.parent() else {
+        return;
+    };
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
