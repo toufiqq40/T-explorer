@@ -89,6 +89,12 @@ pub enum Msg {
         zip: std::path::PathBuf,
         name: String,
     },
+    /// An in-place ZIP edit failed; the archive on disk was left untouched. Shown as the tab's
+    /// error banner instead of silently reloading unchanged contents.
+    ZipError {
+        zip: std::path::PathBuf,
+        error: String,
+    },
     /// A virtual shell folder (e.g. MTP/WPD phone storage) changed; refresh any tab showing it.
     ShellChanged(String),
     /// A new screenshot was written to Pictures\Screenshots (e.g. Win+PrtSc).

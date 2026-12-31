@@ -891,7 +891,12 @@ impl App {
                     let (mut result, db_path) = match &other {
                         Location::ThisPc => (Ok(fs::list_this_pc()), this_pc_key()),
                         Location::Folder(p) => (fs::list_dir(p, &cancel), p.clone()),
-                        _ => unreachable!(),
+                        // Gallery / RecycleBin / Shell / Zip / Search are listed by the arms above,
+                        // so this only catches a variant added in the future. Listing This PC keeps
+                        // the tab alive: a panic here would abort the whole process (`panic =
+                        // "abort"` in the release profile) and the `Listed` message would never
+                        // arrive, leaving the tab spinning forever.
+                        _ => (Ok(fs::list_this_pc()), this_pc_key()),
                     };
                     // Fast path: populate known folder sizes BEFORE Listed from:
                     // 1) our bounded in-memory folder-size cache (0 ms, keyed by path + mtime)
@@ -1313,6 +1318,20 @@ impl App {
                         if matches {
                             let loc = self.tabs[ti].loc.clone();
                             self.load(ti, loc, true);
+                        }
+                    }
+                }
+                Msg::ZipError { zip, error } => {
+                    // The archive was not modified, so no reload is needed; keep the current
+                    // listing and surface why the operation had no effect.
+                    let zk = crate::platform::folder_key(&zip);
+                    for ti in 0..self.tabs.len() {
+                        let matches = match &self.tabs[ti].loc {
+                            Location::Zip { path, .. } => crate::platform::folder_key(path) == zk,
+                            _ => false,
+                        };
+                        if matches {
+                            self.tabs[ti].error = Some(error.clone());
                         }
                     }
                 }
