@@ -77,10 +77,7 @@ impl JobControl {
     /// Runs one Explorer conflict question for this job, alone and to completion. Pass the answer
     /// through `ask_conflict`; never ask from two threads at once.
     pub fn with_conflict_gate<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _gate = self
-            .conflict_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _gate = self.conflict_gate.lock().unwrap_or_else(|e| e.into_inner());
         f()
     }
 

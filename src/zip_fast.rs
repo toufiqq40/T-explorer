@@ -748,13 +748,12 @@ fn extract_zip_parallel(
                                     continue;
                                 }
                                 Some(ops::ConflictChoice::KeepBoth) => {
-                                    let Some(parent) =
-                                        dst.parent().map(|p| p.to_path_buf())
-                                    else {
+                                    let Some(parent) = dst.parent().map(|p| p.to_path_buf()) else {
                                         break;
                                     };
-                                    dst =
-                                        crate::fast_io::numbered_copy_dest(&parent, &file_name, false);
+                                    dst = crate::fast_io::numbered_copy_dest(
+                                        &parent, &file_name, false,
+                                    );
                                 }
                                 Some(ops::ConflictChoice::Replace) => {}
                                 // The job was cancelled while the question was open.
@@ -2396,7 +2395,10 @@ mod rewrite_safety_tests {
         );
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(Msg::ZipError { error, .. }) => {
-                assert!(error.contains("already exists"), "unexpected refusal: {error}")
+                assert!(
+                    error.contains("already exists"),
+                    "unexpected refusal: {error}"
+                )
             }
             Ok(_) => panic!("expected a refusal, got a change message"),
             Err(_) => panic!("the rename thread never reported"),
