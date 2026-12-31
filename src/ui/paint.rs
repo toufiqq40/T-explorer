@@ -2412,7 +2412,11 @@ impl App {
         );
         s.text(
             Rect::new(card.l + 52.0, card.t + 16.0, card.r - 20.0, card.t + 44.0),
-            if ask.is_dir { "Rename Folder" } else { "Rename File" },
+            if ask.is_dir {
+                "Rename Folder"
+            } else {
+                "Rename File"
+            },
             Font::UiSemibold,
             th.text,
             Align::Left,

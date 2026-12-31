@@ -2309,8 +2309,14 @@ mod rewrite_safety_tests {
             let _ = std::fs::remove_file(&on_disk);
         }
         for d in dirs {
-            write_empty_entry(&mut writer, &mut offset, &mut entries, (*d).to_string(), true)
-                .unwrap();
+            write_empty_entry(
+                &mut writer,
+                &mut offset,
+                &mut entries,
+                (*d).to_string(),
+                true,
+            )
+            .unwrap();
         }
         finalize_cd_and_eocd(&mut writer, &entries, offset).unwrap();
         writer.flush().unwrap();
@@ -2331,11 +2337,7 @@ mod rewrite_safety_tests {
     #[test]
     fn zip_rename_onto_a_file_needs_permission_then_replaces() {
         let zip = tmp_zip("rename-clash");
-        zip_with(
-            &zip,
-            &[("a.txt", b"incoming"), ("b.txt", b"original")],
-            &[],
-        );
+        zip_with(&zip, &[("a.txt", b"incoming"), ("b.txt", b"original")], &[]);
 
         let (tx, rx) = std::sync::mpsc::channel();
         zip_rename(
@@ -2353,7 +2355,10 @@ mod rewrite_safety_tests {
             ),
             other => panic!("expected a refusal, got {other:?}"),
         }
-        assert_eq!(names_of(&zip), vec!["a.txt".to_string(), "b.txt".to_string()]);
+        assert_eq!(
+            names_of(&zip),
+            vec!["a.txt".to_string(), "b.txt".to_string()]
+        );
 
         let (tx, rx) = std::sync::mpsc::channel();
         zip_rename(
@@ -2391,7 +2396,13 @@ mod rewrite_safety_tests {
             other => panic!("expected a merge, got {other:?}"),
         }
         let names = names_of(&zip);
-        assert_eq!(names.iter().filter(|n| n.trim_end_matches('/') == "keep").count(), 1);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.trim_end_matches('/') == "keep")
+                .count(),
+            1
+        );
         assert!(names.contains(&"keep/z.txt".to_string()));
         let _ = std::fs::remove_dir_all(zip.parent().unwrap());
     }

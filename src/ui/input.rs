@@ -3764,9 +3764,10 @@ impl App {
             .unwrap_or(false);
         // Two folders with the same name merge instead of colliding, exactly like Explorer's
         // paste; every other pairing is a real collision that needs an answer.
-        let clash = self.tab().entries.iter().any(|x| {
-            x.path != path && x.name.eq_ignore_ascii_case(&new) && !(is_dir && x.is_dir)
-        });
+        let clash =
+            self.tab().entries.iter().any(|x| {
+                x.path != path && x.name.eq_ignore_ascii_case(&new) && !(is_dir && x.is_dir)
+            });
         if clash && !self.rename_replace {
             self.rename_ask = Some(super::RenameAsk {
                 path,
