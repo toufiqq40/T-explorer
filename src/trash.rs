@@ -180,7 +180,14 @@ fn unescape_field(s: &str) -> String {
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
             Some('t') => out.push('\t'),
-            Some(o) => out.push(o),
+            Some('\\') => out.push('\\'),
+            // Anything else was never an escape sequence, so both characters are
+            // kept: dropping the backslash would quietly corrupt a path that an
+            // older version wrote without escaping it.
+            Some(o) => {
+                out.push('\\');
+                out.push(o);
+            }
             None => out.push('\\'),
         }
     }
@@ -250,6 +257,10 @@ mod legacy_tests {
         assert_eq!(unescape_field(r"tab\there"), "tab\there");
         assert_eq!(unescape_field(r"end\\"), "end\\");
         assert_eq!(unescape_field("plain"), "plain");
+        // Both the escaped form the old writer produced and a damaged unescaped path
+        // have to survive, or migration would rewrite the original location wrongly.
+        assert_eq!(unescape_field(r"C:\\Users\\me"), r"C:\Users\me");
+        assert_eq!(unescape_field(r"C:\Users\me"), r"C:\Users\me");
     }
 
     #[test]
