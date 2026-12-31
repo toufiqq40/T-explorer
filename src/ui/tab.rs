@@ -1357,17 +1357,34 @@ impl App {
                     }
                 }
                 Msg::JobLocked(l) => {
-                    self.active_locked = Some(l);
+                    if self.active_locked.is_some()
+                        || self.active_conflict.is_some()
+                        || !self.locked_queue.is_empty()
+                        || !self.conflict_queue.is_empty()
+                    {
+                        // Keep the order the workers asked in; each unanswered question is a
+                        // thread waiting on it.
+                        self.locked_queue.push_back(l);
+                    } else {
+                        self.active_locked = Some(l);
+                    }
                 }
                 Msg::JobConflict(c) => {
                     // A conflict for the next file keeps the compare view open; a different job
                     // starts from the plain Replace-or-Skip card again.
-                    if !self.active_conflict.as_ref().is_some_and(|p| p.id == c.id) {
-                        self.conflict_compare = false;
-                        self.conflict_pick = crate::ops::ConflictChoice::Replace;
+                    if self.active_conflict.is_some()
+                        || self.active_locked.is_some()
+                        || !self.conflict_queue.is_empty()
+                    {
+                        self.conflict_queue.push_back(c);
+                    } else {
+                        if !self.active_conflict.as_ref().is_some_and(|p| p.id == c.id) {
+                            self.conflict_compare = false;
+                            self.conflict_pick = crate::ops::ConflictChoice::Replace;
+                        }
+                        self.active_conflict = Some(c);
+                        self.conflict_apply_all = false;
                     }
-                    self.active_conflict = Some(c);
-                    self.conflict_apply_all = false;
                 }
                 Msg::JobDone {
                     id,
@@ -1381,7 +1398,11 @@ impl App {
                     }
                     if self.active_locked.as_ref().is_some_and(|l| l.id == id) {
                         self.active_locked = None;
+                        self.locked_apply_all = false;
                     }
+                    self.locked_queue.retain(|l| l.id != id);
+                    self.conflict_queue.retain(|c| c.id != id);
+                    self.promote_question();
                     invalidate_folder_sizes(&folders);
                     for (p, sz) in &computed_sizes {
                         store_verified_folder_size(p, *sz);

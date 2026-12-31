@@ -599,9 +599,12 @@ pub fn run_op(hwnd: HWND, op: Op, notifier: Notifier) {
                 if same_win_path(&dst, path) || std::fs::symlink_metadata(&dst).is_err() {
                     return None;
                 }
-                if dst.is_dir() {
+                if dst.is_dir() != path.is_dir() {
+                    // Explorer distinguishes these two instead of offering a replace.
                     return Some(format!(
-                        "You can't rename an item to the name of the folder \"{name}\"."
+                        "There is already {} with the same name as the {} name you specified.",
+                        if dst.is_dir() { "a folder" } else { "a file" },
+                        if path.is_dir() { "folder" } else { "file" },
                     ));
                 }
                 if *replace {

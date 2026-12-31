@@ -228,6 +228,7 @@ pub enum Hit {
     LockedRetry,
     LockedSkip,
     LockedCancel,
+    LockedApplyAll,
     ConflictChoice(u64, crate::ops::ConflictChoice),
     ConflictApplyAll,
     /// "Compare info for both files" opens Explorer's second window.
@@ -307,6 +308,7 @@ impl Hit {
                 | Hit::LockedRetry
                 | Hit::LockedSkip
                 | Hit::LockedCancel
+                | Hit::LockedApplyAll
                 | Hit::ConflictChoice(_, _)
                 | Hit::ConflictApplyAll
                 | Hit::ConflictCompare(_)
@@ -523,7 +525,6 @@ pub enum Drag {
 pub struct RenameAsk {
     pub path: PathBuf,
     pub new_name: String,
-    pub is_dir: bool,
     /// Row whose inline editor to reopen when the user says No, or `usize::MAX` if that rename did
     /// not come from an open editor.
     pub edit_at: usize,
@@ -603,6 +604,13 @@ pub struct App {
     /// the Replace-or-Skip card.
     /// Explorer's "file is open in another program" question, answered Try again / Skip / Cancel.
     pub active_locked: Option<crate::ops::JobLocked>,
+    /// Questions that arrived while another card was already up. Each one has a worker thread
+    /// blocked on its answer, so they are queued rather than dropped - replacing a card would
+    /// strand the job that asked for it.
+    pub conflict_queue: std::collections::VecDeque<crate::ops::JobConflict>,
+    pub locked_queue: std::collections::VecDeque<crate::ops::JobLocked>,
+    /// Explorer's "Do this for all current items" tick on the File In Use dialog.
+    pub locked_apply_all: bool,
     pub conflict_compare: bool,
     /// The side selected in the compare view; Continue applies it.
     pub conflict_pick: crate::ops::ConflictChoice,
@@ -679,6 +687,9 @@ impl App {
             jobs_minimized: false,
             active_conflict: None,
             active_locked: None,
+            locked_apply_all: false,
+            conflict_queue: Default::default(),
+            locked_queue: Default::default(),
             conflict_compare: false,
             conflict_pick: crate::ops::ConflictChoice::Replace,
             conflict_apply_all: false,
@@ -864,6 +875,9 @@ impl App {
             self.confirm_del = None;
             self.rename_ask = None;
             self.active_locked = None;
+            self.locked_apply_all = false;
+            self.conflict_queue.clear();
+            self.locked_queue.clear();
         }
         self.release_thumbnails();
         self.sync_title();
@@ -882,6 +896,9 @@ impl App {
             self.confirm_del = None;
             self.rename_ask = None;
             self.active_locked = None;
+            self.locked_apply_all = false;
+            self.conflict_queue.clear();
+            self.locked_queue.clear();
             self.active = i;
             self.sync_title();
             self.request_thumbnails();
@@ -900,6 +917,27 @@ impl App {
         };
         if self.focus != Focus::Search {
             self.search.set(&s);
+        }
+    }
+
+    /// Shows the next queued question, if a card is not already up. Every queued question has a
+    /// worker thread parked on its answer, so nothing may be left behind.
+    pub fn promote_question(&mut self) {
+        if self.active_conflict.is_some() || self.active_locked.is_some() {
+            return;
+        }
+        if let Some(l) = self.locked_queue.pop_front() {
+            self.active_locked = Some(l);
+            self.locked_apply_all = false;
+            self.invalidate();
+            return;
+        }
+        if let Some(c) = self.conflict_queue.pop_front() {
+            self.active_conflict = Some(c);
+            self.conflict_apply_all = false;
+            self.conflict_compare = false;
+            self.conflict_pick = crate::ops::ConflictChoice::Replace;
+            self.invalidate();
         }
     }
 

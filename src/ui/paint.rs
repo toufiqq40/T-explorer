@@ -2383,8 +2383,9 @@ impl App {
         self.hit(no_r, Hit::DelWarnNo);
     }
 
-    /// Explorer's locked-file question: "The action can't be completed because the file is open in
-    /// another program" with Try again / Skip / Cancel.
+    /// Explorer's locked-item question. Its caption is "File In Use" (or "Folder In Use"), the
+    /// instruction names the program when the system can say which one it is, and the three commands
+    /// are Try Again / Skip / Cancel, with "Do this for all current items" while other items remain.
     fn paint_locked_card(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
         let Some(locked) = self.active_locked.clone() else {
             return;
@@ -2394,8 +2395,8 @@ impl App {
         s.fill(full, rgba(0, 0, 0, if th.dark { 0.62 } else { 0.30 }));
         self.hit(full, Hit::None);
 
-        let cw = 440.0f32.min((w - 40.0).max(240.0));
-        let ch = 208.0;
+        let cw = 452.0f32.min((w - 40.0).max(240.0));
+        let ch = 236.0;
         let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
         let bg = if th.dark && th.content.r < 0.05 {
             rgba(18, 18, 18, 1.0)
@@ -2411,49 +2412,83 @@ impl App {
 
         s.glyph(
             Rect::xywh(card.l + 20.0, card.t + 18.0, 24.0, 24.0),
-            '\u{E783}',
+            '\u{E72E}',
             Font::Icon16,
             rgba(245, 190, 65, 1.0),
         );
         s.text(
             Rect::new(card.l + 52.0, card.t + 16.0, card.r - 20.0, card.t + 44.0),
-            "File In Use",
+            if locked.is_dir {
+                "Folder In Use"
+            } else {
+                "File In Use"
+            },
             Font::UiSemibold,
             th.text,
             Align::Left,
         );
+        let holder = if locked.holder.trim().is_empty() {
+            "another program"
+        } else {
+            locked.holder.as_str()
+        };
+        let what = if locked.is_dir {
+            "the folder or a file in it is"
+        } else {
+            "the file is"
+        };
         s.text_wrap(
-            Rect::new(card.l + 22.0, card.t + 48.0, card.r - 22.0, card.t + 92.0),
-            "The action can\'t be completed because the file is open in another program. Close the file and then try again.",
+            Rect::new(card.l + 22.0, card.t + 48.0, card.r - 22.0, card.t + 86.0),
+            format!("The action can't be completed because {what} open in {holder}."),
             Font::Small,
             th.text,
         );
         s.text(
-            Rect::new(card.l + 22.0, card.t + 94.0, card.r - 22.0, card.t + 110.0),
+            Rect::new(card.l + 22.0, card.t + 88.0, card.r - 22.0, card.t + 104.0),
+            "Close the file and try again.",
+            Font::Small,
+            th.text_dim,
+            Align::Left,
+        );
+        let detail = format!(
+            "{}  \u{00B7}  {}  \u{00B7}  {}",
             locked.file_name,
+            crate::everything_ipc::format_size(locked.size),
+            fmt_mtime(locked.mtime),
+        );
+        s.text(
+            Rect::new(card.l + 22.0, card.t + 108.0, card.r - 22.0, card.t + 124.0),
+            detail,
             Font::Small,
             th.text_dim,
             Align::Left,
         );
 
-        let plural = locked.remaining > 0;
+        let cb_r = Rect::xywh(card.l + 20.0, card.t + 128.0, cw - 40.0, 22.0);
+        let box_r = Rect::xywh(cb_r.l, cb_r.t + 4.0, 15.0, 15.0);
+        if self.locked_apply_all {
+            s.round(box_r, 3.0, th.accent);
+            s.glyph(box_r, '\u{E73E}', Font::Icon10, rgba(255, 255, 255, 1.0));
+        } else {
+            s.stroke(box_r, 3.0, 1.0, th.text_dim);
+        }
+        s.text(
+            Rect::new(box_r.r + 8.0, cb_r.t, cb_r.r, cb_r.b),
+            "Do this for all current items",
+            Font::Small,
+            th.text_dim,
+            Align::Left,
+        );
+        self.hit(cb_r, Hit::LockedApplyAll);
+
         let rows: [(Hit, &str, bool); 3] = [
-            (Hit::LockedRetry, "Try again", true),
-            (
-                Hit::LockedSkip,
-                if plural {
-                    "Skip these files"
-                } else {
-                    "Skip this file"
-                },
-                false,
-            ),
+            (Hit::LockedRetry, "Try Again", true),
+            (Hit::LockedSkip, "Skip", false),
             (Hit::LockedCancel, "Cancel", false),
         ];
-        let row_w = cw - 40.0;
-        let first_row = card.t + 116.0;
+        let first_row = card.t + 156.0;
         for (idx, (hit, lbl, primary)) in rows.into_iter().enumerate() {
-            let br = Rect::xywh(card.l + 20.0, first_row + idx as f32 * 30.0, row_w, 26.0);
+            let br = Rect::xywh(card.l + 20.0, first_row + idx as f32 * 26.0, cw - 40.0, 24.0);
             let fill = if primary {
                 if self.hover == hit {
                     th.accent
@@ -2496,7 +2531,7 @@ impl App {
         self.hit(full, Hit::None);
 
         let cw = 430.0f32.min((w - 40.0).max(240.0));
-        let ch = 176.0;
+        let ch = 152.0;
         let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
         let bg = if th.dark && th.content.r < 0.05 {
             rgba(18, 18, 18, 1.0)
@@ -2511,17 +2546,13 @@ impl App {
 
         s.glyph(
             Rect::xywh(card.l + 20.0, card.t + 18.0, 24.0, 24.0),
-            '\u{E7BA}',
+            '\u{E70F}',
             Font::Icon16,
             th.accent,
         );
         s.text(
             Rect::new(card.l + 52.0, card.t + 16.0, card.r - 20.0, card.t + 44.0),
-            if ask.is_dir {
-                "Rename Folder"
-            } else {
-                "Rename File"
-            },
+            "Rename Item",
             Font::UiSemibold,
             th.text,
             Align::Left,
@@ -2535,14 +2566,6 @@ impl App {
             Font::Small,
             th.text,
         );
-        s.text(
-            Rect::new(card.l + 22.0, card.t + 112.0, card.r - 22.0, card.t + 128.0),
-            "The item that is replaced is not recoverable.",
-            Font::Small,
-            th.text_dim,
-            Align::Left,
-        );
-
         let no_r = Rect::xywh(card.r - 110.0, card.b - 48.0, 88.0, 32.0);
         let yes_r = Rect::xywh(no_r.l - 98.0, card.b - 48.0, 88.0, 32.0);
         s.round(
@@ -2671,7 +2694,8 @@ impl App {
             self.hit(r, hit);
         }
 
-        // "Keep both" only exists here, exactly where Explorer puts it.
+        // "Keep both" only exists here, exactly where Explorer puts it - and only when the
+        // operation can really rename the incoming item.
         let both_r = Rect::xywh(card.l + 18.0, card.b - 104.0, col_w * 2.0 + 8.0, 22.0);
         let both_on = pick == C::KeepBoth;
         s.glyph(
@@ -2682,12 +2706,14 @@ impl App {
         );
         s.text(
             Rect::new(both_r.l + 20.0, both_r.t, both_r.r, both_r.b),
-            "Keep both files (rename the incoming one)",
+            "Keep both files",
             Font::Small,
             th.text,
             Align::Left,
         );
-        self.hit(both_r, Hit::ConflictPick(C::KeepBoth));
+        if !conf.no_keep_both {
+            self.hit(both_r, Hit::ConflictPick(C::KeepBoth));
+        }
 
         let cb_r = Rect::xywh(card.l + 18.0, card.b - 78.0, card_w - 36.0, 22.0);
         let same_on = crate::ops::get(conf.id)

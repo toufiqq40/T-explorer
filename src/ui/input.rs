@@ -1058,7 +1058,15 @@ impl App {
                 self.jobs.clear();
                 self.active_conflict = None;
                 self.active_locked = None;
+                self.conflict_queue.clear();
+                self.locked_queue.clear();
+                self.conflict_compare = false;
+                self.locked_apply_all = false;
                 self.jobs_minimized = false;
+            }
+            Hit::LockedApplyAll => {
+                self.locked_apply_all = !self.locked_apply_all;
+                self.invalidate();
             }
             Hit::LockedRetry => self.answer_locked(crate::ops::LockAction::Retry),
             Hit::LockedSkip => self.answer_locked(crate::ops::LockAction::Skip),
@@ -3811,15 +3819,16 @@ impl App {
             .unwrap_or(false);
         // Two folders with the same name merge instead of colliding, exactly like Explorer's
         // paste; every other pairing is a real collision that needs an answer.
-        let clash =
-            self.tab().entries.iter().any(|x| {
-                x.path != path && x.name.eq_ignore_ascii_case(&new) && !(is_dir && x.is_dir)
-            });
+        // Two folders of the same name merge instead of colliding, and a file and a folder can
+        // never trade places - Explorer refuses that one outright rather than offering to replace,
+        // so only a same-kind sibling turns into the "Do you want to replace it?" prompt.
+        let clash = self.tab().entries.iter().any(|x| {
+            x.path != path && x.name.eq_ignore_ascii_case(&new) && x.is_dir == is_dir && !is_dir
+        });
         if clash && !self.rename_replace {
             self.rename_ask = Some(super::RenameAsk {
                 path,
                 new_name: new,
-                is_dir,
                 edit_at,
             });
             self.invalidate();
@@ -3864,7 +3873,12 @@ impl App {
             self.dispatch_rename(ask.path, ask.new_name, usize::MAX);
             return;
         }
-        if ask.edit_at != usize::MAX {
+        if ask.edit_at != usize::MAX
+            && self
+                .tab()
+                .entry_at(ask.edit_at)
+                .is_some_and(|e| e.path == ask.path)
+        {
             self.focus = Focus::Items;
             self.rename = Some((ask.edit_at, TextField::new(&ask.new_name)));
         }
@@ -3904,9 +3918,12 @@ impl App {
         let Some(locked) = self.active_locked.take() else {
             return;
         };
+        let all = self.locked_apply_all;
+        self.locked_apply_all = false;
         if let Some(ctrl) = crate::ops::get(locked.id) {
-            ctrl.resolve_locked(action);
+            ctrl.resolve_locked(action, all);
         }
+        self.promote_question();
         self.invalidate();
     }
 
@@ -3922,7 +3939,11 @@ impl App {
         }
         if self.active_locked.as_ref().is_some_and(|l| l.id == id) {
             self.active_locked = None;
+            self.locked_apply_all = false;
         }
+        self.locked_queue.retain(|l| l.id != id);
+        self.conflict_queue.retain(|c| c.id != id);
+        self.promote_question();
     }
 
     fn click_conflict_continue(&mut self) {
@@ -3945,6 +3966,8 @@ impl App {
         if let Some(ctrl) = crate::ops::get(id) {
             ctrl.resolve_conflict(choice, apply_all);
         }
+        // The next question this or another job asked goes up now.
+        self.promote_question();
         self.invalidate();
     }
 

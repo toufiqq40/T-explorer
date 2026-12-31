@@ -310,19 +310,30 @@ struct CopyBatchCtx<'a> {
     notifier: &'a Notifier,
 }
 
-/// Explorer's "file is open" question for one file, answered by the UI on the same job handle the
-/// conflict card uses.
-fn ask_locked(batch: &CopyBatchCtx<'_>, src: &Path, remaining: usize) -> LockAction {
-    let file_name = src
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    batch.notifier.send(Msg::JobLocked(JobLocked {
-        id: batch.ctrl.id,
-        file_name,
-        remaining,
-    }));
-    batch.ctrl.wait_locked()
+/// Explorer's "file is open" question for one item, answered on the same job handle the conflict
+/// card uses. It shares the conflict gate: the UI keeps exactly one question on screen, so a
+/// Replace-or-Skip card and a File-In-Use card must never be up at the same time.
+fn ask_locked(batch: &CopyBatchCtx<'_>, src: &Path) -> LockAction {
+    batch.ctrl.with_conflict_gate(|| {
+        if let Some(a) = batch.ctrl.remembered_lock() {
+            return a;
+        }
+        let meta = std::fs::symlink_metadata(src).ok();
+        let file_name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        batch.notifier.send(Msg::JobLocked(JobLocked {
+            id: batch.ctrl.id,
+            file_name,
+            is_dir,
+            size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            mtime: filetime_of(src),
+            holder: crate::platform::file_in_use_by(src).unwrap_or_default(),
+        }));
+        batch.ctrl.wait_locked()
+    })
 }
 
 fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
@@ -372,21 +383,18 @@ fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
                 if !matches!(code, 32 | 33) || batch.ctrl.is_cancelled() {
                     break 'copy false;
                 }
-                let remaining = batch.totals.total_files.saturating_sub(
-                    batch.totals.files_base + batch.done_files.load(Ordering::Relaxed),
-                );
-                match ask_locked(batch, src, remaining) {
+                match ask_locked(batch, src) {
                     LockAction::Retry => continue 'copy,
                     LockAction::Cancel => {
                         batch.ctrl.cancel();
                         break 'copy false;
                     }
                     LockAction::Skip => {
-                        // Explorer moves on: the file is not copied, but it is not a failure and it
-                        // still uses its share of the progress bar.
+                        // Explorer moves on: the file is not copied and is not a failure. Only the
+                        // bytes are added here; the shared bookkeeping below counts the file itself,
+                        // so counting it here too would push the bar past its total.
                         let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
                         batch.done_bytes.fetch_add(size, Ordering::Relaxed);
-                        batch.done_files.fetch_add(1, Ordering::Relaxed);
                         break 'copy true;
                     }
                 }
@@ -416,7 +424,7 @@ fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
 }
 
 /// FILETIME (100 ns ticks since 1601-01-01) of a path's modification time, 0 when unknown.
-fn filetime_of(path: &Path) -> u64 {
+pub(crate) fn filetime_of(path: &Path) -> u64 {
     use std::time::UNIX_EPOCH;
     /// Unix epoch to Windows FILETIME epoch, in 100 ns ticks.
     const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
@@ -517,6 +525,7 @@ pub(crate) fn ask_conflict(
             dst_folder,
             src_label,
             remaining,
+            no_keep_both: false,
         }));
         ctrl.wait_conflict()
     })

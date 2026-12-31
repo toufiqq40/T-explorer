@@ -34,13 +34,22 @@ pub enum LockAction {
 pub struct JobLocked {
     pub id: u64,
     pub file_name: String,
-    /// Conflicts still queued behind this one, so the card can pluralise like Explorer's.
-    pub remaining: usize,
+    /// Explorer titles the dialog "Folder In Use" when the item being moved is a folder.
+    pub is_dir: bool,
+    /// Explorer's dialog also carries a card with the item's size and modified date.
+    pub size: u64,
+    pub mtime: u64,
+    /// Program holding the file open, when the system can say. Explorer names it too.
+    pub holder: String,
 }
 
 #[derive(Default)]
 struct LockSlot {
     response: Option<LockAction>,
+    apply_all: bool,
+    /// Set with Explorer's "Do this for all current items" tick, so a folder full of locked files
+    /// is answered once instead of file by file.
+    remembered: Option<LockAction>,
 }
 
 #[derive(Default)]
@@ -156,11 +165,22 @@ impl JobControl {
         Some(choice)
     }
 
+    pub fn remembered_lock(&self) -> Option<LockAction> {
+        self.lock
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remembered
+    }
+
     /// Blocks the worker until the UI answers the "file is open" question. Cancelling the job
     /// counts as Cancel, so a worker can never wait forever on a dismissed card.
     pub fn wait_locked(&self) -> LockAction {
         let (m, cv) = &self.lock;
         let mut slot = m.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = slot.remembered {
+            return r;
+        }
         while slot.response.is_none() {
             if self.is_cancelled() {
                 return LockAction::Cancel;
@@ -170,15 +190,20 @@ impl JobControl {
                 .unwrap_or_else(|e| e.into_inner());
             slot = s;
         }
-        slot.response.take().unwrap_or(LockAction::Cancel)
+        let action = slot.response.take().unwrap_or(LockAction::Cancel);
+        if slot.apply_all {
+            slot.remembered = Some(action);
+        }
+        action
     }
 
-    /// Called by the UI thread when the user picks Try again / Skip / Cancel.
-    pub fn resolve_locked(&self, action: LockAction) {
+    /// Called by the UI thread when the user picks Try Again / Skip / Cancel.
+    pub fn resolve_locked(&self, action: LockAction, apply_all: bool) {
         let (m, cv) = &self.lock;
         {
             let mut slot = m.lock().unwrap_or_else(|e| e.into_inner());
             slot.response = Some(action);
+            slot.apply_all = apply_all;
         }
         cv.notify_all();
     }
@@ -277,4 +302,7 @@ pub struct JobConflict {
     pub src_label: String,
     /// Conflicts still queued behind this one (Explorer pluralises its buttons with it).
     pub remaining: usize,
+    /// Set when keeping both is not something the operation can do - handing an archive to tar.exe
+    /// has no per-file rename - so the card leaves the command out instead of lying about it.
+    pub no_keep_both: bool,
 }
