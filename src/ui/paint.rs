@@ -178,6 +178,10 @@ impl App {
         if !self.jobs.is_empty() || self.active_conflict.is_some() {
             self.paint_jobs_popup(s, m, w, h);
         }
+        if self.rename_ask.is_some() {
+            self.paint_rename_ask(s, m, w, h);
+            return;
+        }
         if self.confirm_del.is_some() {
             self.paint_del_warning(s, m, w, h);
             return;
@@ -2373,6 +2377,92 @@ impl App {
         s.stroke(no_r, 5.0, 1.0, th.divider);
         s.text(no_r, "No", Font::Ui, th.text, Align::Center);
         self.hit(no_r, Hit::DelWarnNo);
+    }
+
+    /// Explorer's rename collision prompt: "An item named ... already exists in this location. Do
+    /// you want to replace it?" with Yes / No.
+    fn paint_rename_ask(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
+        let Some(ask) = self.rename_ask.clone() else {
+            return;
+        };
+        let th = self.theme.clone();
+        let full = Rect::new(0.0, 0.0, w, h);
+        s.fill(full, rgba(0, 0, 0, if th.dark { 0.62 } else { 0.30 }));
+        self.hit(full, Hit::None);
+
+        let cw = 430.0f32.min((w - 40.0).max(240.0));
+        let ch = 176.0;
+        let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
+        let bg = if th.dark && th.content.r < 0.05 {
+            rgba(18, 18, 18, 1.0)
+        } else if th.dark {
+            rgba(40, 40, 40, 1.0)
+        } else {
+            rgba(250, 250, 250, 1.0)
+        };
+        s.round(card.offset(0.0, 6.0), 10.0, rgba(0, 0, 0, 0.45));
+        s.round(card, 10.0, bg);
+        s.stroke(card, 10.0, 1.0, th.divider.with_alpha(2.0));
+
+        s.glyph(
+            Rect::xywh(card.l + 20.0, card.t + 18.0, 24.0, 24.0),
+            '\u{E7BA}',
+            Font::Icon16,
+            th.accent,
+        );
+        s.text(
+            Rect::new(card.l + 52.0, card.t + 16.0, card.r - 20.0, card.t + 44.0),
+            if ask.is_dir { "Rename Folder" } else { "Rename File" },
+            Font::UiSemibold,
+            th.text,
+            Align::Left,
+        );
+        s.text_wrap(
+            Rect::new(card.l + 22.0, card.t + 52.0, card.r - 22.0, card.t + 108.0),
+            format!(
+                "An item named \"{}\" already exists in this location. Do you want to replace it?",
+                ask.new_name
+            ),
+            Font::Small,
+            th.text,
+        );
+        s.text(
+            Rect::new(card.l + 22.0, card.t + 112.0, card.r - 22.0, card.t + 128.0),
+            "The item that is replaced is not recoverable.",
+            Font::Small,
+            th.text_dim,
+            Align::Left,
+        );
+
+        let no_r = Rect::xywh(card.r - 110.0, card.b - 48.0, 88.0, 32.0);
+        let yes_r = Rect::xywh(no_r.l - 98.0, card.b - 48.0, 88.0, 32.0);
+        s.round(
+            yes_r,
+            5.0,
+            if self.hover == Hit::RenameAskYes {
+                th.accent
+            } else {
+                th.accent.with_alpha(0.86)
+            },
+        );
+        s.text(
+            yes_r,
+            "Yes",
+            Font::Ui,
+            rgba(255, 255, 255, 1.0),
+            Align::Center,
+        );
+        self.hit(yes_r, Hit::RenameAskYes);
+
+        let no_bg = if self.hover == Hit::RenameAskNo {
+            th.item_hover
+        } else {
+            rgba(128, 128, 128, 0.14)
+        };
+        s.round(no_r, 5.0, no_bg);
+        s.stroke(no_r, 5.0, 1.0, th.divider);
+        s.text(no_r, "No", Font::Ui, th.text, Align::Center);
+        self.hit(no_r, Hit::RenameAskNo);
     }
 
     // ---- Extension change confirmation dialog (Explorer-style warning) ------------------------

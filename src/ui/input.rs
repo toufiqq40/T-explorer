@@ -1014,23 +1014,11 @@ impl App {
             }
             Hit::ExtWarnYes => {
                 if let Some((path, new_name, _)) = self.confirm_ext.take() {
-                    self.tab_mut().pending_select = Some((new_name.clone(), false));
-                    if let Location::Zip { path: zip_path, .. } = self.tab().loc.clone() {
-                        if let Ok(rel) = path.strip_prefix(&zip_path) {
-                            let old_inner = rel.to_string_lossy().replace('\\', "/");
-                            self.effects.push(Effect::ZipRename {
-                                zip: zip_path,
-                                old_inner,
-                                new_name,
-                                is_dir: false,
-                            });
-                        }
-                    } else {
-                        self.effects
-                            .push(Effect::FileOp(Op::Rename(path, new_name)));
-                    }
+                    self.dispatch_rename(path, new_name, usize::MAX);
                 }
             }
+            Hit::RenameAskYes => self.answer_rename_ask(true),
+            Hit::RenameAskNo => self.answer_rename_ask(false),
             Hit::DelWarnYes => {
                 self.run_confirm_delete();
             }
@@ -1886,6 +1874,15 @@ impl App {
             }
             return;
         }
+        // Replace prompt: Enter = Yes, Escape = the item keeps its name and the editor stays open.
+        if self.rename_ask.is_some() {
+            match vk {
+                VK_RETURN => self.answer_rename_ask(true),
+                VK_ESCAPE => self.answer_rename_ask(false),
+                _ => return,
+            }
+            return;
+        }
         if let Some(conf) = self.active_conflict.clone() {
             match vk {
                 VK_RETURN => {
@@ -1908,21 +1905,7 @@ impl App {
             match vk {
                 VK_RETURN => {
                     if let Some((path, new_name, _)) = self.confirm_ext.take() {
-                        self.tab_mut().pending_select = Some((new_name.clone(), false));
-                        if let Location::Zip { path: zip_path, .. } = self.tab().loc.clone() {
-                            if let Ok(rel) = path.strip_prefix(&zip_path) {
-                                let old_inner = rel.to_string_lossy().replace('\\', "/");
-                                self.effects.push(Effect::ZipRename {
-                                    zip: zip_path,
-                                    old_inner,
-                                    new_name,
-                                    is_dir: false,
-                                });
-                            }
-                        } else {
-                            self.effects
-                                .push(Effect::FileOp(Op::Rename(path, new_name)));
-                        }
+                        self.dispatch_rename(path, new_name, usize::MAX);
                     }
                 }
                 VK_ESCAPE => self.confirm_ext = None,
@@ -3763,29 +3746,81 @@ impl App {
                 return;
             }
         }
+        self.dispatch_rename(e.path.clone(), new, pos);
+    }
+
+    /// Explorer asks "An item named ... already exists in this location. Do you want to replace
+    /// it?" before a rename would take over a sibling's name. The sibling list is already in
+    /// memory, so the clash costs no extra I/O.
+    /// `edit_at` is the row whose inline editor should reopen if the user says No (`usize::MAX`
+    /// when this rename did not come from an open editor).
+    pub fn dispatch_rename(&mut self, path: PathBuf, new: String, edit_at: usize) {
+        let is_dir = self
+            .tab()
+            .entries
+            .iter()
+            .find(|x| x.path == path)
+            .map(|x| x.is_dir)
+            .unwrap_or(false);
+        // Two folders with the same name merge instead of colliding, exactly like Explorer's
+        // paste; every other pairing is a real collision that needs an answer.
+        let clash = self.tab().entries.iter().any(|x| {
+            x.path != path && x.name.eq_ignore_ascii_case(&new) && !(is_dir && x.is_dir)
+        });
+        if clash && !self.rename_replace {
+            self.rename_ask = Some(super::RenameAsk {
+                path,
+                new_name: new,
+                is_dir,
+                edit_at,
+            });
+            self.invalidate();
+            return;
+        }
+        let replace = self.rename_replace;
+        self.rename_replace = false;
         self.tab_mut().pending_select = Some((new.clone(), false));
         if let Location::Zip { path: zip_path, .. } = self.tab().loc.clone() {
-            if let Ok(rel) = e.path.strip_prefix(&zip_path) {
+            if let Ok(rel) = path.strip_prefix(&zip_path) {
                 let old_inner = rel.to_string_lossy().replace('\\', "/");
                 self.effects.push(Effect::ZipRename {
                     zip: zip_path,
                     old_inner,
                     new_name: new,
-                    is_dir: e.is_dir,
+                    is_dir,
+                    replace,
                 });
             }
             return;
         }
         if let Location::Shell(parent) = self.tab().loc.clone() {
             self.effects.push(Effect::ShellRename {
-                item: e.path.to_string_lossy().into_owned(),
+                item: path.to_string_lossy().into_owned(),
                 parent,
                 new_name: new,
             });
             return;
         }
         self.effects
-            .push(Effect::FileOp(Op::Rename(e.path.clone(), new)));
+            .push(Effect::FileOp(Op::Rename(path, new, replace)));
+    }
+
+    /// Answers Explorer's replace prompt. Yes re-dispatches the rename with replace allowed; No
+    /// leaves the item's name alone and puts the inline editor back.
+    pub fn answer_rename_ask(&mut self, yes: bool) {
+        let Some(ask) = self.rename_ask.take() else {
+            return;
+        };
+        if yes {
+            self.rename_replace = true;
+            self.dispatch_rename(ask.path, ask.new_name, usize::MAX);
+            return;
+        }
+        if ask.edit_at != usize::MAX {
+            self.focus = Focus::Items;
+            self.rename = Some((ask.edit_at, TextField::new(&ask.new_name)));
+        }
+        self.invalidate();
     }
 
     /// Explorer never destroys data without asking: route every permanent delete through the

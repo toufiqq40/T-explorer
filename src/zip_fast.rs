@@ -1806,6 +1806,7 @@ pub fn zip_rename(
     old_inner: String,
     new_name: String,
     is_dir: bool,
+    replace: bool,
     notifier: Notifier,
 ) {
     if !is_safe_segment(&new_name) {
@@ -1819,6 +1820,44 @@ pub fn zip_rename(
             .unwrap_or_default();
         let new_clean = format!("{parent_prefix}{new_name}");
         let old_dir_prefix = format!("{old_clean}/");
+        // A rename must not silently take over a name another item in the archive already holds.
+        // Folders merge (no conflict); a file over a file is the one case the user confirms.
+        let victims: Vec<String> = match read_raw_cd(&zip_path) {
+            Ok(list) => list
+                .iter()
+                .filter(|e| {
+                    let n = e.name.trim_end_matches('/');
+                    !n.eq_ignore_ascii_case(&old_clean) && n.eq_ignore_ascii_case(&new_clean)
+                })
+                .map(|e| e.name.clone())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let victim_is_dir = victims.first().is_some_and(|n| n.ends_with('/'));
+        // Folder onto folder merges, file onto file needs the user's answer, and a file and a
+        // folder can never trade places.
+        let drop_victim = if victims.is_empty() {
+            false
+        } else if is_dir == victim_is_dir {
+            if !is_dir && !replace {
+                notifier.send(Msg::ZipError {
+                    zip: zip_path,
+                    error: format!(
+                        "An item named \"{new_name}\" already exists in this location. Rename failed."
+                    ),
+                });
+                return;
+            }
+            true
+        } else {
+            notifier.send(Msg::ZipError {
+                zip: zip_path,
+                error: format!(
+                    "There is already an item named \"{new_name}\" here, and it is the other kind."
+                ),
+            });
+            return;
+        };
         if let Err(e) = rewrite_zip(
             &zip_path,
             |e| {
@@ -1831,11 +1870,17 @@ pub fn zip_rename(
                         .is_some_and(|p| p.eq_ignore_ascii_case(&old_dir_prefix))
                     {
                         Some(format!("{new_clean}/{}", &cur[old_dir_prefix.len()..]))
+                    } else if drop_victim && cur.eq_ignore_ascii_case(&format!("{new_clean}/")) {
+                        // Merging into a folder that already exists: one marker is enough.
+                        None
                     } else {
                         Some(e.name.clone())
                     }
                 } else if cur.eq_ignore_ascii_case(&old_clean) {
                     Some(new_clean.clone())
+                } else if drop_victim && cur.eq_ignore_ascii_case(&new_clean) {
+                    // The user agreed to replace it: the old entry leaves the archive.
+                    None
                 } else {
                     Some(e.name.clone())
                 }
@@ -2241,6 +2286,116 @@ mod rewrite_safety_tests {
 
     /// The healthy path must keep working: an identity rewrite preserves every entry, and a
     /// rewrite that drops one entry (a delete) yields an archive without it.
+    /// Builds an archive holding `files` (name, bytes) and empty folder markers `dirs`.
+    fn zip_with(zip: &Path, files: &[(&str, &[u8])], dirs: &[&str]) {
+        let out = File::create(zip).unwrap();
+        let mut writer = BufWriter::new(out);
+        let mut offset = 0u64;
+        let mut entries = Vec::new();
+        for (name, bytes) in files {
+            let on_disk = zip
+                .parent()
+                .unwrap()
+                .join(format!("src-{}.bin", std::process::id()));
+            std::fs::write(&on_disk, bytes).unwrap();
+            write_file_entry(
+                &mut writer,
+                &mut offset,
+                &mut entries,
+                (*name).to_string(),
+                &on_disk,
+            )
+            .unwrap();
+            let _ = std::fs::remove_file(&on_disk);
+        }
+        for d in dirs {
+            write_empty_entry(&mut writer, &mut offset, &mut entries, (*d).to_string(), true)
+                .unwrap();
+        }
+        finalize_cd_and_eocd(&mut writer, &entries, offset).unwrap();
+        writer.flush().unwrap();
+    }
+
+    fn names_of(zip: &Path) -> Vec<String> {
+        let mut v: Vec<String> = read_raw_cd(zip)
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Renaming onto a name another file already holds is refused until the user says replace,
+    /// and then the replaced entry is gone instead of leaving two items with one name.
+    #[test]
+    fn zip_rename_onto_a_file_needs_permission_then_replaces() {
+        let zip = tmp_zip("rename-clash");
+        zip_with(
+            &zip,
+            &[("a.txt", b"incoming"), ("b.txt", b"original")],
+            &[],
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        zip_rename(
+            zip.clone(),
+            "a.txt".into(),
+            "b.txt".into(),
+            false,
+            false,
+            Notifier::new(tx),
+        );
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Msg::ZipError { error, .. }) => assert!(
+                error.contains("already exists"),
+                "unexpected refusal: {error}"
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(names_of(&zip), vec!["a.txt".to_string(), "b.txt".to_string()]);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        zip_rename(
+            zip.clone(),
+            "a.txt".into(),
+            "b.txt".into(),
+            false,
+            true,
+            Notifier::new(tx),
+        );
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Msg::ZipChanged(_)) => {}
+            other => panic!("expected success, got {other:?}"),
+        }
+        assert_eq!(names_of(&zip), vec!["b.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(zip.parent().unwrap());
+    }
+
+    /// Two folders of the same name merge, so a folder rename must not be blocked by it.
+    #[test]
+    fn zip_folder_rename_onto_existing_folder_merges() {
+        let zip = tmp_zip("rename-merge");
+        zip_with(&zip, &[("keep/z.txt", b"z")], &["keep/", "new/"]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        zip_rename(
+            zip.clone(),
+            "new".into(),
+            "keep".into(),
+            true,
+            false,
+            Notifier::new(tx),
+        );
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Msg::ZipChanged(_)) => {}
+            other => panic!("expected a merge, got {other:?}"),
+        }
+        let names = names_of(&zip);
+        assert_eq!(names.iter().filter(|n| n.trim_end_matches('/') == "keep").count(), 1);
+        assert!(names.contains(&"keep/z.txt".to_string()));
+        let _ = std::fs::remove_dir_all(zip.parent().unwrap());
+    }
+
     #[test]
     fn identity_and_delete_rewrites_stay_valid() {
         let zip = tmp_zip("roundtrip");

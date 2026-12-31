@@ -218,6 +218,8 @@ pub enum Hit {
     ExtWarnNo,
     DelWarnYes,
     DelWarnNo,
+    RenameAskYes,
+    RenameAskNo,
     JobPause(u64),
     JobCancel(u64),
     JobsMinimize,
@@ -285,6 +287,8 @@ impl Hit {
                 | Hit::ExtWarnNo
                 | Hit::DelWarnYes
                 | Hit::DelWarnNo
+                | Hit::RenameAskYes
+                | Hit::RenameAskNo
                 | Hit::JobPause(_)
                 | Hit::JobCancel(_)
                 | Hit::JobsMinimize
@@ -384,6 +388,8 @@ pub enum Effect {
         old_inner: String,
         new_name: String,
         is_dir: bool,
+        /// Only set after the user confirmed Explorer's replace prompt.
+        replace: bool,
     },
     ZipNewItem {
         zip: PathBuf,
@@ -494,7 +500,18 @@ pub enum Drag {
     },
 }
 
-/// A destructive action waiting for the user's answer, worded like Explorer's prompts.
+/// A rename that collides with a sibling name, waiting on Explorer's replace prompt.
+#[derive(Clone, Debug)]
+pub struct RenameAsk {
+    pub path: PathBuf,
+    pub new_name: String,
+    pub is_dir: bool,
+    /// Row whose inline editor to reopen when the user says No, or `usize::MAX` if that rename did
+    /// not come from an open editor.
+    pub edit_at: usize,
+}
+
+/// A permanent delete waiting for the user's answer, worded like Explorer's prompts.
 #[derive(Clone, Debug)]
 pub enum ConfirmDel {
     /// Empty the whole Recycle Bin.
@@ -556,6 +573,10 @@ pub struct App {
     /// Explorer always asks before data is destroyed for good, so permanent deletes wait here
     /// until the user answers.
     pub confirm_del: Option<ConfirmDel>,
+    /// Rename onto an existing sibling name, awaiting the replace answer.
+    pub rename_ask: Option<RenameAsk>,
+    /// Set only after the user confirmed the replace, so the dispatch does not prompt twice.
+    pub rename_replace: bool,
     /// Active background Copy / Move / Extract / Compress popups.
     pub jobs: Vec<crate::ops::JobProgress>,
     pub jobs_minimized: bool,
@@ -627,6 +648,8 @@ impl App {
             ctx_menu: None,
             confirm_ext: None,
             confirm_del: None,
+            rename_ask: None,
+            rename_replace: false,
             jobs: Vec::new(),
             jobs_minimized: false,
             active_conflict: None,
@@ -811,6 +834,7 @@ impl App {
             self.ctx_menu = None;
             self.confirm_ext = None;
             self.confirm_del = None;
+            self.rename_ask = None;
         }
         self.release_thumbnails();
         self.sync_title();
@@ -827,6 +851,7 @@ impl App {
             self.ctx_menu = None;
             self.confirm_ext = None;
             self.confirm_del = None;
+            self.rename_ask = None;
             self.active = i;
             self.sync_title();
             self.request_thumbnails();
