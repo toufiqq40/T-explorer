@@ -1907,7 +1907,10 @@ mod tests {
             Path::new(r"C:\Dir\a"),
             Path::new(r"C:\Dir\ab")
         ));
-        assert!(!same_win_path(Path::new(r"C:\a.txt"), Path::new(r"D:\a.txt")));
+        assert!(!same_win_path(
+            Path::new(r"C:\a.txt"),
+            Path::new(r"D:\a.txt")
+        ));
     }
 
     #[test]
