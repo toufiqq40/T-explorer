@@ -86,7 +86,10 @@ impl JobControl {
             return Some(r);
         }
         slot.pending = true;
-        slot.response = None;
+        // Deliberately not clearing a stale `response` here: the UI can answer between the
+        // `JobConflict` message and this call, and wiping that answer would leave the worker
+        // blocked on a click the user already made (every successful read consumes the response
+        // with `take()`, so nothing is ever reused for a different file).
         while slot.response.is_none() {
             if self.is_cancelled() {
                 slot.pending = false;

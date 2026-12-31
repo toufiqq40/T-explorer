@@ -69,6 +69,12 @@ pub enum Msg {
     Changed { tab: u64, gen: u64 },
     /// A file operation finished; refresh tabs showing these folders.
     OpDone { folders: Vec<std::path::PathBuf> },
+    /// A file operation was refused, so nothing on disk changed (e.g. a rename whose target name
+    /// is already taken). Shown as the error banner of the tabs displaying `folders`.
+    OpError {
+        folders: Vec<std::path::PathBuf>,
+        error: String,
+    },
     /// Live progress update for a background Copy/Move/Extract/Compress operation.
     JobProgress(crate::ops::JobProgress),
     /// A file conflict requiring user choice (Replace / Skip / Keep both).

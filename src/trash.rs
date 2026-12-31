@@ -263,7 +263,9 @@ fn item_size(path: &Path, is_dir: bool) -> u64 {
 /// path, then a `name (restored)` sibling of it. Only if both fail does the item stay behind in
 /// the bin, which means the whole destination volume is unwritable anyway.
 fn undo_trash_move(stored: &Path, original: &Path) {
-    if std::fs::rename(stored, original).is_ok() {
+    // `std::fs::rename` maps to MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows, so it
+    // silently deletes an existing file at the destination. Only an empty slot may be used.
+    if std::fs::symlink_metadata(original).is_err() && std::fs::rename(stored, original).is_ok() {
         return;
     }
     let Some(parent) = original.parent() else {
@@ -286,7 +288,7 @@ fn undo_trash_move(stored: &Path, original: &Path) {
         } else {
             parent.join(format!("{stem} (restored {n}){ext}"))
         };
-        if !cand.exists() && std::fs::rename(stored, &cand).is_ok() {
+        if std::fs::symlink_metadata(&cand).is_err() && std::fs::rename(stored, &cand).is_ok() {
             return;
         }
     }

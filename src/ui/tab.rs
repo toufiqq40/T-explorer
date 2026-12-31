@@ -1408,6 +1408,20 @@ impl App {
                         }
                     }
                 }
+                Msg::OpError { folders, error } => {
+                    // Nothing changed on disk, so only the folders involved get an explanation.
+                    let keys: Vec<String> = folders
+                        .iter()
+                        .map(|f| crate::platform::folder_key(f))
+                        .collect();
+                    for t in &mut self.tabs {
+                        if matches!(&t.loc, Location::Folder(p)
+                            if keys.contains(&crate::platform::folder_key(p)))
+                        {
+                            t.error = Some(error.clone());
+                        }
+                    }
+                }
                 Msg::OpDone { folders } => {
                     invalidate_folder_sizes(&folders);
                     let keys: Vec<String> = folders

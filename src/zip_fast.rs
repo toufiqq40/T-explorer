@@ -1465,6 +1465,7 @@ where
 {
     let orig_entries = read_raw_cd(zip_path)?;
     let mut src = File::open(zip_path).map_err(|e| e.to_string())?;
+    let file_len = src.metadata().map_err(|e| e.to_string())?.len();
     let tmp_path = zip_path.with_extension("zip.tmp_edit");
     let out_file = File::create(&tmp_path).map_err(|e| e.to_string())?;
     let mut writer = BufWriter::with_capacity(BUF_SIZE, out_file);
@@ -1512,6 +1513,21 @@ where
                 .map_err(|e| e.to_string())?;
             offset += written_hdr as u64;
 
+            // A payload that runs past the end of the file cannot be copied no matter how the
+            // reads behave; catch it before writing anything for the entry.
+            let Some(data_end) = data_start.checked_add(updated.compressed) else {
+                return Err(format!(
+                    "ZIP entry {:?} declares an impossible payload size; the archive is damaged.",
+                    updated.name
+                ));
+            };
+            if data_end > file_len {
+                return Err(format!(
+                    "ZIP entry {:?} is truncated: its {} stored bytes run past the end of the \
+                     file.",
+                    updated.name, updated.compressed
+                ));
+            }
             src.seek(SeekFrom::Start(data_start))
                 .map_err(|e| e.to_string())?;
             let mut remaining = updated.compressed;
@@ -2108,7 +2124,7 @@ mod rewrite_safety_tests {
     fn truncated_payload_does_not_overwrite_the_archive() {
         let zip = tmp_zip("truncated");
         let mut f: Vec<u8> = Vec::new();
-        // Local header declaring 40 stored bytes, followed by only 10 real ones.
+        // Local header declaring 200 stored bytes while the file ends after 10 real ones.
         f.extend_from_slice(&SIG_LFH.to_le_bytes());
         f.extend_from_slice(&20u16.to_le_bytes());
         f.extend_from_slice(&0u16.to_le_bytes());
@@ -2116,8 +2132,8 @@ mod rewrite_safety_tests {
         f.extend_from_slice(&0u16.to_le_bytes());
         f.extend_from_slice(&0u16.to_le_bytes());
         f.extend_from_slice(&0xC0DEu32.to_le_bytes());
-        f.extend_from_slice(&40u32.to_le_bytes());
-        f.extend_from_slice(&40u32.to_le_bytes());
+        f.extend_from_slice(&200u32.to_le_bytes());
+        f.extend_from_slice(&200u32.to_le_bytes());
         f.extend_from_slice(&5u16.to_le_bytes());
         f.extend_from_slice(&0u16.to_le_bytes());
         f.extend_from_slice(b"a.txt");
@@ -2132,8 +2148,8 @@ mod rewrite_safety_tests {
         f.extend_from_slice(&0u16.to_le_bytes());
         f.extend_from_slice(&0u16.to_le_bytes());
         f.extend_from_slice(&0xC0DEu32.to_le_bytes());
-        f.extend_from_slice(&40u32.to_le_bytes());
-        f.extend_from_slice(&40u32.to_le_bytes());
+        f.extend_from_slice(&200u32.to_le_bytes());
+        f.extend_from_slice(&200u32.to_le_bytes());
         f.extend_from_slice(&5u16.to_le_bytes());
         f.extend_from_slice(&0u16.to_le_bytes());
         f.extend_from_slice(&0u16.to_le_bytes());
