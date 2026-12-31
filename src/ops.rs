@@ -86,7 +86,10 @@ impl JobControl {
             return Some(r);
         }
         slot.pending = true;
-        slot.response = None;
+        // Deliberately not clearing a stale `response` here: the UI can answer between the
+        // `JobConflict` message and this call, and wiping that answer would leave the worker
+        // blocked on a click the user already made (every successful read consumes the response
+        // with `take()`, so nothing is ever reused for a different file).
         while slot.response.is_none() {
             if self.is_cancelled() {
                 slot.pending = false;
@@ -188,4 +191,12 @@ pub struct JobConflict {
     pub file_name: String,
     pub src_size: u64,
     pub dst_size: u64,
+    /// FILETIMEs of both versions, so the card can show what Explorer shows: date and size of each
+    /// side instead of two anonymous numbers.
+    pub src_mtime: u64,
+    pub dst_mtime: u64,
+    /// Destination folder name, used in the "The destination already has a file named ..." line.
+    pub dst_folder: String,
+    /// Conflicts still queued behind this one (Explorer pluralises its buttons with it).
+    pub remaining: usize,
 }

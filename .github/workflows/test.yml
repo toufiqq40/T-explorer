@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  # Lets the "Publish failing test output" step attach the log to the Checks tab.
+  checks: write
 
 jobs:
   test:
@@ -53,4 +55,31 @@ jobs:
 
       - name: Test
         if: always()
-        run: cargo test --all-targets
+        shell: bash
+        run: cargo test --all-targets 2>&1 | tee test-output.txt
+
+      # Artifacts and raw job logs are served from blob storage; this puts the failing output
+      # where the Checks tab (and the API) can show it.
+      - name: Publish failing test output
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os
+          tail = open("test-output.txt", "rb").read()[-55000:].decode("utf8", "replace")
+          payload = {
+              "name": "Test output",
+              "head_sha": os.environ["GITHUB_SHA"],
+              "status": "completed",
+              "conclusion": "failure",
+              "output": {
+                  "title": "cargo test --all-targets (tail)",
+                  "summary": "```\n" + tail + "\n```",
+              },
+          }
+          with open("payload.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f)
+          PY
+          gh api "repos/$GITHUB_REPOSITORY/check-runs" -X POST --input payload.json

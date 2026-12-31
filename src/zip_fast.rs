@@ -778,13 +778,15 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
         if extracted_exact.is_none() && !aborted && !ctrl.is_cancelled() {
             let started = Instant::now();
             let est_total = if is_zip {
+                // Sizes come from the archive, so add them saturating: a hostile central
+                // directory must not wrap the total into a nonsense progress denominator.
                 read_central_dir(&zip_path)
                     .map(|items| {
-                        items
-                            .iter()
-                            .filter(|i| !i.is_dir)
-                            .map(|i| i.uncompressed)
-                            .sum()
+                        let mut total = 0u64;
+                        for i in items.iter().filter(|i| !i.is_dir) {
+                            total = total.saturating_add(i.uncompressed);
+                        }
+                        total
                     })
                     .unwrap_or(0)
             } else {
@@ -1463,6 +1465,7 @@ where
 {
     let orig_entries = read_raw_cd(zip_path)?;
     let mut src = File::open(zip_path).map_err(|e| e.to_string())?;
+    let file_len = src.metadata().map_err(|e| e.to_string())?.len();
     let tmp_path = zip_path.with_extension("zip.tmp_edit");
     let out_file = File::create(&tmp_path).map_err(|e| e.to_string())?;
     let mut writer = BufWriter::with_capacity(BUF_SIZE, out_file);
@@ -1480,8 +1483,14 @@ where
                 .map_err(|e| e.to_string())?;
             let mut lfh = [0u8; 30];
             src.read_exact(&mut lfh).map_err(|e| e.to_string())?;
+            // A central-directory entry whose local header is missing cannot be copied faithfully.
+            // Skipping it would silently delete the file from the rewritten archive, so abort the
+            // whole rewrite instead and leave the original untouched.
             if read_u32_le(&lfh, 0) != Some(SIG_LFH) {
-                continue;
+                return Err(format!(
+                    "ZIP entry {:?} has no valid local header; the archive is damaged.",
+                    orig.name
+                ));
             }
             let name_len = read_u16_le(&lfh, 26).unwrap_or(0) as u64;
             let extra_len = read_u16_le(&lfh, 28).unwrap_or(0) as u64;
@@ -1491,7 +1500,10 @@ where
                 .and_then(|v| v.checked_add(name_len))
                 .and_then(|v| v.checked_add(extra_len))
             else {
-                continue;
+                return Err(format!(
+                    "ZIP entry {:?} has an out-of-range local header; the archive is damaged.",
+                    orig.name
+                ));
             };
 
             let mut updated = orig;
@@ -1501,11 +1513,26 @@ where
                 .map_err(|e| e.to_string())?;
             offset += written_hdr as u64;
 
+            // A payload that runs past the end of the file cannot be copied no matter how the
+            // reads behave; catch it before writing anything for the entry.
+            let Some(data_end) = data_start.checked_add(updated.compressed) else {
+                return Err(format!(
+                    "ZIP entry {:?} declares an impossible payload size; the archive is damaged.",
+                    updated.name
+                ));
+            };
+            if data_end > file_len {
+                return Err(format!(
+                    "ZIP entry {:?} is truncated: its {} stored bytes run past the end of the \
+                     file.",
+                    updated.name, updated.compressed
+                ));
+            }
             src.seek(SeekFrom::Start(data_start))
                 .map_err(|e| e.to_string())?;
             let mut remaining = updated.compressed;
             while remaining > 0 {
-                let want = (remaining as usize).min(buf.len());
+                let want = (remaining.min(buf.len() as u64) as usize).max(1);
                 let n = src.read(&mut buf[..want]).map_err(|e| e.to_string())?;
                 if n == 0 {
                     break;
@@ -1513,6 +1540,15 @@ where
                 writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
                 remaining -= n as u64;
                 offset += n as u64;
+            }
+            // The archive ends before the payload the central directory promises. Writing the
+            // short copy anyway would emit a truncated entry, sync it, and then rename it over
+            // the user's real archive — so fail and keep the original file intact.
+            if remaining != 0 {
+                return Err(format!(
+                    "ZIP entry {:?} is truncated: {} of {} stored bytes are missing.",
+                    updated.name, remaining, updated.compressed
+                ));
             }
             out_entries.push(updated);
         }
@@ -1722,7 +1758,7 @@ pub fn zip_delete(zip_path: PathBuf, targets: Vec<String>, notifier: Notifier) {
             paused: false,
             indeterminate: true,
         }));
-        let _ = rewrite_zip(
+        if let Err(e) = rewrite_zip(
             &zip_path,
             |e| {
                 let el = e.name.trim_end_matches('/').to_lowercase();
@@ -1736,7 +1772,19 @@ pub fn zip_delete(zip_path: PathBuf, targets: Vec<String>, notifier: Notifier) {
                 }
             },
             |_, _, _| Ok(()),
-        );
+        ) {
+            ops::unregister(id);
+            notifier.send(Msg::ZipError {
+                zip: zip_path.clone(),
+                error: e,
+            });
+            notifier.send(Msg::JobDone {
+                id,
+                folders: Vec::new(),
+                computed_sizes: Vec::new(),
+            });
+            return;
+        }
         let parent = zip_path
             .parent()
             .map(Path::to_path_buf)
@@ -1771,7 +1819,7 @@ pub fn zip_rename(
             .unwrap_or_default();
         let new_clean = format!("{parent_prefix}{new_name}");
         let old_dir_prefix = format!("{old_clean}/");
-        let _ = rewrite_zip(
+        if let Err(e) = rewrite_zip(
             &zip_path,
             |e| {
                 let cur = e.name.as_str();
@@ -1793,7 +1841,13 @@ pub fn zip_rename(
                 }
             },
             |_, _, _| Ok(()),
-        );
+        ) {
+            notifier.send(Msg::ZipError {
+                zip: zip_path,
+                error: e,
+            });
+            return;
+        }
         notifier.send(Msg::ZipChanged(zip_path));
     });
 }
@@ -1821,7 +1875,7 @@ pub fn zip_add_paths(zip_path: PathBuf, prefix: String, srcs: Vec<PathBuf>, noti
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "archive.zip".into());
         let mut done_bytes = 0u64;
-        let _ = rewrite_zip(
+        let rewrite = rewrite_zip(
             &zip_path,
             |e| {
                 let el = e.name.trim_end_matches('/').to_lowercase();
@@ -1865,6 +1919,22 @@ pub fn zip_add_paths(zip_path: PathBuf, prefix: String, srcs: Vec<PathBuf>, noti
             .into_iter()
             .collect();
         ops::unregister(id);
+        // A cancelled or failed rewrite left the archive untouched: report it instead of
+        // reloading unchanged contents as if the add had worked.
+        if let Err(e) = rewrite {
+            if !ctrl.is_cancelled() {
+                notifier.send(Msg::ZipError {
+                    zip: zip_path.clone(),
+                    error: e,
+                });
+            }
+            notifier.send(Msg::JobDone {
+                id,
+                folders: parent,
+                computed_sizes: Vec::new(),
+            });
+            return;
+        }
         notifier.send(Msg::ZipChanged(zip_path));
         notifier.send(Msg::JobDone {
             id,
@@ -1923,13 +1993,21 @@ fn create_empty_in(
         format!("{norm_prefix}{name}")
     };
     let created = name.clone();
-    let _ = rewrite_zip(
+    // Only announce the new item when the rewrite really landed; reporting success for a failed
+    // rewrite makes the view try to select a file that was never written.
+    if let Err(e) = rewrite_zip(
         &zip_path,
         |e| Some(e.name.clone()),
         |writer, offset, out_entries| {
             write_empty_entry(writer, offset, out_entries, full_name, is_dir)
         },
-    );
+    ) {
+        notifier.send(Msg::ZipError {
+            zip: zip_path,
+            error: e,
+        });
+        return;
+    }
     notifier.send(Msg::ZipItemCreated {
         zip: zip_path,
         name: created,
@@ -2022,5 +2100,219 @@ mod path_safety_tests {
         assert!(is_reserved_windows_name("nul"));
         assert!(is_reserved_windows_name("LPT9.log"));
         assert!(!is_reserved_windows_name("nullable"));
+    }
+}
+
+#[cfg(test)]
+mod rewrite_safety_tests {
+    use super::*;
+
+    /// One directory per test case: the tests of a binary run concurrently in the same process,
+    /// so they must not clean up after each other.
+    fn tmp_zip(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("zipfast-rewrite-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(format!("{tag}.zip"))
+    }
+
+    /// A central directory that promises more stored bytes than the file actually holds.
+    /// `rewrite_zip` must refuse to publish such an entry: the temp copy is dropped, the
+    /// original archive keeps its exact bytes, and the caller gets an error.
+    #[test]
+    fn truncated_payload_does_not_overwrite_the_archive() {
+        let zip = tmp_zip("truncated");
+        let mut f: Vec<u8> = Vec::new();
+        // Local header declaring 200 stored bytes while the file ends after 10 real ones.
+        f.extend_from_slice(&SIG_LFH.to_le_bytes());
+        f.extend_from_slice(&20u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0xC0DEu32.to_le_bytes());
+        f.extend_from_slice(&200u32.to_le_bytes());
+        f.extend_from_slice(&200u32.to_le_bytes());
+        f.extend_from_slice(&5u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(b"a.txt");
+        f.extend_from_slice(b"0123456789");
+        let local_off = 0u32;
+        let cd_off = f.len() as u32;
+        f.extend_from_slice(&SIG_CDH.to_le_bytes());
+        f.extend_from_slice(&20u16.to_le_bytes());
+        f.extend_from_slice(&20u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0xC0DEu32.to_le_bytes());
+        f.extend_from_slice(&200u32.to_le_bytes());
+        f.extend_from_slice(&200u32.to_le_bytes());
+        f.extend_from_slice(&5u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&local_off.to_le_bytes());
+        f.extend_from_slice(b"a.txt");
+        f.extend_from_slice(&SIG_EOCD.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        let cd_size = (f.len() - cd_off as usize) as u32;
+        f.extend_from_slice(&cd_size.to_le_bytes());
+        f.extend_from_slice(&cd_off.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(&zip, &f).unwrap();
+        let before = std::fs::read(&zip).unwrap();
+
+        let r = rewrite_zip(&zip, |e| Some(e.name.clone()), |_, _, _| Ok(()));
+        let err = r.expect_err("a truncated entry must abort the rewrite");
+        assert!(err.contains("truncated"), "unexpected error text: {err}");
+        assert_eq!(std::fs::read(&zip).unwrap(), before, "archive was modified");
+        assert!(
+            !zip.with_extension("zip.tmp_edit").exists(),
+            "temp copy left behind"
+        );
+        let _ = std::fs::remove_dir_all(zip.parent().unwrap());
+    }
+
+    /// An entry whose local header is missing is damage, not an entry to silently drop: the
+    /// rewrite has to fail instead of publishing an archive that lost that file.
+    #[test]
+    fn missing_local_header_does_not_drop_the_entry() {
+        let zip = tmp_zip("badlfh");
+        let mut f: Vec<u8> = Vec::new();
+        f.extend_from_slice(&SIG_LFH.to_le_bytes());
+        f.extend_from_slice(&20u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0xC0DEu32.to_le_bytes());
+        f.extend_from_slice(&10u32.to_le_bytes());
+        f.extend_from_slice(&10u32.to_le_bytes());
+        f.extend_from_slice(&5u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(b"a.txt");
+        f.extend_from_slice(b"0123456789");
+        let cd_off = f.len() as u32;
+        f.extend_from_slice(&SIG_CDH.to_le_bytes());
+        f.extend_from_slice(&20u16.to_le_bytes());
+        f.extend_from_slice(&20u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0xC0DEu32.to_le_bytes());
+        f.extend_from_slice(&10u32.to_le_bytes());
+        f.extend_from_slice(&10u32.to_le_bytes());
+        f.extend_from_slice(&5u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        // Points into the payload, so the signature check fails.
+        f.extend_from_slice(&35u32.to_le_bytes());
+        f.extend_from_slice(b"a.txt");
+        f.extend_from_slice(&SIG_EOCD.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        let cd_size = (f.len() - cd_off as usize) as u32;
+        f.extend_from_slice(&cd_size.to_le_bytes());
+        f.extend_from_slice(&cd_off.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(&zip, &f).unwrap();
+        let before = std::fs::read(&zip).unwrap();
+
+        let r = rewrite_zip(&zip, |e| Some(e.name.clone()), |_, _, _| Ok(()));
+        let err = r.expect_err("an entry without a local header must abort the rewrite");
+        assert!(err.contains("local header"), "unexpected: {err}");
+        assert_eq!(std::fs::read(&zip).unwrap(), before, "archive was modified");
+        let _ = std::fs::remove_dir_all(zip.parent().unwrap());
+    }
+
+    /// The healthy path must keep working: an identity rewrite preserves every entry, and a
+    /// rewrite that drops one entry (a delete) yields an archive without it.
+    #[test]
+    fn identity_and_delete_rewrites_stay_valid() {
+        let zip = tmp_zip("roundtrip");
+        let src = zip
+            .parent()
+            .unwrap()
+            .join(format!("payload-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+
+        let out = File::create(&zip).unwrap();
+        let mut writer = BufWriter::new(out);
+        let mut offset = 0u64;
+        let mut entries = Vec::new();
+        write_file_entry(
+            &mut writer,
+            &mut offset,
+            &mut entries,
+            "dir/big.bin".into(),
+            &src,
+        )
+        .unwrap();
+        write_empty_entry(
+            &mut writer,
+            &mut offset,
+            &mut entries,
+            "dir/empty/".into(),
+            true,
+        )
+        .unwrap();
+        finalize_cd_and_eocd(&mut writer, &entries, offset).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        rewrite_zip(&zip, |e| Some(e.name.clone()), |_, _, _| Ok(())).unwrap();
+        let names: Vec<String> = read_central_dir(&zip)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["dir/big.bin".to_string(), "dir/empty/".to_string()]
+        );
+        assert_eq!(
+            read_central_dir(&zip)
+                .unwrap()
+                .iter()
+                .find(|i| i.name == "dir/big.bin")
+                .unwrap()
+                .uncompressed,
+            data.len() as u64
+        );
+
+        rewrite_zip(
+            &zip,
+            |e| {
+                if e.name == "dir/big.bin" {
+                    None
+                } else {
+                    Some(e.name.clone())
+                }
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let left: Vec<String> = read_central_dir(&zip)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(left, vec!["dir/empty/".to_string()]);
+        let _ = std::fs::remove_dir_all(zip.parent().unwrap());
     }
 }

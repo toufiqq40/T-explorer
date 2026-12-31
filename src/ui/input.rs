@@ -1031,6 +1031,12 @@ impl App {
                     }
                 }
             }
+            Hit::DelWarnYes => {
+                self.run_confirm_delete();
+            }
+            Hit::DelWarnNo => {
+                self.confirm_del = None;
+            }
             Hit::ExtWarnNo => {
                 self.confirm_ext = None;
             }
@@ -1075,12 +1081,7 @@ impl App {
                 self.conflict_apply_all = !self.conflict_apply_all;
             }
             Hit::ConflictChoice(id, choice) => {
-                let apply_all = self.conflict_apply_all;
-                self.active_conflict = None;
-                self.conflict_apply_all = false;
-                if let Some(ctrl) = crate::ops::get(id) {
-                    ctrl.resolve_conflict(choice, apply_all);
-                }
+                self.answer_conflict(id, choice);
             }
             Hit::CtxBackdrop => {
                 self.ctx_menu = None;
@@ -1362,9 +1363,7 @@ impl App {
                     self.effects.push(Effect::TrashRestore(paths));
                 }
             }
-            Cmd::EmptyTrash => {
-                self.effects.push(Effect::TrashEmpty);
-            }
+            Cmd::EmptyTrash => self.ask_empty_trash(),
             Cmd::ExtractAll => {
                 if let Location::Zip { path, .. } = self.tab().loc.clone() {
                     let stem = path
@@ -1864,13 +1863,9 @@ impl App {
             }
             M_TRASH_DELETE => {
                 let paths = self.tab().selected_paths();
-                if !paths.is_empty() {
-                    self.effects.push(Effect::TrashDelete(paths));
-                }
+                self.ask_delete_permanently(paths);
             }
-            M_TRASH_EMPTY => {
-                self.effects.push(Effect::TrashEmpty);
-            }
+            M_TRASH_EMPTY => self.ask_empty_trash(),
             _ => {}
         }
         self.invalidate();
@@ -1880,6 +1875,35 @@ impl App {
 
     fn on_key(&mut self, vk: u32, mods: Mods) {
         self.tooltip = None;
+        // Explorer's "Replace or Skip Files" dialog answers to Enter (its default command is
+        // "Replace the file in the destination") and to Escape, which cancels the whole operation
+        // rather than just this one file.
+        if self.confirm_del.is_some() {
+            match vk {
+                VK_RETURN => self.run_confirm_delete(),
+                VK_ESCAPE => self.confirm_del = None,
+                _ => return,
+            }
+            return;
+        }
+        if let Some(conf) = self.active_conflict.clone() {
+            match vk {
+                VK_RETURN => {
+                    self.answer_conflict(conf.id, crate::ops::ConflictChoice::Replace);
+                    return;
+                }
+                VK_ESCAPE => {
+                    self.active_conflict = None;
+                    self.conflict_apply_all = false;
+                    if let Some(ctrl) = crate::ops::get(conf.id) {
+                        ctrl.cancel();
+                    }
+                    self.invalidate();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.confirm_ext.is_some() {
             match vk {
                 VK_RETURN => {
@@ -3658,13 +3682,9 @@ impl App {
             }
             M_TRASH_DELETE => {
                 let sel = self.tab().selected_paths();
-                if !sel.is_empty() {
-                    self.effects.push(Effect::TrashDelete(sel));
-                }
+                self.ask_delete_permanently(sel);
             }
-            M_TRASH_EMPTY => {
-                self.effects.push(Effect::TrashEmpty);
-            }
+            M_TRASH_EMPTY => self.ask_empty_trash(),
             _ => {}
         }
         self.invalidate();
@@ -3768,6 +3788,43 @@ impl App {
             .push(Effect::FileOp(Op::Rename(e.path.clone(), new)));
     }
 
+    /// Explorer never destroys data without asking: route every permanent delete through the
+    /// confirmation card first.
+    pub fn ask_empty_trash(&mut self) {
+        self.confirm_del = Some(super::ConfirmDel::Empty);
+        self.invalidate();
+    }
+
+    pub fn ask_delete_permanently(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.confirm_del = Some(super::ConfirmDel::Items(paths));
+        self.invalidate();
+    }
+
+    /// Runs the delete the user just confirmed. These are the app's own bin operations, which no
+    /// shell dialog would otherwise warn about.
+    fn run_confirm_delete(&mut self) {
+        match self.confirm_del.take() {
+            Some(super::ConfirmDel::Empty) => self.effects.push(Effect::TrashEmpty),
+            Some(super::ConfirmDel::Items(paths)) => self.effects.push(Effect::TrashDelete(paths)),
+            None => {}
+        }
+    }
+
+    /// Applies the user's choice to a pending copy/move conflict, honouring the
+    /// "Do this for all conflicts" checkbox exactly like Explorer's dialog does.
+    fn answer_conflict(&mut self, id: u64, choice: crate::ops::ConflictChoice) {
+        let apply_all = self.conflict_apply_all;
+        self.active_conflict = None;
+        self.conflict_apply_all = false;
+        if let Some(ctrl) = crate::ops::get(id) {
+            ctrl.resolve_conflict(choice, apply_all);
+        }
+        self.invalidate();
+    }
+
     pub fn delete_selection(&mut self, permanent: bool) {
         if let Location::Zip { path: zip_path, .. } = self.tab().loc.clone() {
             let targets: Vec<String> = self
@@ -3793,7 +3850,8 @@ impl App {
             return;
         }
         if self.tab().loc == Location::RecycleBin {
-            self.effects.push(Effect::TrashDelete(paths));
+            // Permanently removing items from the bin is unrecoverable, so Explorer asks.
+            self.ask_delete_permanently(paths);
             return;
         }
         if let Location::Shell(parent) = self.tab().loc.clone() {
@@ -3815,7 +3873,8 @@ impl App {
             return;
         }
         if permanent {
-            // Shift+Delete: bypass Recycle Bin and delete permanently via shell confirmation dialog.
+            // Shift+Delete: leave the prompt to IFileOperation's own nuke warning, so the user sees
+            // Windows' real dialog rather than this app asking on top of it.
             self.effects.push(Effect::FileOp(Op::Delete(paths, true)));
         } else {
             // Optimistically remove deleted photos from Gallery immediately (0 ms) instead of

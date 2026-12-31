@@ -216,6 +216,8 @@ pub enum Hit {
     CtxQuick(u32),
     ExtWarnYes,
     ExtWarnNo,
+    DelWarnYes,
+    DelWarnNo,
     JobPause(u64),
     JobCancel(u64),
     JobsMinimize,
@@ -281,6 +283,8 @@ impl Hit {
                 | Hit::CtxQuick(_)
                 | Hit::ExtWarnYes
                 | Hit::ExtWarnNo
+                | Hit::DelWarnYes
+                | Hit::DelWarnNo
                 | Hit::JobPause(_)
                 | Hit::JobCancel(_)
                 | Hit::JobsMinimize
@@ -490,6 +494,15 @@ pub enum Drag {
     },
 }
 
+/// A destructive action waiting for the user's answer, worded like Explorer's prompts.
+#[derive(Clone, Debug)]
+pub enum ConfirmDel {
+    /// Empty the whole Recycle Bin.
+    Empty,
+    /// Permanently delete these items (from the bin, or with Shift+Delete).
+    Items(Vec<PathBuf>),
+}
+
 pub struct App {
     pub cfg: Config,
     pub theme: Theme,
@@ -540,6 +553,9 @@ pub struct App {
     pub ctx_menu: Option<ContextMenuState>,
     /// Explorer-style extension rename confirmation modal: `(old_path, new_name, new_ext)`.
     pub confirm_ext: Option<(PathBuf, String, String)>,
+    /// Explorer always asks before data is destroyed for good, so permanent deletes wait here
+    /// until the user answers.
+    pub confirm_del: Option<ConfirmDel>,
     /// Active background Copy / Move / Extract / Compress popups.
     pub jobs: Vec<crate::ops::JobProgress>,
     pub jobs_minimized: bool,
@@ -610,6 +626,7 @@ impl App {
             lightbox: LightboxState::default(),
             ctx_menu: None,
             confirm_ext: None,
+            confirm_del: None,
             jobs: Vec::new(),
             jobs_minimized: false,
             active_conflict: None,
@@ -793,6 +810,7 @@ impl App {
             }
             self.ctx_menu = None;
             self.confirm_ext = None;
+            self.confirm_del = None;
         }
         self.release_thumbnails();
         self.sync_title();
@@ -808,6 +826,7 @@ impl App {
             }
             self.ctx_menu = None;
             self.confirm_ext = None;
+            self.confirm_del = None;
             self.active = i;
             self.sync_title();
             self.request_thumbnails();

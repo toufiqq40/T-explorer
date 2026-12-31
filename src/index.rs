@@ -270,7 +270,9 @@ struct Found {
     mtime: u64,
 }
 
-fn list_raw(dir: &Path) -> Option<Vec<Found>> {
+/// Lists a directory. The failure is returned as a `windows::core::Error` so callers can tell a
+/// folder that really disappeared from one that is merely unreadable right now.
+fn list_raw(dir: &Path) -> Result<Vec<Found>, windows::core::Error> {
     let pattern = long_path(&dir.join("*"));
     let mut out = Vec::new();
     unsafe {
@@ -282,8 +284,7 @@ fn list_raw(dir: &Path) -> Option<Vec<Found>> {
             FindExSearchNameMatch,
             None,
             FIND_FIRST_EX_LARGE_FETCH,
-        )
-        .ok()?;
+        )?;
         loop {
             let len = d
                 .cFileName
@@ -306,7 +307,14 @@ fn list_raw(dir: &Path) -> Option<Vec<Found>> {
         }
         let _ = FindClose(h);
     }
-    Some(out)
+    Ok(out)
+}
+
+/// Win32 `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` wrapped as an `HRESULT_FROM_WIN32`
+/// failure: the folder is gone, as opposed to access-denied or a sleeping network share, where the
+/// indexed subtree must be kept.
+fn folder_is_gone(code: u32) -> bool {
+    matches!(code, 0x8007_0002 | 0x8007_0003)
 }
 
 /// Junctions and symlinks would duplicate (or loop) the tree.
@@ -364,11 +372,17 @@ fn crawl(root: &str, serial: u32, progress: &AtomicUsize) -> Volume {
 
 /// Brings one folder's children in line with the disk (live updates).
 fn rescan(v: &mut Volume, id: u32, path: &Path) {
-    let Some(found) = list_raw(path) else {
-        if id != 0 {
-            v.remove(id);
+    let found = match list_raw(path) {
+        Ok(found) => found,
+        Err(e) => {
+            // Only drop the subtree when the folder really disappeared. An access-denied or
+            // temporarily offline directory (network share, phone, drive still spinning up) would
+            // otherwise erase thousands of good index entries until the next change.
+            if id != 0 && folder_is_gone(e.code().0 as u32) {
+                v.remove(id);
+            }
+            return;
         }
-        return;
     };
     let mut existing: HashMap<String, u32> = v
         .children(id)
@@ -1193,6 +1207,62 @@ fn contains_fold(h: &[u8], n: &[u8], mask: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod rescan_error_tests {
+    use super::*;
+
+    fn dir_found(name: &str) -> Found {
+        Found {
+            name: name.into(),
+            attrs: FILE_ATTRIBUTE_DIRECTORY.0,
+            size: 0,
+            mtime: 1,
+        }
+    }
+
+    #[test]
+    fn only_missing_folders_count_as_gone() {
+        // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+        assert!(folder_is_gone(0x8007_0002));
+        assert!(folder_is_gone(0x8007_0003));
+        // ERROR_ACCESS_DENIED, ERROR_BAD_NETPATH, a cancelled I/O and a plain E_FAIL must not
+        // throw away a good subtree.
+        assert!(!folder_is_gone(0x8007_0005));
+        assert!(!folder_is_gone(0x8007_0035));
+        assert!(!folder_is_gone(0x8007_04C6));
+        assert!(!folder_is_gone(0x8000_4005));
+    }
+
+    #[test]
+    fn rescan_reads_a_real_directory() {
+        let dir = std::env::temp_dir().join(format!("e26idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("keep.txt"), b"hi").unwrap();
+        let root = dir.to_string_lossy().to_string();
+        let mut v = Volume::new(&root, 1);
+        let id = v.add(0, &dir_found("watched"));
+        rescan(&mut v, id, &dir);
+        let names: Vec<String> = v
+            .children(id)
+            .into_iter()
+            .map(|c| v.name(c).to_string())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "keep.txt"),
+            "missing file: {names:?}"
+        );
+        assert!(names.iter().any(|n| n == "sub"), "missing dir: {names:?}");
+
+        // A folder that is gone really is dropped from the index.
+        let gone = dir.join("nope");
+        let gid = v.add(id, &dir_found("nope"));
+        rescan(&mut v, gid, &gone);
+        assert!(v.children(id).into_iter().all(|c| c != gid));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

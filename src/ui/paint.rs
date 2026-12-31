@@ -71,6 +71,19 @@ pub struct Geometry {
 
 const HQ: f32 = 4.0; // corner radius used throughout (Fluent "control" radius)
 
+/// Explorer's own wording for emptying the bin.
+const EMPTY_BIN_PROMPT: &str =
+    "Are you sure that you want to permanently delete all the items in the Recycle Bin?";
+
+/// Conflict cards show a file's date, but a missing/unreadable version has no timestamp to offer.
+fn fmt_mtime(ft: u64) -> String {
+    if ft == 0 {
+        "\u{2014}".to_string()
+    } else {
+        crate::platform::format_date(ft)
+    }
+}
+
 impl App {
     fn hit(&mut self, r: Rect, h: Hit) {
         self.hits.push((r, h));
@@ -164,6 +177,10 @@ impl App {
         }
         if !self.jobs.is_empty() || self.active_conflict.is_some() {
             self.paint_jobs_popup(s, m, w, h);
+        }
+        if self.confirm_del.is_some() {
+            self.paint_del_warning(s, m, w, h);
+            return;
         }
         if self.confirm_ext.is_some() {
             self.paint_ext_warning(s, m, w, h);
@@ -2235,6 +2252,129 @@ impl App {
         }
     }
 
+    // ---- Permanent delete confirmation (Explorer asks before data is gone for good) -----------
+
+    fn paint_del_warning(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
+        let Some(conf) = self.confirm_del.clone() else {
+            return;
+        };
+        let th = self.theme.clone();
+        let full = Rect::new(0.0, 0.0, w, h);
+        s.fill(full, rgba(0, 0, 0, if th.dark { 0.62 } else { 0.30 }));
+        self.hit(full, Hit::None);
+
+        let cw = 430.0f32.min((w - 40.0).max(240.0));
+        let ch = 172.0;
+        let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
+        let bg = if th.dark && th.content.r < 0.05 {
+            rgba(18, 18, 18, 1.0)
+        } else if th.dark {
+            rgba(40, 40, 40, 1.0)
+        } else {
+            rgba(250, 250, 250, 1.0)
+        };
+        s.round(card.offset(0.0, 6.0), 10.0, rgba(0, 0, 0, 0.45));
+        s.round(card, 10.0, bg);
+        s.stroke(card, 10.0, 1.0, th.divider.with_alpha(2.0));
+
+        s.glyph(
+            Rect::xywh(card.l + 20.0, card.t + 18.0, 24.0, 24.0),
+            '\u{E7BA}',
+            Font::Icon16,
+            rgba(245, 190, 65, 1.0),
+        );
+        let (title, msg) = match &conf {
+            super::ConfirmDel::Empty => ("Recycle Bin", EMPTY_BIN_PROMPT.to_string()),
+            super::ConfirmDel::Items(paths) => {
+                let n = paths.len();
+                if n == 1 {
+                    let what = if paths[0].is_dir() { "folder" } else { "file" };
+                    (
+                        "File Explorer",
+                        format!("Are you sure that you want to permanently delete this {what}?"),
+                    )
+                } else {
+                    (
+                        "File Explorer",
+                        format!(
+                            "Are you sure that you want to permanently delete these {n} items?"
+                        ),
+                    )
+                }
+            }
+        };
+        s.text(
+            Rect::new(card.l + 52.0, card.t + 16.0, card.r - 20.0, card.t + 44.0),
+            title,
+            Font::UiSemibold,
+            th.text,
+            Align::Left,
+        );
+        s.text_wrap(
+            Rect::new(card.l + 22.0, card.t + 52.0, card.r - 22.0, card.t + 112.0),
+            msg,
+            Font::Small,
+            th.text_dim,
+        );
+        let names = match &conf {
+            super::ConfirmDel::Empty => String::new(),
+            super::ConfirmDel::Items(paths) => {
+                let mut shown: Vec<String> = paths
+                    .iter()
+                    .take(3)
+                    .map(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string())
+                    })
+                    .collect();
+                if paths.len() > shown.len() {
+                    shown.push(format!("+{}", paths.len() - shown.len()));
+                }
+                shown.join(", ")
+            }
+        };
+        if !names.is_empty() {
+            s.text(
+                Rect::new(card.l + 22.0, card.t + 112.0, card.r - 22.0, card.t + 128.0),
+                names,
+                Font::Small,
+                th.text_dim,
+                Align::Left,
+            );
+        }
+
+        let no_r = Rect::xywh(card.r - 110.0, card.b - 48.0, 88.0, 32.0);
+        let yes_r = Rect::xywh(no_r.l - 98.0, card.b - 48.0, 88.0, 32.0);
+        s.round(
+            yes_r,
+            5.0,
+            if self.hover == Hit::DelWarnYes {
+                th.accent
+            } else {
+                th.accent.with_alpha(0.86)
+            },
+        );
+        s.text(
+            yes_r,
+            "Yes",
+            Font::Ui,
+            rgba(255, 255, 255, 1.0),
+            Align::Center,
+        );
+        self.hit(yes_r, Hit::DelWarnYes);
+
+        let no_bg = if self.hover == Hit::DelWarnNo {
+            th.item_hover
+        } else {
+            rgba(128, 128, 128, 0.14)
+        };
+        s.round(no_r, 5.0, no_bg);
+        s.stroke(no_r, 5.0, 1.0, th.divider);
+        s.text(no_r, "No", Font::Ui, th.text, Align::Center);
+        self.hit(no_r, Hit::DelWarnNo);
+    }
+
     // ---- Extension change confirmation dialog (Explorer-style warning) ------------------------
 
     fn paint_ext_warning(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
@@ -2372,7 +2512,7 @@ impl App {
 
         let card_w = 480.0f32.min((w - 32.0).max(240.0));
         let conf_h = if self.active_conflict.is_some() {
-            164.0
+            212.0
         } else {
             0.0
         };
@@ -2403,34 +2543,70 @@ impl App {
 
         // Centered conflict resolution prompt.
         if let Some(conf) = self.active_conflict.clone() {
-            let ch = 164.0;
+            let ch = 212.0;
             let card = Rect::xywh(left_x, cur_y, card_w, ch);
             s.round(card.offset(0.0, 6.0), 10.0, rgba(0, 0, 0, 0.48));
             s.round(card, 10.0, bg);
             s.stroke(card, 10.0, 1.0, rgba(245, 190, 65, 0.62));
             self.hit(card, Hit::None);
 
+            // Wording follows Explorer's "Replace or Skip Files" dialog, including its plural
+            // forms once more than one conflict is queued.
             s.text(
-                Rect::new(card.l + 18.0, card.t + 14.0, card.r - 18.0, card.t + 36.0),
-                format!("Replace or skip \"{}\"", conf.file_name),
+                Rect::new(card.l + 18.0, card.t + 12.0, card.r - 18.0, card.t + 32.0),
+                "Replace or Skip Files",
                 Font::UiSemibold,
                 th.text,
                 Align::Left,
             );
-            let sub = format!(
-                "Source: {}   ·   Existing: {}",
-                crate::everything_ipc::format_size(conf.src_size),
-                crate::everything_ipc::format_size(conf.dst_size),
+            // Explorer names the clashing file here regardless of how many conflicts are queued;
+            // only its command rows change to the plural forms.
+            let head = format!(
+                "The destination already has a file named \"{}\"",
+                conf.file_name
             );
             s.text(
-                Rect::new(card.l + 18.0, card.t + 38.0, card.r - 18.0, card.t + 56.0),
-                sub,
+                Rect::new(card.l + 18.0, card.t + 34.0, card.r - 18.0, card.t + 52.0),
+                head,
+                Font::Small,
+                th.text,
+                Align::Left,
+            );
+            let existing = if conf.dst_folder.is_empty() {
+                format!(
+                    "Existing: {}  \u{00B7}  {}",
+                    crate::everything_ipc::format_size(conf.dst_size),
+                    fmt_mtime(conf.dst_mtime),
+                )
+            } else {
+                format!(
+                    "Existing in \"{}\": {}  \u{00B7}  {}",
+                    conf.dst_folder,
+                    crate::everything_ipc::format_size(conf.dst_size),
+                    fmt_mtime(conf.dst_mtime),
+                )
+            };
+            let incoming = format!(
+                "Incoming: {}  \u{00B7}  {}",
+                crate::everything_ipc::format_size(conf.src_size),
+                fmt_mtime(conf.src_mtime),
+            );
+            s.text(
+                Rect::new(card.l + 18.0, card.t + 56.0, card.r - 18.0, card.t + 72.0),
+                existing,
+                Font::Small,
+                th.text_dim,
+                Align::Left,
+            );
+            s.text(
+                Rect::new(card.l + 18.0, card.t + 72.0, card.r - 18.0, card.t + 88.0),
+                incoming,
                 Font::Small,
                 th.text_dim,
                 Align::Left,
             );
 
-            let cb_r = Rect::xywh(card.l + 18.0, card.t + 68.0, card_w - 36.0, 24.0);
+            let cb_r = Rect::xywh(card.l + 18.0, card.t + 88.0, card_w - 36.0, 22.0);
             let box_r = Rect::xywh(cb_r.l, cb_r.t + 4.0, 15.0, 15.0);
             if self.conflict_apply_all {
                 s.round(box_r, 3.0, th.accent);
@@ -2440,24 +2616,41 @@ impl App {
             }
             s.text(
                 Rect::new(box_r.r + 8.0, cb_r.t, cb_r.r, cb_r.b),
-                "Do this for all remaining conflicts",
+                "Do this for all conflicts",
                 Font::Small,
                 th.text_dim,
                 Align::Left,
             );
             self.hit(cb_r, Hit::ConflictApplyAll);
 
-            let bw = (card_w - 36.0 - 16.0) / 3.0;
-            let by = card.b - 48.0;
+            let plural = conf.remaining > 0;
+            // Explorer lists its three commands as full-width rows, which also gives the long
+            // labels room that three side-by-side buttons never have.
+            let row_w = card_w - 36.0;
+            let first_row = card.t + 116.0;
             for (idx, (choice, lbl)) in [
-                (crate::ops::ConflictChoice::Replace, "Replace"),
-                (crate::ops::ConflictChoice::Skip, "Skip"),
-                (crate::ops::ConflictChoice::KeepBoth, "Keep both"),
+                (
+                    crate::ops::ConflictChoice::Replace,
+                    if plural {
+                        "Replace the files in the destination"
+                    } else {
+                        "Replace the file in the destination"
+                    },
+                ),
+                (
+                    crate::ops::ConflictChoice::Skip,
+                    if plural {
+                        "Skip these files"
+                    } else {
+                        "Skip this file"
+                    },
+                ),
+                (crate::ops::ConflictChoice::KeepBoth, "Keep both files"),
             ]
             .into_iter()
             .enumerate()
             {
-                let br = Rect::xywh(card.l + 18.0 + idx as f32 * (bw + 8.0), by, bw, 32.0);
+                let br = Rect::xywh(card.l + 18.0, first_row + idx as f32 * 30.0, row_w, 26.0);
                 let hit = Hit::ConflictChoice(conf.id, choice);
                 let primary = idx == 0;
                 let fill = if primary {
@@ -2469,14 +2662,14 @@ impl App {
                 } else if self.hover == hit {
                     th.item_hover
                 } else {
-                    rgba(128, 128, 128, 0.14)
+                    rgba(128, 128, 128, 0.12)
                 };
                 s.round(br, 5.0, fill);
                 if !primary {
                     s.stroke(br, 5.0, 1.0, th.divider);
                 }
                 s.text(
-                    br,
+                    Rect::new(br.l + 12.0, br.t, br.r - 12.0, br.b),
                     lbl,
                     Font::Small,
                     if primary {
@@ -2484,7 +2677,7 @@ impl App {
                     } else {
                         th.text
                     },
-                    Align::Center,
+                    Align::Left,
                 );
                 self.hit(br, hit);
             }

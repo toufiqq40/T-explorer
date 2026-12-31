@@ -259,6 +259,41 @@ fn item_size(path: &Path, is_dir: bool) -> u64 {
     crate::fs::calc_folder_size(path, &cancel)
 }
 
+/// Puts a payload back after its manifest record could not be written: first try the original
+/// path, then a `name (restored)` sibling of it. Only if both fail does the item stay behind in
+/// the bin, which means the whole destination volume is unwritable anyway.
+fn undo_trash_move(stored: &Path, original: &Path) {
+    // `std::fs::rename` maps to MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows, so it
+    // silently deletes an existing file at the destination. Only an empty slot may be used.
+    if std::fs::symlink_metadata(original).is_err() && std::fs::rename(stored, original).is_ok() {
+        return;
+    }
+    let Some(parent) = original.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let name = original
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".into());
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name.as_str(), ""),
+    };
+    for n in 0u32..100_000 {
+        let cand = if n == 0 {
+            parent.join(format!("{stem} (restored){ext}"))
+        } else {
+            parent.join(format!("{stem} (restored {n}){ext}"))
+        };
+        if std::fs::symlink_metadata(&cand).is_err() && std::fs::rename(stored, &cand).is_ok() {
+            return;
+        }
+    }
+}
+
 /// Moves `paths` into T-explorer's own Recycle Bin (instant same-volume rename).
 pub fn move_to_trash(paths: Vec<PathBuf>, notifier: Notifier) {
     std::thread::spawn(move || {
@@ -307,14 +342,20 @@ pub fn move_to_trash(paths: Vec<PathBuf>, notifier: Notifier) {
                 let mut manifest = read_manifest(&bin);
                 manifest.push(TrashItem {
                     id,
-                    original_path: p,
-                    stored_path: dest,
+                    original_path: p.clone(),
+                    stored_path: dest.clone(),
                     name,
                     is_dir,
                     size,
                     deleted_at: now_filetime(),
                 });
-                let _ = write_manifest(&bin, &manifest);
+                // Without a record nothing lists the payload again (`read_manifest` also hides
+                // rows whose file is missing), so an unwritable manifest must undo the move
+                // instead of parking the user's file in a hidden folder forever.
+                if write_manifest(&bin, &manifest).is_err() {
+                    undo_trash_move(&dest, &p);
+                    continue;
+                }
             }
         }
         notifier.send(Msg::OpDone {
@@ -587,6 +628,46 @@ mod restore_tests {
         // Copy fails (source missing); nothing may be left at the target.
         assert!(!copy_then_remove_file(&missing_src, &target));
         assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_trash_move_returns_the_payload_to_its_original_path() {
+        let root = scratch("undo");
+        let bin = root.join("bin");
+        let orig = root.join("orig");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&orig).unwrap();
+        let stored = bin.join("1f2e3d-1337-1");
+        let target = orig.join("report.txt");
+        std::fs::write(&stored, b"payload").unwrap();
+        undo_trash_move(&stored, &target);
+        assert!(!stored.exists(), "bin copy must be gone");
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_trash_move_picks_a_free_name_when_the_original_is_taken() {
+        let root = scratch("undo-taken");
+        let bin = root.join("bin");
+        let orig = root.join("orig");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&orig).unwrap();
+        let stored = bin.join("1f2e3d-1337-2");
+        let target = orig.join("notes.md");
+        std::fs::write(&stored, b"newer").unwrap();
+        // Something else already owns the original name; the payload must not be overwritten.
+        std::fs::write(&target, b"different").unwrap();
+        undo_trash_move(&stored, &target);
+        assert!(!stored.exists(), "bin copy must be gone");
+        assert_eq!(std::fs::read(&target).unwrap(), b"different");
+        let restored = orig.join("notes (restored).md");
+        assert!(
+            restored.exists(),
+            "payload was not restored under a free name"
+        );
+        assert_eq!(std::fs::read(&restored).unwrap(), b"newer");
         let _ = std::fs::remove_dir_all(&root);
     }
 

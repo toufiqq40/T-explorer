@@ -587,7 +587,25 @@ pub fn run_op(hwnd: HWND, op: Op, notifier: Notifier) {
         let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let hwnd = HWND(h as *mut _);
         let mut folders: Vec<PathBuf> = Vec::new();
+        // `std::fs::rename` (and `IFileOperation::RenameItem` with these flags) replaces an
+        // existing destination on Windows without asking, so renaming `a.txt` onto a name another
+        // file already holds would destroy that file. Refuse it, the way Explorer does.
+        let refused: Option<String> = match &op {
+            Op::Rename(path, name) => path.parent().and_then(|parent| {
+                let dst = parent.join(name);
+                if same_win_path(&dst, path) || std::fs::symlink_metadata(&dst).is_err() {
+                    return None;
+                }
+                Some(format!(
+                    "An item named \"{name}\" already exists in this location. Rename failed."
+                ))
+            }),
+            _ => None,
+        };
         let r = (|| -> Result<()> {
+            if refused.is_some() {
+                return Ok(());
+            }
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
             fo.SetOwnerWindow(hwnd)?;
             let mut flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
@@ -626,8 +644,22 @@ pub fn run_op(hwnd: HWND, op: Op, notifier: Notifier) {
             Ok(())
         })();
         let _ = r;
-        notifier.send(Msg::OpDone { folders });
+        match refused {
+            Some(error) => notifier.send(Msg::OpError { folders, error }),
+            None => notifier.send(Msg::OpDone { folders }),
+        }
     });
+}
+
+/// Case-insensitive Windows path equality, ignoring `\\?\` prefixes and trailing separators.
+/// Renaming `A.txt` to `a.txt` is the same file, not a collision.
+fn same_win_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        s.trim_end_matches('\\').to_string()
+    };
+    norm(a) == norm(b)
 }
 
 pub fn new_folder(dir: &Path) -> std::io::Result<String> {
@@ -1850,6 +1882,36 @@ pub fn shell_paste(hwnd: HWND, dest_parsing: String, cut_hint: bool, notifier: N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rename collision guard must treat a case-only rename as the same item, and must not
+    /// let `\\?\` or a trailing separator hide a real clash.
+    #[test]
+    fn same_win_path_compares_like_the_windows_shell() {
+        assert!(same_win_path(
+            Path::new(r"C:\Dir\A.txt"),
+            Path::new(r"c:\dir\a.txt")
+        ));
+        assert!(same_win_path(
+            Path::new(r"\\?\C:\Dir\photo.jpg"),
+            Path::new(r"C:\dir\PHOTO.JPG")
+        ));
+        assert!(same_win_path(
+            Path::new(r"C:\Dir\x\\"),
+            Path::new(r"c:/dir/x")
+        ));
+        assert!(!same_win_path(
+            Path::new(r"C:\Dir\a.txt"),
+            Path::new(r"C:\Dir\b.txt")
+        ));
+        assert!(!same_win_path(
+            Path::new(r"C:\Dir\a"),
+            Path::new(r"C:\Dir\ab")
+        ));
+        assert!(!same_win_path(
+            Path::new(r"C:\a.txt"),
+            Path::new(r"D:\a.txt")
+        ));
+    }
 
     #[test]
     #[ignore]
