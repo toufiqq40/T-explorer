@@ -42,7 +42,7 @@ Explorer with zero UI frameworks, zero DLL injection, and real Windows shell int
 | `fast_io.rs` | Multithreaded Win32 `CopyFileExW` + same-volume instant rename move engine |
 | `zip_fast.rs` | Pure-Rust ZIP32/ZIP64 central-directory browser, parallel `zlib-rs` SIMD extractor, and lossless atomic in-place ZIP editor |
 | `ops.rs` | Shared background job control (Pause/Resume/Cancel, conflict resolution, live EMA ETA) |
-| `trash.rs` | Self-contained per-drive Recycle Bin with instant same-volume rename |
+| `trash.rs` | Windows' own Recycle Bin: shell-namespace listing, restore/delete verbs, `SHEmptyRecycleBinW` |
 | `config.rs` | Global `config.ini` |
 | `theme.rs` | Light/dark/high contrast, accent, Mica Alt |
 
