@@ -97,6 +97,31 @@ fn unique_copy_dest(dst_dir: &Path, src: &Path) -> PathBuf {
     dst_dir.join(format!("{stem} - Copy ({}){ext}", std::process::id()))
 }
 
+/// Explorer's "keep both" naming: the incoming copy takes a number, starting at `(2)`, and the
+/// existing file is left alone. Distinct from [`unique_copy_dest`], which is the `- Copy` template
+/// used when a folder is pasted next to itself.
+fn numbered_copy_dest(dst_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+    let direct = dst_dir.join(name);
+    if std::fs::symlink_metadata(&direct).is_err() {
+        return direct;
+    }
+    let (stem, ext) = if is_dir {
+        (name, "")
+    } else {
+        match name.rfind('.') {
+            Some(i) if i > 0 => (&name[..i], &name[i..]),
+            _ => (name, ""),
+        }
+    };
+    for n in 2u32..100_000 {
+        let cand = dst_dir.join(format!("{stem} ({n}){ext}"));
+        if std::fs::symlink_metadata(&cand).is_err() {
+            return cand;
+        }
+    }
+    dst_dir.join(format!("{stem} ({}){ext}", std::process::id()))
+}
+
 fn collect_files(root_src: &Path, root_dst: &Path, out: &mut Vec<(PathBuf, PathBuf, u64)>) {
     let mut stack = vec![(root_src.to_path_buf(), root_dst.to_path_buf())];
     while let Some((sdir, ddir)) = stack.pop() {
@@ -138,6 +163,30 @@ fn collect_files(root_src: &Path, root_dst: &Path, out: &mut Vec<(PathBuf, PathB
     }
 }
 
+/// Splits planned pairs into files that can be copied right away and files whose destination name
+/// is already taken. Explorer starts the transfer and only asks about the clashes afterwards.
+fn partition_conflicts(
+    pairs: Vec<(PathBuf, PathBuf, u64)>,
+) -> (Vec<(PathBuf, PathBuf, u64)>, Vec<(PathBuf, PathBuf, u64)>) {
+    let mut clean = Vec::with_capacity(pairs.len());
+    let mut clash = Vec::new();
+    for pr in pairs {
+        if std::fs::symlink_metadata(&pr.1).is_ok() {
+            clash.push(pr);
+        } else {
+            clean.push(pr);
+        }
+    }
+    (clean, clash)
+}
+
+fn sum_bytes(pairs: &[(PathBuf, PathBuf, u64)]) -> u64 {
+    pairs
+        .iter()
+        .map(|(_, _, sz)| *sz)
+        .fold(0u64, u64::saturating_add)
+}
+
 /// Applies the conflict rules to files that a folder merge would overwrite: asks once per file
 /// (or uses the remembered choice). Skipped files are dropped from the list.
 fn resolve_pair_conflicts(
@@ -146,15 +195,19 @@ fn resolve_pair_conflicts(
     notifier: &Notifier,
 ) -> Vec<(PathBuf, PathBuf, u64)> {
     let mut out = Vec::with_capacity(pairs.len());
-    for (src, dst, sz) in pairs {
+    let queued = pairs.len();
+    for (i, (src, dst, sz)) in pairs.into_iter().enumerate() {
         if ctrl.is_cancelled() {
             break;
         }
-        if !dst.exists() {
+        // Still no entry at that name: nothing to ask about.
+        if std::fs::symlink_metadata(&dst).is_err() {
             out.push((src, dst, sz));
             continue;
         }
-        if let Some(target) = resolve_dest_conflict(&src, dst, false, ctrl, notifier) {
+        if let Some(target) =
+            resolve_dest_conflict(&src, dst, false, queued - i - 1, ctrl, notifier)
+        {
             out.push((src, target, sz));
         }
     }
@@ -162,12 +215,11 @@ fn resolve_pair_conflicts(
 }
 
 struct ProgressCtx {
+    totals: JobTotals,
     ctrl: Arc<JobControl>,
     done_bytes: Arc<AtomicU64>,
     last_reported: u64,
-    total_bytes: u64,
     done_files: Arc<AtomicUsize>,
-    total_files: usize,
     title: String,
     file_name: String,
     started: Instant,
@@ -208,25 +260,49 @@ unsafe extern "system" fn copy_progress_cb(
                 kind: ctx.ctrl.kind,
                 title: ctx.title.clone(),
                 current_file: ctx.file_name.clone(),
-                done_files: ctx.done_files.load(Ordering::Relaxed),
-                total_files: ctx.total_files,
-                done_bytes: done,
-                total_bytes: ctx.total_bytes,
+                done_files: ctx.totals.files_base + ctx.done_files.load(Ordering::Relaxed),
+                total_files: ctx.totals.total_files,
+                done_bytes: ctx.totals.bytes_base.saturating_add(done),
+                total_bytes: ctx.totals.total_bytes,
                 speed_bps: speed,
                 paused: ctx.ctrl.is_paused(),
-                indeterminate: ctx.total_bytes == 0,
+                indeterminate: ctx.totals.total_bytes == 0,
             }));
         }
     }
     COPYPROGRESSROUTINE_PROGRESS(0) // PROGRESS_CONTINUE
 }
 
+/// Cumulative progress base, so a job that copies first and asks about conflicts afterwards still
+/// shows one continuous progress bar instead of restarting it for the second batch.
+#[derive(Clone, Copy, Default)]
+struct JobTotals {
+    files_base: usize,
+    bytes_base: u64,
+    total_files: usize,
+    total_bytes: u64,
+}
+
+impl JobTotals {
+    /// Totals for a job made up of this one batch.
+    fn single(pairs: &[(PathBuf, PathBuf, u64)]) -> JobTotals {
+        JobTotals {
+            files_base: 0,
+            bytes_base: 0,
+            total_files: pairs.len(),
+            total_bytes: pairs
+                .iter()
+                .map(|(_, _, sz)| *sz)
+                .fold(0u64, u64::saturating_add),
+        }
+    }
+}
+
 struct CopyBatchCtx<'a> {
+    totals: JobTotals,
     ctrl: &'a Arc<JobControl>,
     done_bytes: &'a Arc<AtomicU64>,
     done_files: &'a Arc<AtomicUsize>,
-    total_files: usize,
-    total_bytes: u64,
     title: &'a str,
     started: Instant,
     notifier: &'a Notifier,
@@ -244,12 +320,11 @@ fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut ctx = ProgressCtx {
+        totals: batch.totals,
         ctrl: batch.ctrl.clone(),
         done_bytes: batch.done_bytes.clone(),
         last_reported: 0,
-        total_bytes: batch.total_bytes,
         done_files: batch.done_files.clone(),
-        total_files: batch.total_files,
         title: batch.title.to_string(),
         file_name,
         started: batch.started,
@@ -280,30 +355,53 @@ fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
             kind: batch.ctrl.kind,
             title: batch.title.to_string(),
             current_file: ctx.file_name.clone(),
-            done_files: df,
-            total_files: batch.total_files,
-            done_bytes: db,
-            total_bytes: batch.total_bytes,
+            done_files: batch.totals.files_base + df,
+            total_files: batch.totals.total_files,
+            done_bytes: batch.totals.bytes_base.saturating_add(db),
+            total_bytes: batch.totals.total_bytes,
             speed_bps: speed,
             paused: batch.ctrl.is_paused(),
-            indeterminate: batch.total_bytes == 0,
+            indeterminate: batch.totals.total_bytes == 0,
         }));
     }
     ok
+}
+
+/// FILETIME (100 ns ticks since 1601-01-01) of a path's modification time, 0 when unknown.
+fn filetime_of(path: &Path) -> u64 {
+    use std::time::UNIX_EPOCH;
+    /// Unix epoch to Windows FILETIME epoch, in 100 ns ticks.
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| EPOCH_DIFF + d.as_secs() * 10_000_000 + (d.subsec_nanos() as u64) / 100)
+        .unwrap_or(0)
 }
 
 fn resolve_dest_conflict(
     src: &Path,
     dst: PathBuf,
     same_folder_paste: bool,
+    remaining: usize,
     ctrl: &Arc<JobControl>,
     notifier: &Notifier,
 ) -> Option<PathBuf> {
-    if !dst.exists() {
+    // `symlink_metadata` rather than `exists`: a hidden, system or broken-link entry still holds
+    // the name, and Explorer warns about it.
+    if std::fs::symlink_metadata(&dst).is_err() {
         return Some(dst);
     }
+    let dst_name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     if same_folder_paste {
-        return dst.parent().map(|p| unique_copy_dest(p, src));
+        return dst
+            .parent()
+            .map(|p| unique_copy_dest(p, src))
+            .or_else(|| Some(numbered_copy_dest(&dst.parent()?, &dst_name, src.is_dir())));
     }
     let choice = match ctrl.remembered_conflict() {
         Some(c) => c,
@@ -314,11 +412,20 @@ fn resolve_dest_conflict(
                 .unwrap_or_default();
             let src_size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
             let dst_size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+            let dst_folder = dst
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             notifier.send(Msg::JobConflict(JobConflict {
                 id: ctrl.id,
                 file_name,
                 src_size,
                 dst_size,
+                src_mtime: filetime_of(src),
+                dst_mtime: filetime_of(&dst),
+                dst_folder,
+                remaining,
             }));
             ctrl.wait_conflict()?
         }
@@ -326,13 +433,16 @@ fn resolve_dest_conflict(
     match choice {
         ConflictChoice::Replace => Some(dst),
         ConflictChoice::Skip => None,
-        ConflictChoice::KeepBoth => dst.parent().map(|p| unique_copy_dest(p, src)),
+        // "Keep both" keeps the existing file at its name and numbers the incoming copy.
+        ConflictChoice::KeepBoth => dst
+            .parent()
+            .map(|p| numbered_copy_dest(p, &dst_name, src.is_dir())),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn copy_pairs_parallel(
     pairs: Vec<(PathBuf, PathBuf, u64)>,
+    totals: JobTotals,
     ctrl: &Arc<JobControl>,
     title: &str,
     notifier: &Notifier,
@@ -340,11 +450,6 @@ fn copy_pairs_parallel(
     if pairs.is_empty() {
         return true;
     }
-    let total_files = pairs.len();
-    let total_bytes: u64 = pairs
-        .iter()
-        .map(|(_, _, sz)| *sz)
-        .fold(0u64, u64::saturating_add);
     let done_bytes = Arc::new(AtomicU64::new(0));
     let done_files = Arc::new(AtomicUsize::new(0));
     let started = Instant::now();
@@ -358,21 +463,20 @@ fn copy_pairs_parallel(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        done_files: 0,
-        total_files,
-        done_bytes: 0,
-        total_bytes,
+        done_files: totals.files_base,
+        total_files: totals.total_files,
+        done_bytes: totals.bytes_base,
+        total_bytes: totals.total_bytes,
         speed_bps: 0,
         paused: false,
-        indeterminate: total_bytes == 0,
+        indeterminate: totals.total_bytes == 0,
     }));
 
     let batch = CopyBatchCtx {
+        totals,
         ctrl,
         done_bytes: &done_bytes,
         done_files: &done_files,
-        total_files,
-        total_bytes,
         title,
         started,
         notifier,
@@ -437,14 +541,34 @@ pub fn fast_copy(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "item".into());
             let raw_target = dst_dir.join(&name);
+            // Explorer's default ("Hide folder merge conflicts" is on) merges a folder pasted onto
+            // a folder of the same name instead of creating "X - Copy", and only asks about the
+            // individual files whose names clash inside it.
+            let mut merges = false;
             let target = if s.is_dir() {
-                if same_dir || raw_target.exists() {
+                if same_dir {
+                    // Pasting a folder next to itself is the one case Explorer renames.
                     unique_copy_dest(&dst_dir, s)
+                } else if raw_target.is_dir() {
+                    merges = true;
+                    raw_target
+                } else if raw_target.exists() {
+                    // A file sits where the folder would go: a plain name conflict. Replacing means
+                    // the blocking file is removed and the folder takes its name.
+                    match resolve_dest_conflict(s, raw_target.clone(), false, 0, &ctrl, &notifier) {
+                        Some(t) => {
+                            if t == raw_target {
+                                let _ = std::fs::remove_file(&raw_target);
+                            }
+                            t
+                        }
+                        None => continue,
+                    }
                 } else {
                     raw_target
                 }
             } else {
-                match resolve_dest_conflict(s, raw_target, same_dir, &ctrl, &notifier) {
+                match resolve_dest_conflict(s, raw_target, same_dir, 0, &ctrl, &notifier) {
                     Some(t) => t,
                     None => continue,
                 }
@@ -455,20 +579,60 @@ pub fn fast_copy(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 }
                 let before = pairs.len();
                 collect_files(s, &target, &mut pairs);
-                let fresh = pairs.split_off(before);
-                pairs.extend(resolve_pair_conflicts(fresh, &ctrl, &notifier));
                 let sz: u64 = pairs[before..]
                     .iter()
                     .map(|(_, _, b)| *b)
                     .fold(0u64, u64::saturating_add);
-                created_dirs.push((target, sz));
+                // A merged folder already held other files, so `sz` is not its size: leave it out
+                // rather than caching a wrong number (the folder's mtime changed, so the size cache
+                // misses and recomputes on demand).
+                if !merges {
+                    created_dirs.push((target, sz));
+                }
             } else {
                 let sz = std::fs::metadata(s).map(|m| m.len()).unwrap_or(0);
                 pairs.push((s.clone(), target, sz));
             }
         }
-        if !ctrl.is_cancelled() && !pairs.is_empty() {
-            let _ = copy_pairs_parallel(pairs, &ctrl, &title, &notifier);
+        // Explorer copies everything that needs no decision first, then asks about the name
+        // clashes: the transfer visibly starts, and cancelling at the question keeps the files
+        // already written.
+        let (clean, clashes) = partition_conflicts(pairs);
+        let clean_len = clean.len();
+        let clean_bytes = sum_bytes(&clean);
+        let all_bytes = clean_bytes.saturating_add(sum_bytes(&clashes));
+        if !ctrl.is_cancelled() && !clean.is_empty() {
+            let totals = JobTotals {
+                files_base: 0,
+                bytes_base: 0,
+                total_files: clean_len + clashes.len(),
+                total_bytes: all_bytes,
+            };
+            let _ = copy_pairs_parallel(clean, totals, &ctrl, &title, &notifier);
+        }
+        if !ctrl.is_cancelled() && !clashes.is_empty() {
+            let mut redo: Vec<(PathBuf, PathBuf, u64)> = Vec::with_capacity(clashes.len());
+            let queued = clashes.len();
+            for (i, (src, dst, sz)) in clashes.into_iter().enumerate() {
+                if ctrl.is_cancelled() {
+                    break;
+                }
+                if let Some(t) =
+                    resolve_dest_conflict(&src, dst, false, queued - i - 1, &ctrl, &notifier)
+                {
+                    redo.push((src, t, sz));
+                }
+            }
+            if !ctrl.is_cancelled() && !redo.is_empty() {
+                // Skipped files shrink the total so the bar can still reach 100%.
+                let totals = JobTotals {
+                    files_base: clean_len,
+                    bytes_base: clean_bytes,
+                    total_files: clean_len + redo.len(),
+                    total_bytes: clean_bytes.saturating_add(sum_bytes(&redo)),
+                };
+                let _ = copy_pairs_parallel(redo, totals, &ctrl, &title, &notifier);
+            }
         }
         let computed_sizes = if ctrl.is_cancelled() {
             Vec::new()
@@ -522,9 +686,28 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "item".into());
             let raw_target = dst_dir.join(&name);
-            let target = match resolve_dest_conflict(&s, raw_target, false, &ctrl, &notifier) {
-                Some(t) => t,
-                None => continue,
+            // As in Explorer's default, moving a folder onto a folder of the same name merges the
+            // two trees; only files whose names clash inside are asked about.
+            let mut merges = false;
+            let target = if is_dir && raw_target.is_dir() {
+                merges = true;
+                raw_target
+            } else if is_dir {
+                match resolve_dest_conflict(&s, raw_target.clone(), false, 0, &ctrl, &notifier) {
+                    Some(t) => {
+                        if t == raw_target {
+                            // Replacing a file with a folder: the file has to go first.
+                            let _ = std::fs::remove_file(&raw_target);
+                        }
+                        t
+                    }
+                    None => continue,
+                }
+            } else {
+                match resolve_dest_conflict(&s, raw_target, false, 0, &ctrl, &notifier) {
+                    Some(t) => t,
+                    None => continue,
+                }
             };
             // Fast path: atomic same-volume metadata rename (never pre-delete target!).
             let renamed = if std::fs::rename(&s, &target).is_ok() {
@@ -575,9 +758,16 @@ pub fn fast_move(srcs: Vec<PathBuf>, dst_dir: PathBuf, notifier: Notifier) {
                 .iter()
                 .map(|(_, _, b)| *b)
                 .fold(0u64, u64::saturating_add);
-            if copy_pairs_parallel(pairs, &ctrl, &title, &notifier) && !ctrl.is_cancelled() {
+            let totals = JobTotals::single(&pairs);
+            if copy_pairs_parallel(pairs, totals, &ctrl, &title, &notifier)
+                && !ctrl.is_cancelled()
+            {
                 if is_dir {
-                    computed_sizes.push((target, dir_sz));
+                    // `dir_sz` only counts the files this job moved, so it is not the size of a
+                    // folder that already existed and was merged into.
+                    if !merges {
+                        computed_sizes.push((target, dir_sz));
+                    }
                     if complete {
                         let _ = std::fs::remove_dir_all(&s);
                     }
@@ -630,6 +820,87 @@ mod path_rule_tests {
     fn same_folder_ignores_case_and_separators() {
         assert!(same_folder(Path::new(r"C:\Foo\"), Path::new("c:/foo")));
         assert!(!same_folder(Path::new(r"C:\Foo"), Path::new(r"C:\Foo\Bar")));
+    }
+
+    /// Explorer uses two different naming schemes: pasting next to itself gives `- Copy`, while
+    /// resolving a conflict with "keep both" numbers the incoming file starting at (2).
+    #[test]
+    fn numbered_copy_dest_starts_at_two_and_skips_taken_names() {
+        let dir = scratch("numbered");
+        let a = dir.join("report.txt");
+        // Free name is taken as-is: the numbering only starts once there is a clash.
+        assert_eq!(numbered_copy_dest(&dir, "report.txt", false), a);
+        std::fs::write(&a, b"x").unwrap();
+        assert_eq!(
+            numbered_copy_dest(&dir, "report.txt", false),
+            dir.join("report (2).txt")
+        );
+        std::fs::write(dir.join("report (2).txt"), b"x").unwrap();
+        assert_eq!(
+            numbered_copy_dest(&dir, "report.txt", false),
+            dir.join("report (3).txt")
+        );
+        // Extension stays outside the number, and folders get no extension at all.
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        assert_eq!(
+            numbered_copy_dest(&dir, "Photos", true),
+            dir.join("Photos (2)")
+        );
+        std::fs::write(dir.join("archive.tar.gz"), b"x").unwrap();
+        assert_eq!(
+            numbered_copy_dest(&dir, "archive.tar.gz", false),
+            dir.join("archive.tar (2).gz")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only names that actually exist may be treated as conflicts: the rest copy without asking.
+    #[test]
+    fn partition_conflicts_splits_on_existing_names() {
+        let dir = scratch("partition");
+        std::fs::write(dir.join("taken.txt"), b"x").unwrap();
+        let pairs = vec![
+            (PathBuf::from("a"), dir.join("taken.txt"), 1u64),
+            (PathBuf::from("b"), dir.join("free.txt"), 2u64),
+            (PathBuf::from("c"), dir.join("also-free.log"), 3u64),
+        ];
+        let (clean, clash) = partition_conflicts(pairs);
+        assert_eq!(clash.len(), 1, "only taken.txt clashes");
+        assert_eq!(clean.len(), 2);
+        assert_eq!(clean[0].1, dir.join("free.txt"));
+        assert_eq!(clean[1].1, dir.join("also-free.log"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Copying a folder onto a folder of the same name merges instead of creating "X - Copy",
+    /// which is Explorer's default behaviour.
+    #[test]
+    fn merge_target_is_the_existing_folder_not_a_copy_name() {
+        let dir = scratch("merge");
+        let src = dir.join("src").join("Project");
+        let dst_parent = dir.join("dst");
+        std::fs::create_dir_all(src.join("docs")).unwrap();
+        std::fs::write(src.join("readme.md"), b"new").unwrap();
+        std::fs::write(src.join("docs").join("a.txt"), b"a").unwrap();
+        let existing = dst_parent.join("Project");
+        std::fs::create_dir_all(existing.join("src")).unwrap();
+        std::fs::write(existing.join("keep.txt"), b"keep").unwrap();
+
+        // The same relative paths collect into the existing folder.
+        let mut pairs = Vec::new();
+        collect_files(&src, &existing, &mut pairs);
+        let dsts: Vec<PathBuf> = pairs.iter().map(|(_, d, _)| d.clone()).collect();
+        assert!(dsts.contains(&existing.join("readme.md")), "{dsts:?}");
+        assert!(
+            !dsts.iter().any(|p| p.to_string_lossy().contains(" - Copy")),
+            "merge must not rename the folder: {dsts:?}"
+        );
+        // Pre-existing files that are not in the source survive untouched.
+        let (clean, clash) = partition_conflicts(pairs);
+        assert!(clash.is_empty(), "only readme.md could clash and it is new here");
+        assert_eq!(clean.len(), 2);
+        assert!(existing.join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

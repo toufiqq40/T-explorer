@@ -71,6 +71,15 @@ pub struct Geometry {
 
 const HQ: f32 = 4.0; // corner radius used throughout (Fluent "control" radius)
 
+/// Conflict cards show a file's date, but a missing/unreadable version has no timestamp to offer.
+fn fmt_mtime(ft: u64) -> String {
+    if ft == 0 {
+        "\u{2014}".to_string()
+    } else {
+        crate::platform::format_date(ft)
+    }
+}
+
 impl App {
     fn hit(&mut self, r: Rect, h: Hit) {
         self.hits.push((r, h));
@@ -2372,7 +2381,7 @@ impl App {
 
         let card_w = 480.0f32.min((w - 32.0).max(240.0));
         let conf_h = if self.active_conflict.is_some() {
-            164.0
+            212.0
         } else {
             0.0
         };
@@ -2403,34 +2412,67 @@ impl App {
 
         // Centered conflict resolution prompt.
         if let Some(conf) = self.active_conflict.clone() {
-            let ch = 164.0;
+            let ch = 212.0;
             let card = Rect::xywh(left_x, cur_y, card_w, ch);
             s.round(card.offset(0.0, 6.0), 10.0, rgba(0, 0, 0, 0.48));
             s.round(card, 10.0, bg);
             s.stroke(card, 10.0, 1.0, rgba(245, 190, 65, 0.62));
             self.hit(card, Hit::None);
 
+            // Wording follows Explorer's "Replace or Skip Files" dialog, including its plural
+            // forms once more than one conflict is queued.
             s.text(
-                Rect::new(card.l + 18.0, card.t + 14.0, card.r - 18.0, card.t + 36.0),
-                format!("Replace or skip \"{}\"", conf.file_name),
+                Rect::new(card.l + 18.0, card.t + 12.0, card.r - 18.0, card.t + 32.0),
+                "Replace or Skip Files",
                 Font::UiSemibold,
                 th.text,
                 Align::Left,
             );
-            let sub = format!(
-                "Source: {}   ·   Existing: {}",
+            // Explorer names the clashing file here regardless of how many conflicts are queued;
+            // only its command rows change to the plural forms.
+            let head = format!("The destination already has a file named \"{}\"", conf.file_name);
+            s.text(
+                Rect::new(card.l + 18.0, card.t + 34.0, card.r - 18.0, card.t + 52.0),
+                head,
+                Font::Small,
+                th.text,
+                Align::Left,
+            );
+            let existing = if conf.dst_folder.is_empty() {
+                format!(
+                    "Existing: {}  \u00b7  {}",
+                    crate::everything_ipc::format_size(conf.dst_size),
+                    fmt_mtime(conf.dst_mtime),
+                )
+            } else {
+                format!(
+                    "Existing in \"{}\": {}  \u00b7  {}",
+                    conf.dst_folder,
+                    crate::everything_ipc::format_size(conf.dst_size),
+                    fmt_mtime(conf.dst_mtime),
+                )
+            };
+            let incoming = format!(
+                "Incoming: {}  \u00b7  {}",
                 crate::everything_ipc::format_size(conf.src_size),
-                crate::everything_ipc::format_size(conf.dst_size),
+                fmt_mtime(conf.src_mtime),
             );
             s.text(
-                Rect::new(card.l + 18.0, card.t + 38.0, card.r - 18.0, card.t + 56.0),
-                sub,
+                Rect::new(card.l + 18.0, card.t + 56.0, card.r - 18.0, card.t + 72.0),
+                existing,
+                Font::Small,
+                th.text_dim,
+                Align::Left,
+            );
+            s.text(
+                Rect::new(card.l + 18.0, card.t + 72.0, card.r - 18.0, card.t + 88.0),
+                incoming,
                 Font::Small,
                 th.text_dim,
                 Align::Left,
             );
 
-            let cb_r = Rect::xywh(card.l + 18.0, card.t + 68.0, card_w - 36.0, 24.0);
+            let cb_r = Rect::xywh(card.l + 18.0, card.t + 88.0, card_w - 36.0, 22.0);
             let box_r = Rect::xywh(cb_r.l, cb_r.t + 4.0, 15.0, 15.0);
             if self.conflict_apply_all {
                 s.round(box_r, 3.0, th.accent);
@@ -2440,24 +2482,37 @@ impl App {
             }
             s.text(
                 Rect::new(box_r.r + 8.0, cb_r.t, cb_r.r, cb_r.b),
-                "Do this for all remaining conflicts",
+                "Do this for all conflicts",
                 Font::Small,
                 th.text_dim,
                 Align::Left,
             );
             self.hit(cb_r, Hit::ConflictApplyAll);
 
-            let bw = (card_w - 36.0 - 16.0) / 3.0;
-            let by = card.b - 48.0;
+            let plural = conf.remaining > 0;
+            // Explorer lists its three commands as full-width rows, which also gives the long
+            // labels room that three side-by-side buttons never have.
+            let row_w = card_w - 36.0;
+            let first_row = card.t + 116.0;
             for (idx, (choice, lbl)) in [
-                (crate::ops::ConflictChoice::Replace, "Replace"),
-                (crate::ops::ConflictChoice::Skip, "Skip"),
-                (crate::ops::ConflictChoice::KeepBoth, "Keep both"),
+                (
+                    crate::ops::ConflictChoice::Replace,
+                    if plural {
+                        "Replace the files in the destination"
+                    } else {
+                        "Replace the file in the destination"
+                    },
+                ),
+                (
+                    crate::ops::ConflictChoice::Skip,
+                    if plural { "Skip these files" } else { "Skip this file" },
+                ),
+                (crate::ops::ConflictChoice::KeepBoth, "Keep both files"),
             ]
             .into_iter()
             .enumerate()
             {
-                let br = Rect::xywh(card.l + 18.0 + idx as f32 * (bw + 8.0), by, bw, 32.0);
+                let br = Rect::xywh(card.l + 18.0, first_row + idx as f32 * 30.0, row_w, 26.0);
                 let hit = Hit::ConflictChoice(conf.id, choice);
                 let primary = idx == 0;
                 let fill = if primary {
@@ -2469,14 +2524,14 @@ impl App {
                 } else if self.hover == hit {
                     th.item_hover
                 } else {
-                    rgba(128, 128, 128, 0.14)
+                    rgba(128, 128, 128, 0.12)
                 };
                 s.round(br, 5.0, fill);
                 if !primary {
                     s.stroke(br, 5.0, 1.0, th.divider);
                 }
                 s.text(
-                    br,
+                    Rect::new(br.l + 12.0, br.t, br.r - 12.0, br.b),
                     lbl,
                     Font::Small,
                     if primary {
@@ -2484,7 +2539,7 @@ impl App {
                     } else {
                         th.text
                     },
-                    Align::Center,
+                    Align::Left,
                 );
                 self.hit(br, hit);
             }

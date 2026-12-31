@@ -1075,12 +1075,7 @@ impl App {
                 self.conflict_apply_all = !self.conflict_apply_all;
             }
             Hit::ConflictChoice(id, choice) => {
-                let apply_all = self.conflict_apply_all;
-                self.active_conflict = None;
-                self.conflict_apply_all = false;
-                if let Some(ctrl) = crate::ops::get(id) {
-                    ctrl.resolve_conflict(choice, apply_all);
-                }
+                self.answer_conflict(id, choice);
             }
             Hit::CtxBackdrop => {
                 self.ctx_menu = None;
@@ -1880,6 +1875,27 @@ impl App {
 
     fn on_key(&mut self, vk: u32, mods: Mods) {
         self.tooltip = None;
+        // Explorer's "Replace or Skip Files" dialog answers to Enter (its default command is
+        // "Replace the file in the destination") and to Escape, which cancels the whole operation
+        // rather than just this one file.
+        if let Some(conf) = self.active_conflict.clone() {
+            match vk {
+                VK_RETURN => {
+                    self.answer_conflict(conf.id, crate::ops::ConflictChoice::Replace);
+                    return;
+                }
+                VK_ESCAPE => {
+                    self.active_conflict = None;
+                    self.conflict_apply_all = false;
+                    if let Some(ctrl) = crate::ops::get(conf.id) {
+                        ctrl.cancel();
+                    }
+                    self.invalidate();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.confirm_ext.is_some() {
             match vk {
                 VK_RETURN => {
@@ -3766,6 +3782,18 @@ impl App {
         }
         self.effects
             .push(Effect::FileOp(Op::Rename(e.path.clone(), new)));
+    }
+
+    /// Applies the user's choice to a pending copy/move conflict, honouring the
+    /// "Do this for all conflicts" checkbox exactly like Explorer's dialog does.
+    fn answer_conflict(&mut self, id: u64, choice: crate::ops::ConflictChoice) {
+        let apply_all = self.conflict_apply_all;
+        self.active_conflict = None;
+        self.conflict_apply_all = false;
+        if let Some(ctrl) = crate::ops::get(id) {
+            ctrl.resolve_conflict(choice, apply_all);
+        }
+        self.invalidate();
     }
 
     pub fn delete_selection(&mut self, permanent: bool) {
