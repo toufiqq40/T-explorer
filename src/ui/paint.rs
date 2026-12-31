@@ -2485,7 +2485,10 @@ impl App {
         );
         s.text(
             Rect::new(card.l + 18.0, card.t + 34.0, card.r - 18.0, card.t + 52.0),
-            format!("The destination already has a file named \"{}\"", conf.file_name),
+            format!(
+                "The destination already has a file named \"{}\"",
+                conf.file_name
+            ),
             Font::Small,
             th.text_dim,
             Align::Left,
@@ -2612,7 +2615,13 @@ impl App {
                 th.accent.with_alpha(0.86)
             },
         );
-        s.text(go_r, "Continue", Font::Small, rgba(255, 255, 255, 1.0), Align::Center);
+        s.text(
+            go_r,
+            "Continue",
+            Font::Small,
+            rgba(255, 255, 255, 1.0),
+            Align::Center,
+        );
         self.hit(go_r, Hit::ConflictContinue);
         let cancel_hover = self.hover == Hit::ConflictCompareCancel;
         s.round(
@@ -2913,8 +2922,7 @@ impl App {
                     ),
                 ];
                 for (idx, (hit, lbl, primary)) in rows.into_iter().enumerate() {
-                    let br =
-                        Rect::xywh(card.l + 18.0, first_row + idx as f32 * 30.0, row_w, 26.0);
+                    let br = Rect::xywh(card.l + 18.0, first_row + idx as f32 * 30.0, row_w, 26.0);
                     let fill = if primary {
                         if self.hover == hit {
                             th.accent
