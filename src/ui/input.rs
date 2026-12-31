@@ -1244,6 +1244,16 @@ impl App {
                 ));
                 self.effects.push(Effect::SaveConfig);
             }
+            Hit::SettingsHotkeyClipboardToggle => {
+                self.cfg.hotkey_clipboard = !self.cfg.hotkey_clipboard;
+                crate::tray::apply_hotkeys(self.cfg.hotkey_clipboard, self.cfg.hotkey_emoji);
+                self.effects.push(Effect::SaveConfig);
+            }
+            Hit::SettingsHotkeyEmojiToggle => {
+                self.cfg.hotkey_emoji = !self.cfg.hotkey_emoji;
+                crate::tray::apply_hotkeys(self.cfg.hotkey_clipboard, self.cfg.hotkey_emoji);
+                self.effects.push(Effect::SaveConfig);
+            }
             Hit::SettingsDefaultToggle => {
                 let target = !self.default_explorer;
                 match crate::default_handler::set_default_explorer(target) {
@@ -4028,7 +4038,7 @@ impl App {
             if self.tab().loc == Location::Gallery {
                 self.remove_paths_from_views(&paths);
             }
-            // Normal Delete: send instantly to T-explorer's own Recycle Bin.
+            // Normal Delete: the system Recycle Bin, the same folder Explorer shows.
             self.effects.push(Effect::TrashMove(paths));
         }
     }
