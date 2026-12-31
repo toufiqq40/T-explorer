@@ -34,6 +34,7 @@ Explorer with zero UI frameworks, zero DLL injection, and real Windows shell int
 | `store.rs` | The `thumbs26.db` format |
 | `shell.rs` | Shell context menus, `IFileOperation`, clipboard, properties, OLE drag & drop |
 | `watch.rs` | `ReadDirectoryChangesW` live refresh |
+| `tray.rs` | Global `WH_KEYBOARD_LL` hook for `Win+V` / `Win+.`; uninstalled when both Settings switches are off |
 | `clipboard.rs` | Global `Win+V` clipboard history overlay (text, images & `Win+PrtSc` screenshots only — strictly excludes files/folders) |
 | `emoji_picker.rs` | Global `Win+.` color emoji & kaomoji picker via DirectWrite + `SendInput` Unicode typing |
 | `tray.rs` | System tray icon (`Shell_NotifyIconW`) + in-process `WH_KEYBOARD_LL` hotkey hook |
