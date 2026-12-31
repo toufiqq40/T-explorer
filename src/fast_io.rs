@@ -921,7 +921,7 @@ mod path_rule_tests {
                     asked = true;
                     assert_eq!(l.file_name, "held.txt");
                     if let Some(ctrl) = ops::get(l.id) {
-                        ctrl.resolve_locked(LockAction::Skip);
+                        ctrl.resolve_locked(LockAction::Skip, false);
                     }
                 }
                 Msg::JobDone { .. } => finished = true,

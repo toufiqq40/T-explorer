@@ -858,7 +858,7 @@ fn tar_skip_existing(
         let Some(rel) = safe_rel_path(&name) else {
             continue;
         };
-        let target = dest_dir.join(rel);
+        let target = dest_dir.join(&rel);
         if std::fs::symlink_metadata(&target).is_ok() {
             if first.is_none() {
                 first = Some(rel.to_string_lossy().into_owned());
