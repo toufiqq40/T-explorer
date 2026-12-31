@@ -598,6 +598,10 @@ fn extract_zip_parallel(
         }
     }
 
+    // Explorer writes what it can first and only then asks about names the destination already
+    // holds, so a pending answer never delays files that were free to extract.
+    files.sort_by_key(|(_, dst)| usize::from(std::fs::symlink_metadata(dst).is_err()));
+
     let mut sorted_dirs: Vec<PathBuf> = dirs_to_make.into_iter().collect();
     sorted_dirs.sort_by_key(|p| p.as_os_str().len());
     for d in sorted_dirs {
@@ -703,6 +707,7 @@ fn extract_zip_parallel(
                 let cur_name = current_name.clone();
                 let err_flag = had_error.clone();
                 let ctrl = ctrl.clone();
+                let notifier = notifier.clone();
                 scope.spawn(move || {
                     lower_thread_priority();
                     let Ok(mut zf) = File::open(zip_path) else {
@@ -714,7 +719,48 @@ fn extract_zip_parallel(
                             return;
                         }
                         let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                        let Some((item, dst)) = next else { break };
+                        let Some((item, mut dst)) = next else { break };
+                        // A name the destination already holds is Explorer's "Replace or Skip
+                        // Files" question; "Do this for all conflicts" answers the rest silently.
+                        if std::fs::symlink_metadata(&dst).is_ok() {
+                            let file_name = dst
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let remaining = q.lock().unwrap_or_else(|e| e.into_inner()).len();
+                            // `ask_conflict` serializes the question across the job's workers, so
+                            // parallel extraction can still ask about one file at a time while the
+                            // writes themselves stay concurrent.
+                            let decision = crate::fast_io::ask_conflict(
+                                &ctrl,
+                                &notifier,
+                                file_name.clone(),
+                                item.uncompressed,
+                                dos_to_filetime(item.dos_date, item.dos_time),
+                                &dst,
+                                remaining,
+                            );
+                            match decision {
+                                Some(ops::ConflictChoice::Skip) => {
+                                    // A skipped item still uses its share of the progress bar.
+                                    db.fetch_add(item.uncompressed, Ordering::Relaxed);
+                                    df.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                Some(ops::ConflictChoice::KeepBoth) => {
+                                    let Some(parent) =
+                                        dst.parent().map(|p| p.to_path_buf())
+                                    else {
+                                        break;
+                                    };
+                                    dst =
+                                        crate::fast_io::numbered_copy_dest(&parent, &file_name, false);
+                                }
+                                Some(ops::ConflictChoice::Replace) => {}
+                                // The job was cancelled while the question was open.
+                                None => return,
+                            }
+                        }
                         if let Some(name) = dst.file_name() {
                             *cur_name.lock().unwrap_or_else(|e| e.into_inner()) =
                                 name.to_string_lossy().into_owned();
@@ -2349,11 +2395,11 @@ mod rewrite_safety_tests {
             Notifier::new(tx),
         );
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(Msg::ZipError { error, .. }) => assert!(
-                error.contains("already exists"),
-                "unexpected refusal: {error}"
-            ),
-            other => panic!("expected a refusal, got {other:?}"),
+            Ok(Msg::ZipError { error, .. }) => {
+                assert!(error.contains("already exists"), "unexpected refusal: {error}")
+            }
+            Ok(_) => panic!("expected a refusal, got a change message"),
+            Err(_) => panic!("the rename thread never reported"),
         }
         assert_eq!(
             names_of(&zip),
@@ -2371,7 +2417,8 @@ mod rewrite_safety_tests {
         );
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(Msg::ZipChanged(_)) => {}
-            other => panic!("expected success, got {other:?}"),
+            Ok(_) => panic!("expected success, got another message"),
+            Err(_) => panic!("the rename thread never reported"),
         }
         assert_eq!(names_of(&zip), vec!["b.txt".to_string()]);
         let _ = std::fs::remove_dir_all(zip.parent().unwrap());
@@ -2393,7 +2440,8 @@ mod rewrite_safety_tests {
         );
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(Msg::ZipChanged(_)) => {}
-            other => panic!("expected a merge, got {other:?}"),
+            Ok(_) => panic!("expected a merge, got another message"),
+            Err(_) => panic!("the rename thread never reported"),
         }
         let names = names_of(&zip);
         assert_eq!(
@@ -2405,6 +2453,32 @@ mod rewrite_safety_tests {
         );
         assert!(names.contains(&"keep/z.txt".to_string()));
         let _ = std::fs::remove_dir_all(zip.parent().unwrap());
+    }
+
+    /// Extracting over an existing file goes through Explorer's question: Skip leaves the old
+    /// file alone, Replace overwrites it in place.
+    #[test]
+    fn extract_conflict_follows_the_users_answer() {
+        for (choice, want) in [
+            (ops::ConflictChoice::Skip, &b"original"[..]),
+            (ops::ConflictChoice::Replace, &b"incoming"[..]),
+        ] {
+            let zip = tmp_zip("extract-clash");
+            zip_with(&zip, &[("a.txt", b"incoming")], &[]);
+            let out = zip.parent().unwrap().join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            let existing = out.join("a.txt");
+            std::fs::write(&existing, b"original").unwrap();
+
+            let ctrl = JobControl::new(JobKind::Extract);
+            ctrl.resolve_conflict(choice, true);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let outcome = extract_zip_parallel(&zip, &out, &ctrl, "Extracting", &Notifier::new(tx));
+            assert!(matches!(outcome, ExtractOutcome::Done(_)));
+            assert_eq!(std::fs::read(&existing).unwrap(), want, "{choice:?}");
+            let _ = std::fs::remove_dir_all(&out);
+            let _ = std::fs::remove_file(&zip);
+        }
     }
 
     #[test]

@@ -35,6 +35,10 @@ pub struct JobControl {
     pub paused: AtomicBool,
     pub cancelled: AtomicBool,
     conflict: (Mutex<ConflictSlot>, Condvar),
+    /// Serializes the conflict dialog across the worker threads of one job. The UI keeps a single
+    /// card, so two threads asking at once would overwrite one another and leave the loser waiting
+    /// on a question that is no longer on screen.
+    conflict_gate: Mutex<()>,
 }
 
 impl JobControl {
@@ -45,6 +49,7 @@ impl JobControl {
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             conflict: (Mutex::new(ConflictSlot::default()), Condvar::new()),
+            conflict_gate: Mutex::new(()),
         });
         register(ctrl.clone());
         ctrl
@@ -67,6 +72,16 @@ impl JobControl {
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
         !self.is_cancelled()
+    }
+
+    /// Runs one Explorer conflict question for this job, alone and to completion. Pass the answer
+    /// through `ask_conflict`; never ask from two threads at once.
+    pub fn with_conflict_gate<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _gate = self
+            .conflict_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f()
     }
 
     /// Returns the remembered conflict decision if the user selected "Apply to all".

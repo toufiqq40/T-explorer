@@ -100,7 +100,7 @@ fn unique_copy_dest(dst_dir: &Path, src: &Path) -> PathBuf {
 /// Explorer's "keep both" naming: the incoming copy takes a number, starting at `(2)`, and the
 /// existing file is left alone. Distinct from [`unique_copy_dest`], which is the `- Copy` template
 /// used when a folder is pasted next to itself.
-fn numbered_copy_dest(dst_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+pub(crate) fn numbered_copy_dest(dst_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
     let direct = dst_dir.join(name);
     if std::fs::symlink_metadata(&direct).is_err() {
         return direct;
@@ -380,7 +380,7 @@ fn filetime_of(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn resolve_dest_conflict(
+pub(crate) fn resolve_dest_conflict(
     src: &Path,
     dst: PathBuf,
     same_folder_paste: bool,
@@ -403,33 +403,16 @@ fn resolve_dest_conflict(
             .map(|p| unique_copy_dest(p, src))
             .or_else(|| Some(numbered_copy_dest(&dst.parent()?, &dst_name, src.is_dir())));
     }
-    let choice = match ctrl.remembered_conflict() {
-        Some(c) => c,
-        None => {
-            let file_name = dst
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let src_size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-            let dst_size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
-            let dst_folder = dst
-                .parent()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            notifier.send(Msg::JobConflict(JobConflict {
-                id: ctrl.id,
-                file_name,
-                src_size,
-                dst_size,
-                src_mtime: filetime_of(src),
-                dst_mtime: filetime_of(&dst),
-                dst_folder,
-                remaining,
-            }));
-            ctrl.wait_conflict()?
-        }
-    };
+    let src_size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    let choice = ask_conflict(
+        ctrl,
+        notifier,
+        dst_name.clone(),
+        src_size,
+        filetime_of(src),
+        &dst,
+        remaining,
+    )?;
     match choice {
         ConflictChoice::Replace => Some(dst),
         ConflictChoice::Skip => None,
@@ -438,6 +421,44 @@ fn resolve_dest_conflict(
             .parent()
             .map(|p| numbered_copy_dest(p, &dst_name, src.is_dir())),
     }
+}
+
+/// Shows Explorer's "Replace or Skip Files" prompt for one destination name and returns the
+/// answer, or `None` when the job was cancelled. Shared by the copy engine and archive extraction
+/// so both ask the same question in the same words.
+pub(crate) fn ask_conflict(
+    ctrl: &Arc<JobControl>,
+    notifier: &Notifier,
+    file_name: String,
+    src_size: u64,
+    src_mtime: u64,
+    dst: &Path,
+    remaining: usize,
+) -> Option<ConflictChoice> {
+    // One question per job at a time, so a parallel worker never answers a card that the UI has
+    // already replaced with another file's.
+    ctrl.with_conflict_gate(|| {
+        if let Some(c) = ctrl.remembered_conflict() {
+            return Some(c);
+        }
+        let dst_size = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+        let dst_folder = dst
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        notifier.send(Msg::JobConflict(JobConflict {
+            id: ctrl.id,
+            file_name,
+            src_size,
+            dst_size,
+            src_mtime,
+            dst_mtime: filetime_of(dst),
+            dst_folder,
+            remaining,
+        }));
+        ctrl.wait_conflict()
+    })
 }
 
 fn copy_pairs_parallel(
