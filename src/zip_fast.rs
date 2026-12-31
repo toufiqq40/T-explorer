@@ -794,6 +794,111 @@ fn extract_zip_parallel(
     ExtractOutcome::Done(done_bytes.load(Ordering::Relaxed))
 }
 
+/// Lists an archive's member names with tar.exe, so the fallback path can tell which destination
+/// files it is about to overwrite. Read-only, and any failure (no tar, unreadable archive, odd
+/// output) simply means no question is asked and the extraction proceeds as it always did.
+fn tar_members(zip_path: &Path) -> Option<Vec<String>> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let tar = find_tar_exe();
+    if !tar.exists() {
+        return None;
+    }
+    let mut child = std::process::Command::new(&tar)
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("-tf")
+        .arg(zip_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // Drain the pipe before waiting: a long listing would otherwise fill it and wedge tar.
+    let mut raw = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut raw);
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let names: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if names.is_empty() {
+        None
+    } else {
+        Some(names)
+    }
+}
+
+/// Explorer asks about files an extraction would overwrite. tar.exe cannot be interrupted per
+/// file, so the question is asked once for the archive and the answer is expressed as tar's own
+/// `--skip-old-files`. Returns true when existing files must be left alone.
+fn tar_skip_existing(zip_path: &Path, dest_dir: &Path, ctrl: &Arc<JobControl>, notifier: &Notifier) -> bool {
+    let Some(members) = tar_members(zip_path) else {
+        return false;
+    };
+    let mut first: Option<String> = None;
+    let mut more = 0usize;
+    for name in members {
+        // Folders merge, exactly as they do in Explorer, so they are not a conflict.
+        if name.ends_with('/') {
+            continue;
+        }
+        let Some(rel) = safe_rel_path(&name) else {
+            continue;
+        };
+        let target = dest_dir.join(rel);
+        if std::fs::symlink_metadata(&target).is_ok() {
+            if first.is_none() {
+                first = Some(rel.to_string_lossy().into_owned());
+            } else {
+                more += 1;
+            }
+        }
+    }
+    let Some(file_name) = first else {
+        return false;
+    };
+    let target = dest_dir.join(&file_name);
+    let answer = ctrl.with_conflict_gate(|| {
+        if let Some(c) = ctrl.remembered_conflict() {
+            return Some(c);
+        }
+        notifier.send(Msg::JobConflict(crate::ops::JobConflict {
+            id: ctrl.id,
+            file_name,
+            src_size: 0,
+            dst_size: std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0),
+            // The member's own date and size are inside the archive, which this path does not
+            // parse; Explorer's "—" is used rather than inventing a number.
+            src_mtime: 0,
+            dst_mtime: crate::fast_io::filetime_of(&target),
+            dst_folder: dest_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            src_label: zip_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            remaining: more,
+            no_keep_both: true,
+        }));
+        ctrl.wait_conflict()
+    });
+    match answer {
+        Some(ops::ConflictChoice::Replace) => false,
+        // Skip (and Cancel, which behaves as skip here) leaves every existing file untouched.
+        _ => true,
+    }
+}
+
 /// Extracts an archive rapidly on a background thread:
 /// - `.zip`: parallel pure-Rust `zlib-rs` SIMD decompression across CPU cores
 /// - Other archives (`.7z`, `.rar`, `.tar`, `.gz`, ...): native `System32\tar.exe`
@@ -861,14 +966,23 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
             let _ = std::fs::create_dir_all(&dest_dir);
             let tar = find_tar_exe();
             let mut ok = false;
-            if tar.exists() {
+            // Ask before this path overwrites anything: tar.exe cannot prompt per file itself.
+            let skip_old = tar_skip_existing(&zip_path, &dest_dir, &ctrl, &notifier);
+            if tar.exists() && !ctrl.is_cancelled() {
                 let baseline = crate::fs::calc_folder_size(&dest_dir, &ctrl.cancelled);
+                // Long option first: it is unambiguous for bsdtar's parser wherever else it lands.
+                let mut tar_args: Vec<std::ffi::OsString> = Vec::new();
+                if skip_old {
+                    // bsdtar's own flag for Explorer's "Skip this file", applied across the run.
+                    tar_args.push("--skip-old-files".into());
+                }
+                tar_args.push("-xf".into());
+                tar_args.push(zip_path.clone().into_os_string());
+                tar_args.push("-C".into());
+                tar_args.push(dest_dir.clone().into_os_string());
                 if let Ok(mut child) = std::process::Command::new(&tar)
                     .creation_flags(CREATE_NO_WINDOW)
-                    .args(["-xf"])
-                    .arg(&zip_path)
-                    .args(["-C"])
-                    .arg(&dest_dir)
+                    .args(&tar_args)
                     .spawn()
                 {
                     let mut last_poll = Instant::now();
@@ -922,9 +1036,12 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
                     .env("TEX_ZIP", &zip_path)
                     .env("TEX_DEST", &dest_dir)
                     .args([
-                        "-NoProfile",
-                        "-Command",
-                        "Expand-Archive -LiteralPath $env:TEX_ZIP -DestinationPath $env:TEX_DEST -Force",
+                        "-NoProfile".to_string(),
+                        "-Command".to_string(),
+                        format!(
+                            "Expand-Archive -LiteralPath $env:TEX_ZIP -DestinationPath $env:TEX_DEST{}",
+                            if skip_old { "" } else { " -Force" }
+                        ),
                     ])
                     .status();
             }
@@ -1906,7 +2023,9 @@ pub fn zip_rename(
             notifier.send(Msg::ZipError {
                 zip: zip_path,
                 error: format!(
-                    "There is already an item named \"{new_name}\" here, and it is the other kind."
+                    "There is already {} with the same name as the {} name you specified.",
+                    if victim_is_dir { "a folder" } else { "a file" },
+                    if is_dir { "folder" } else { "file" },
                 ),
             });
             return;
@@ -2387,6 +2506,29 @@ mod rewrite_safety_tests {
 
     /// Renaming onto a name another file already holds is refused until the user says replace,
     /// and then the replaced entry is gone instead of leaving two items with one name.
+    /// The tar.exe fallback needs the member list to know what it is about to overwrite. If the
+    /// runner has no tar.exe, or cannot read the archive, the helper must say so quietly rather
+    /// than blocking or inventing a list.
+    #[test]
+    fn tar_members_lists_the_archive_without_running_it() {
+        let zip = tmp_zip("tar-list");
+        zip_with(&zip, &[("one.txt", b"1"), ("dir/two.txt", b"22")], &[]);
+        match tar_members(&zip) {
+            Some(names) => {
+                assert!(
+                    names.iter().any(|n| n.trim_end_matches('/') == "one.txt"),
+                    "missing one.txt in {names:?}"
+                );
+                assert!(
+                    names.iter().any(|n| n.trim_end_matches('/') == "dir/two.txt"),
+                    "missing dir/two.txt in {names:?}"
+                );
+            }
+            None => eprintln!("tar.exe unavailable on this runner; listing check skipped"),
+        }
+        let _ = std::fs::remove_dir_all(zip.parent().unwrap());
+    }
+
     #[test]
     fn zip_rename_onto_a_file_needs_permission_then_replaces() {
         let zip = tmp_zip("rename-clash");
