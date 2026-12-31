@@ -1742,7 +1742,7 @@ pub fn empty_recycle_bin(hwnd: HWND, silent: bool) -> Result<()> {
         let r = SHEmptyRecycleBinW(Some(hwnd), PCWSTR::null(), flags);
         match r {
             Ok(()) => Ok(()),
-            Err(e) if e.code().0 == 0x8007_0091 => Ok(()),
+            Err(e) if e.code().0 == 0x8007_0091u32 as i32 => Ok(()),
             Err(e) => Err(e),
         }
     }
