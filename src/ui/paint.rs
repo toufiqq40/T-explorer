@@ -2910,7 +2910,11 @@ impl App {
         let mut cur_y = ((h - total_h) * 0.5).max(48.0);
 
         // Centered conflict resolution prompt.
-        if let Some(conf) = self.active_conflict.clone().filter(|_| self.active_locked.is_none()) {
+        if let Some(conf) = self
+            .active_conflict
+            .clone()
+            .filter(|_| self.active_locked.is_none())
+        {
             // The compare view needs room for both file panels; Explorer grows too.
             let ch = if self.conflict_compare { 250.0 } else { 212.0 };
             let card = Rect::xywh(left_x, cur_y, card_w, ch);

@@ -372,10 +372,9 @@ fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
                 if !matches!(code, 32 | 33) || batch.ctrl.is_cancelled() {
                     break 'copy false;
                 }
-                let remaining = batch
-                    .totals
-                    .total_files
-                    .saturating_sub(batch.totals.files_base + batch.done_files.load(Ordering::Relaxed));
+                let remaining = batch.totals.total_files.saturating_sub(
+                    batch.totals.files_base + batch.done_files.load(Ordering::Relaxed),
+                );
                 match ask_locked(batch, src, remaining) {
                     LockAction::Retry => continue 'copy,
                     LockAction::Cancel => {
