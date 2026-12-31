@@ -79,6 +79,8 @@ pub enum Msg {
     JobProgress(crate::ops::JobProgress),
     /// A file conflict requiring user choice (Replace / Skip / Keep both).
     JobConflict(crate::ops::JobConflict),
+    /// A file another program has open: Explorer offers Try again / Skip / Cancel.
+    JobLocked(crate::ops::JobLocked),
     /// A background job completed (or was cancelled/failed).
     JobDone {
         id: u64,

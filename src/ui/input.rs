@@ -1014,23 +1014,11 @@ impl App {
             }
             Hit::ExtWarnYes => {
                 if let Some((path, new_name, _)) = self.confirm_ext.take() {
-                    self.tab_mut().pending_select = Some((new_name.clone(), false));
-                    if let Location::Zip { path: zip_path, .. } = self.tab().loc.clone() {
-                        if let Ok(rel) = path.strip_prefix(&zip_path) {
-                            let old_inner = rel.to_string_lossy().replace('\\', "/");
-                            self.effects.push(Effect::ZipRename {
-                                zip: zip_path,
-                                old_inner,
-                                new_name,
-                                is_dir: false,
-                            });
-                        }
-                    } else {
-                        self.effects
-                            .push(Effect::FileOp(Op::Rename(path, new_name)));
-                    }
+                    self.dispatch_rename(path, new_name, usize::MAX);
                 }
             }
+            Hit::RenameAskYes => self.answer_rename_ask(true),
+            Hit::RenameAskNo => self.answer_rename_ask(false),
             Hit::DelWarnYes => {
                 self.run_confirm_delete();
             }
@@ -1049,13 +1037,7 @@ impl App {
                 }
             }
             Hit::JobCancel(id) => {
-                if let Some(ctrl) = crate::ops::get(id) {
-                    ctrl.cancel();
-                }
-                self.jobs.retain(|j| j.id != id);
-                if self.active_conflict.as_ref().is_some_and(|c| c.id == id) {
-                    self.active_conflict = None;
-                }
+                self.cancel_job(id);
                 if self.jobs.is_empty() {
                     self.jobs_minimized = false;
                 }
@@ -1075,13 +1057,56 @@ impl App {
                 }
                 self.jobs.clear();
                 self.active_conflict = None;
+                self.active_locked = None;
+                self.conflict_queue.clear();
+                self.locked_queue.clear();
+                self.conflict_compare = false;
+                self.locked_apply_all = false;
                 self.jobs_minimized = false;
             }
+            Hit::LockedApplyAll => {
+                self.locked_apply_all = !self.locked_apply_all;
+                self.invalidate();
+            }
+            Hit::LockedRetry => self.answer_locked(crate::ops::LockAction::Retry),
+            Hit::LockedSkip => self.answer_locked(crate::ops::LockAction::Skip),
+            Hit::LockedCancel => self.answer_locked(crate::ops::LockAction::Cancel),
             Hit::ConflictApplyAll => {
                 self.conflict_apply_all = !self.conflict_apply_all;
             }
             Hit::ConflictChoice(id, choice) => {
                 self.answer_conflict(id, choice);
+            }
+            Hit::ConflictCompare(_) => {
+                self.conflict_compare = true;
+                self.conflict_pick = crate::ops::ConflictChoice::Replace;
+                self.invalidate();
+            }
+            Hit::ConflictPick(choice) => {
+                self.conflict_pick = choice;
+                self.invalidate();
+            }
+            Hit::ConflictSkipSame => {
+                if let Some(id) = self.active_conflict.as_ref().map(|c| c.id) {
+                    if let Some(ctrl) = crate::ops::get(id) {
+                        let on = !ctrl.skip_identical();
+                        ctrl.set_skip_identical(on);
+                    }
+                }
+                self.invalidate();
+            }
+            Hit::ConflictContinue => {
+                if let Some(conf) = self.active_conflict.clone() {
+                    let pick = self.conflict_pick;
+                    self.conflict_compare = false;
+                    self.answer_conflict(conf.id, pick);
+                }
+            }
+            Hit::ConflictCompareCancel => {
+                if let Some(id) = self.active_conflict.as_ref().map(|c| c.id) {
+                    self.cancel_job(id);
+                    self.invalidate();
+                }
             }
             Hit::CtxBackdrop => {
                 self.ctx_menu = None;
@@ -1886,7 +1911,34 @@ impl App {
             }
             return;
         }
+        // Explorer's "File In Use" question: Enter retries, Escape cancels the whole operation.
+        if self.active_locked.is_some() {
+            match vk {
+                VK_RETURN => self.answer_locked(crate::ops::LockAction::Retry),
+                VK_ESCAPE => self.answer_locked(crate::ops::LockAction::Cancel),
+                _ => return,
+            }
+            return;
+        }
+        // Replace prompt: Enter = Yes, Escape = the item keeps its name and the editor stays open.
+        if self.rename_ask.is_some() {
+            match vk {
+                VK_RETURN => self.answer_rename_ask(true),
+                VK_ESCAPE => self.answer_rename_ask(false),
+                _ => return,
+            }
+            return;
+        }
         if let Some(conf) = self.active_conflict.clone() {
+            if self.conflict_compare {
+                // The compare view answers with Continue / Cancel only.
+                match vk {
+                    VK_RETURN => self.click_conflict_continue(),
+                    VK_ESCAPE => self.click_conflict_cancel(conf.id),
+                    _ => return,
+                }
+                return;
+            }
             match vk {
                 VK_RETURN => {
                     self.answer_conflict(conf.id, crate::ops::ConflictChoice::Replace);
@@ -1908,21 +1960,7 @@ impl App {
             match vk {
                 VK_RETURN => {
                     if let Some((path, new_name, _)) = self.confirm_ext.take() {
-                        self.tab_mut().pending_select = Some((new_name.clone(), false));
-                        if let Location::Zip { path: zip_path, .. } = self.tab().loc.clone() {
-                            if let Ok(rel) = path.strip_prefix(&zip_path) {
-                                let old_inner = rel.to_string_lossy().replace('\\', "/");
-                                self.effects.push(Effect::ZipRename {
-                                    zip: zip_path,
-                                    old_inner,
-                                    new_name,
-                                    is_dir: false,
-                                });
-                            }
-                        } else {
-                            self.effects
-                                .push(Effect::FileOp(Op::Rename(path, new_name)));
-                        }
+                        self.dispatch_rename(path, new_name, usize::MAX);
                     }
                 }
                 VK_ESCAPE => self.confirm_ext = None,
@@ -3763,29 +3801,88 @@ impl App {
                 return;
             }
         }
+        self.dispatch_rename(e.path.clone(), new, pos);
+    }
+
+    /// Explorer asks "An item named ... already exists in this location. Do you want to replace
+    /// it?" before a rename would take over a sibling's name. The sibling list is already in
+    /// memory, so the clash costs no extra I/O.
+    /// `edit_at` is the row whose inline editor should reopen if the user says No (`usize::MAX`
+    /// when this rename did not come from an open editor).
+    pub fn dispatch_rename(&mut self, path: PathBuf, new: String, edit_at: usize) {
+        let is_dir = self
+            .tab()
+            .entries
+            .iter()
+            .find(|x| x.path == path)
+            .map(|x| x.is_dir)
+            .unwrap_or(false);
+        // Two folders with the same name merge instead of colliding, exactly like Explorer's
+        // paste; every other pairing is a real collision that needs an answer.
+        // Two folders of the same name merge instead of colliding, and a file and a folder can
+        // never trade places - Explorer refuses that one outright rather than offering to replace,
+        // so only a same-kind sibling turns into the "Do you want to replace it?" prompt.
+        let clash = self.tab().entries.iter().any(|x| {
+            x.path != path && x.name.eq_ignore_ascii_case(&new) && x.is_dir == is_dir && !is_dir
+        });
+        if clash && !self.rename_replace {
+            self.rename_ask = Some(super::RenameAsk {
+                path,
+                new_name: new,
+                edit_at,
+            });
+            self.invalidate();
+            return;
+        }
+        let replace = self.rename_replace;
+        self.rename_replace = false;
         self.tab_mut().pending_select = Some((new.clone(), false));
         if let Location::Zip { path: zip_path, .. } = self.tab().loc.clone() {
-            if let Ok(rel) = e.path.strip_prefix(&zip_path) {
+            if let Ok(rel) = path.strip_prefix(&zip_path) {
                 let old_inner = rel.to_string_lossy().replace('\\', "/");
                 self.effects.push(Effect::ZipRename {
                     zip: zip_path,
                     old_inner,
                     new_name: new,
-                    is_dir: e.is_dir,
+                    is_dir,
+                    replace,
                 });
             }
             return;
         }
         if let Location::Shell(parent) = self.tab().loc.clone() {
             self.effects.push(Effect::ShellRename {
-                item: e.path.to_string_lossy().into_owned(),
+                item: path.to_string_lossy().into_owned(),
                 parent,
                 new_name: new,
             });
             return;
         }
         self.effects
-            .push(Effect::FileOp(Op::Rename(e.path.clone(), new)));
+            .push(Effect::FileOp(Op::Rename(path, new, replace)));
+    }
+
+    /// Answers Explorer's replace prompt. Yes re-dispatches the rename with replace allowed; No
+    /// leaves the item's name alone and puts the inline editor back.
+    pub fn answer_rename_ask(&mut self, yes: bool) {
+        let Some(ask) = self.rename_ask.take() else {
+            return;
+        };
+        if yes {
+            self.rename_replace = true;
+            self.dispatch_rename(ask.path, ask.new_name, usize::MAX);
+            return;
+        }
+        if ask.edit_at != usize::MAX
+            && self
+                .tab()
+                .entry_at(ask.edit_at)
+                .is_some_and(|e| e.path == ask.path)
+        {
+            self.focus = Focus::Items;
+            self.rename = Some((ask.edit_at, TextField::new(&ask.new_name)));
+        }
+        self.invalidate();
     }
 
     /// Explorer never destroys data without asking: route every permanent delete through the
@@ -3815,6 +3912,53 @@ impl App {
 
     /// Applies the user's choice to a pending copy/move conflict, honouring the
     /// "Do this for all conflicts" checkbox exactly like Explorer's dialog does.
+    /// Answers the "file is open in another program" question. Retry sends the worker back to
+    /// CopyFileExW, which asks again if the file is still held; Cancel ends the whole job.
+    fn answer_locked(&mut self, action: crate::ops::LockAction) {
+        let Some(locked) = self.active_locked.take() else {
+            return;
+        };
+        let all = self.locked_apply_all;
+        self.locked_apply_all = false;
+        if let Some(ctrl) = crate::ops::get(locked.id) {
+            ctrl.resolve_locked(action, all);
+        }
+        self.promote_question();
+        self.invalidate();
+    }
+
+    /// Cancels one background job and dismisses anything waiting on it.
+    pub fn cancel_job(&mut self, id: u64) {
+        if let Some(ctrl) = crate::ops::get(id) {
+            ctrl.cancel();
+        }
+        self.jobs.retain(|j| j.id != id);
+        if self.active_conflict.as_ref().is_some_and(|c| c.id == id) {
+            self.active_conflict = None;
+            self.conflict_compare = false;
+        }
+        if self.active_locked.as_ref().is_some_and(|l| l.id == id) {
+            self.active_locked = None;
+            self.locked_apply_all = false;
+        }
+        self.locked_queue.retain(|l| l.id != id);
+        self.conflict_queue.retain(|c| c.id != id);
+        self.promote_question();
+    }
+
+    fn click_conflict_continue(&mut self) {
+        if let Some(conf) = self.active_conflict.clone() {
+            let pick = self.conflict_pick;
+            self.conflict_compare = false;
+            self.answer_conflict(conf.id, pick);
+        }
+    }
+
+    fn click_conflict_cancel(&mut self, id: u64) {
+        self.conflict_compare = false;
+        self.cancel_job(id);
+    }
+
     fn answer_conflict(&mut self, id: u64, choice: crate::ops::ConflictChoice) {
         let apply_all = self.conflict_apply_all;
         self.active_conflict = None;
@@ -3822,6 +3966,8 @@ impl App {
         if let Some(ctrl) = crate::ops::get(id) {
             ctrl.resolve_conflict(choice, apply_all);
         }
+        // The next question this or another job asked goes up now.
+        self.promote_question();
         self.invalidate();
     }
 

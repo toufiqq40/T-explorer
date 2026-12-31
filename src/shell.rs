@@ -565,7 +565,9 @@ pub enum Op {
     Copy(Vec<PathBuf>, PathBuf),
     Move(Vec<PathBuf>, PathBuf),
     Delete(Vec<PathBuf>, bool),
-    Rename(PathBuf, String),
+    /// `replace` is set only after the user answered Explorer's "An item named ... already exists
+    /// in this location. Do you want to replace it?" prompt.
+    Rename(PathBuf, String, bool),
 }
 
 /// Runs Copy / Move through our multithreaded `fast_io` engine (instant same-volume moves,
@@ -588,12 +590,29 @@ pub fn run_op(hwnd: HWND, op: Op, notifier: Notifier) {
         let hwnd = HWND(h as *mut _);
         let mut folders: Vec<PathBuf> = Vec::new();
         // `std::fs::rename` (and `IFileOperation::RenameItem` with these flags) replaces an
-        // existing destination on Windows without asking, so renaming `a.txt` onto a name another
-        // file already holds would destroy that file. Refuse it, the way Explorer does.
+        // existing destination on Windows without asking. Explorer asks first, and the UI only sets
+        // `replace` after the user agreed, so an unconfirmed clash is still refused here. A folder
+        // can never be replaced this way.
         let refused: Option<String> = match &op {
-            Op::Rename(path, name) => path.parent().and_then(|parent| {
+            Op::Rename(path, name, replace) => path.parent().and_then(|parent| {
                 let dst = parent.join(name);
                 if same_win_path(&dst, path) || std::fs::symlink_metadata(&dst).is_err() {
+                    return None;
+                }
+                if dst.is_dir() != path.is_dir() {
+                    // Explorer distinguishes these two instead of offering a replace.
+                    return Some(format!(
+                        "There is already {} with the same name as the {} name you specified.",
+                        if dst.is_dir() { "a folder" } else { "a file" },
+                        if path.is_dir() { "folder" } else { "file" },
+                    ));
+                }
+                if *replace {
+                    if std::fs::remove_file(&dst).is_err() {
+                        return Some(format!(
+                            "The existing file \"{name}\" could not be replaced."
+                        ));
+                    }
                     return None;
                 }
                 Some(format!(
@@ -627,7 +646,7 @@ pub fn run_op(hwnd: HWND, op: Op, notifier: Notifier) {
                             .filter_map(|p| p.parent().map(Path::to_path_buf)),
                     );
                 }
-                Op::Rename(path, name) => {
+                Op::Rename(path, name, _) => {
                     if let Some(parent) = path.parent() {
                         let dst = parent.join(name);
                         if std::fs::rename(path, &dst).is_ok() {

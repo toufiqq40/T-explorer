@@ -22,7 +22,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use crate::msg::{Msg, Notifier};
-use crate::ops::{self, ConflictChoice, JobConflict, JobControl, JobKind, JobProgress};
+use crate::ops::{
+    self, ConflictChoice, JobConflict, JobControl, JobKind, JobLocked, JobProgress, LockAction,
+};
 use crate::platform::{from_wide, long_path};
 
 /// Returns true if `src` is the same path as `dst` or an ancestor directory of `dst`.
@@ -100,7 +102,7 @@ fn unique_copy_dest(dst_dir: &Path, src: &Path) -> PathBuf {
 /// Explorer's "keep both" naming: the incoming copy takes a number, starting at `(2)`, and the
 /// existing file is left alone. Distinct from [`unique_copy_dest`], which is the `- Copy` template
 /// used when a folder is pasted next to itself.
-fn numbered_copy_dest(dst_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+pub(crate) fn numbered_copy_dest(dst_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
     let direct = dst_dir.join(name);
     if std::fs::symlink_metadata(&direct).is_err() {
         return direct;
@@ -308,6 +310,32 @@ struct CopyBatchCtx<'a> {
     notifier: &'a Notifier,
 }
 
+/// Explorer's "file is open" question for one item, answered on the same job handle the conflict
+/// card uses. It shares the conflict gate: the UI keeps exactly one question on screen, so a
+/// Replace-or-Skip card and a File-In-Use card must never be up at the same time.
+fn ask_locked(batch: &CopyBatchCtx<'_>, src: &Path) -> LockAction {
+    batch.ctrl.with_conflict_gate(|| {
+        if let Some(a) = batch.ctrl.remembered_lock() {
+            return a;
+        }
+        let meta = std::fs::symlink_metadata(src).ok();
+        let file_name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        batch.notifier.send(Msg::JobLocked(JobLocked {
+            id: batch.ctrl.id,
+            file_name,
+            is_dir,
+            size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            mtime: filetime_of(src),
+            holder: crate::platform::file_in_use_by(src).unwrap_or_default(),
+        }));
+        batch.ctrl.wait_locked()
+    })
+}
+
 fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
     if !batch.ctrl.wait_if_paused() {
         return false;
@@ -334,16 +362,44 @@ fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
     let ws = long_path(src);
     let wd = long_path(dst);
     let mut cancel_flag = BOOL(0);
-    let ok = unsafe {
-        CopyFileExW(
-            PCWSTR(ws.as_ptr()),
-            PCWSTR(wd.as_ptr()),
-            Some(copy_progress_cb),
-            Some(&mut ctx as *mut _ as *const c_void),
-            Some(&mut cancel_flag),
-            COPYFILE_FLAGS(0),
-        )
-        .is_ok()
+    let ok = 'copy: loop {
+        cancel_flag = BOOL(0);
+        let res = unsafe {
+            CopyFileExW(
+                PCWSTR(ws.as_ptr()),
+                PCWSTR(wd.as_ptr()),
+                Some(copy_progress_cb),
+                Some(&mut ctx as *mut _ as *const c_void),
+                Some(&mut cancel_flag),
+                COPYFILE_FLAGS(0),
+            )
+        };
+        match res {
+            Ok(()) => break 'copy true,
+            Err(e) => {
+                // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION: Explorer asks what to do instead
+                // of dropping the file on the floor. Any other error keeps failing as before.
+                let code = (e.code().0 & 0x0000_FFFF) as u32;
+                if !matches!(code, 32 | 33) || batch.ctrl.is_cancelled() {
+                    break 'copy false;
+                }
+                match ask_locked(batch, src) {
+                    LockAction::Retry => continue 'copy,
+                    LockAction::Cancel => {
+                        batch.ctrl.cancel();
+                        break 'copy false;
+                    }
+                    LockAction::Skip => {
+                        // Explorer moves on: the file is not copied and is not a failure. Only the
+                        // bytes are added here; the shared bookkeeping below counts the file itself,
+                        // so counting it here too would push the bar past its total.
+                        let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+                        batch.done_bytes.fetch_add(size, Ordering::Relaxed);
+                        break 'copy true;
+                    }
+                }
+            }
+        }
     };
     if ok {
         let df = batch.done_files.fetch_add(1, Ordering::Relaxed) + 1;
@@ -368,7 +424,7 @@ fn copy_one_win32(src: &Path, dst: &Path, batch: &CopyBatchCtx<'_>) -> bool {
 }
 
 /// FILETIME (100 ns ticks since 1601-01-01) of a path's modification time, 0 when unknown.
-fn filetime_of(path: &Path) -> u64 {
+pub(crate) fn filetime_of(path: &Path) -> u64 {
     use std::time::UNIX_EPOCH;
     /// Unix epoch to Windows FILETIME epoch, in 100 ns ticks.
     const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
@@ -380,7 +436,7 @@ fn filetime_of(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn resolve_dest_conflict(
+pub(crate) fn resolve_dest_conflict(
     src: &Path,
     dst: PathBuf,
     same_folder_paste: bool,
@@ -403,33 +459,22 @@ fn resolve_dest_conflict(
             .map(|p| unique_copy_dest(p, src))
             .or_else(|| Some(numbered_copy_dest(&dst.parent()?, &dst_name, src.is_dir())));
     }
-    let choice = match ctrl.remembered_conflict() {
-        Some(c) => c,
-        None => {
-            let file_name = dst
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let src_size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-            let dst_size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
-            let dst_folder = dst
-                .parent()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            notifier.send(Msg::JobConflict(JobConflict {
-                id: ctrl.id,
-                file_name,
-                src_size,
-                dst_size,
-                src_mtime: filetime_of(src),
-                dst_mtime: filetime_of(&dst),
-                dst_folder,
-                remaining,
-            }));
-            ctrl.wait_conflict()?
-        }
-    };
+    let src_size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    let src_label = src
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let choice = ask_conflict(
+        ctrl,
+        notifier,
+        dst_name.clone(),
+        src_size,
+        filetime_of(src),
+        src_label,
+        &dst,
+        remaining,
+    )?;
     match choice {
         ConflictChoice::Replace => Some(dst),
         ConflictChoice::Skip => None,
@@ -438,6 +483,52 @@ fn resolve_dest_conflict(
             .parent()
             .map(|p| numbered_copy_dest(p, &dst_name, src.is_dir())),
     }
+}
+
+/// Shows Explorer's "Replace or Skip Files" prompt for one destination name and returns the
+/// answer, or `None` when the job was cancelled. Shared by the copy engine and archive extraction
+/// so both ask the same question in the same words.
+pub(crate) fn ask_conflict(
+    ctrl: &Arc<JobControl>,
+    notifier: &Notifier,
+    file_name: String,
+    src_size: u64,
+    src_mtime: u64,
+    src_label: String,
+    dst: &Path,
+    remaining: usize,
+) -> Option<ConflictChoice> {
+    // One question per job at a time, so a parallel worker never answers a card that the UI has
+    // already replaced with another file's.
+    ctrl.with_conflict_gate(|| {
+        if let Some(c) = ctrl.remembered_conflict() {
+            return Some(c);
+        }
+        let dst_size = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+        // Ticked in Explorer's compare view: identical files are skipped without asking again.
+        let dst_mtime = filetime_of(dst);
+        if ctrl.skip_identical() && dst_size == src_size && dst_mtime == src_mtime {
+            return Some(ConflictChoice::Skip);
+        }
+        let dst_folder = dst
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        notifier.send(Msg::JobConflict(JobConflict {
+            id: ctrl.id,
+            file_name,
+            src_size,
+            dst_size,
+            src_mtime,
+            dst_mtime,
+            dst_folder,
+            src_label,
+            remaining,
+            no_keep_both: false,
+        }));
+        ctrl.wait_conflict()
+    })
 }
 
 fn copy_pairs_parallel(
@@ -793,6 +884,58 @@ mod path_rule_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A file another program holds open must not fail the whole copy: Explorer asks, and Skip
+    /// leaves the rest of the job running. `share_mode(0)` denies every further open, which is
+    /// what makes `CopyFileExW` return ERROR_SHARING_VIOLATION here.
+    #[test]
+    fn locked_file_asks_and_skip_lets_the_job_finish() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = scratch("locked");
+        let src = dir.join("held.txt");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(&src, b"keep out").unwrap();
+        let _hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&src)
+            .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        fast_copy(vec![src.clone()], out.clone(), Notifier::new(tx));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(25);
+        let mut asked = false;
+        let mut finished = false;
+        while Instant::now() < deadline && !finished {
+            let msg = match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(m) => m,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            match msg {
+                Msg::JobLocked(l) => {
+                    asked = true;
+                    assert_eq!(l.file_name, "held.txt");
+                    if let Some(ctrl) = ops::get(l.id) {
+                        ctrl.resolve_locked(LockAction::Skip, false);
+                    }
+                }
+                Msg::JobDone { .. } => finished = true,
+                _ => {}
+            }
+        }
+        assert!(asked, "the locked file never raised a question");
+        assert!(finished, "the job never finished after Skip");
+        assert!(
+            !out.join("held.txt").exists(),
+            "Skip must not write the file"
+        );
+        drop(_hold);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

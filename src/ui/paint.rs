@@ -178,6 +178,14 @@ impl App {
         if !self.jobs.is_empty() || self.active_conflict.is_some() {
             self.paint_jobs_popup(s, m, w, h);
         }
+        if self.active_locked.is_some() {
+            self.paint_locked_card(s, m, w, h);
+            return;
+        }
+        if self.rename_ask.is_some() {
+            self.paint_rename_ask(s, m, w, h);
+            return;
+        }
         if self.confirm_del.is_some() {
             self.paint_del_warning(s, m, w, h);
             return;
@@ -2375,6 +2383,397 @@ impl App {
         self.hit(no_r, Hit::DelWarnNo);
     }
 
+    /// Explorer's locked-item question. Its caption is "File In Use" (or "Folder In Use"), the
+    /// instruction names the program when the system can say which one it is, and the three commands
+    /// are Try Again / Skip / Cancel, with "Do this for all current items" while other items remain.
+    fn paint_locked_card(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
+        let Some(locked) = self.active_locked.clone() else {
+            return;
+        };
+        let th = self.theme.clone();
+        let full = Rect::new(0.0, 0.0, w, h);
+        s.fill(full, rgba(0, 0, 0, if th.dark { 0.62 } else { 0.30 }));
+        self.hit(full, Hit::None);
+
+        let cw = 452.0f32.min((w - 40.0).max(240.0));
+        let ch = 236.0;
+        let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
+        let bg = if th.dark && th.content.r < 0.05 {
+            rgba(18, 18, 18, 1.0)
+        } else if th.dark {
+            rgba(40, 40, 40, 1.0)
+        } else {
+            rgba(250, 250, 250, 1.0)
+        };
+        s.round(card.offset(0.0, 6.0), 10.0, rgba(0, 0, 0, 0.45));
+        s.round(card, 10.0, bg);
+        s.stroke(card, 10.0, 1.0, th.divider.with_alpha(2.0));
+        self.hit(card, Hit::None);
+
+        s.glyph(
+            Rect::xywh(card.l + 20.0, card.t + 18.0, 24.0, 24.0),
+            '\u{E72E}',
+            Font::Icon16,
+            rgba(245, 190, 65, 1.0),
+        );
+        s.text(
+            Rect::new(card.l + 52.0, card.t + 16.0, card.r - 20.0, card.t + 44.0),
+            if locked.is_dir {
+                "Folder In Use"
+            } else {
+                "File In Use"
+            },
+            Font::UiSemibold,
+            th.text,
+            Align::Left,
+        );
+        let holder = if locked.holder.trim().is_empty() {
+            "another program"
+        } else {
+            locked.holder.as_str()
+        };
+        let what = if locked.is_dir {
+            "the folder or a file in it is"
+        } else {
+            "the file is"
+        };
+        s.text_wrap(
+            Rect::new(card.l + 22.0, card.t + 48.0, card.r - 22.0, card.t + 86.0),
+            format!("The action can't be completed because {what} open in {holder}."),
+            Font::Small,
+            th.text,
+        );
+        s.text(
+            Rect::new(card.l + 22.0, card.t + 88.0, card.r - 22.0, card.t + 104.0),
+            "Close the file and try again.",
+            Font::Small,
+            th.text_dim,
+            Align::Left,
+        );
+        let detail = format!(
+            "{}  \u{00B7}  {}  \u{00B7}  {}",
+            locked.file_name,
+            crate::everything_ipc::format_size(locked.size),
+            fmt_mtime(locked.mtime),
+        );
+        s.text(
+            Rect::new(card.l + 22.0, card.t + 108.0, card.r - 22.0, card.t + 124.0),
+            detail,
+            Font::Small,
+            th.text_dim,
+            Align::Left,
+        );
+
+        let cb_r = Rect::xywh(card.l + 20.0, card.t + 128.0, cw - 40.0, 22.0);
+        let box_r = Rect::xywh(cb_r.l, cb_r.t + 4.0, 15.0, 15.0);
+        if self.locked_apply_all {
+            s.round(box_r, 3.0, th.accent);
+            s.glyph(box_r, '\u{E73E}', Font::Icon10, rgba(255, 255, 255, 1.0));
+        } else {
+            s.stroke(box_r, 3.0, 1.0, th.text_dim);
+        }
+        s.text(
+            Rect::new(box_r.r + 8.0, cb_r.t, cb_r.r, cb_r.b),
+            "Do this for all current items",
+            Font::Small,
+            th.text_dim,
+            Align::Left,
+        );
+        self.hit(cb_r, Hit::LockedApplyAll);
+
+        let rows: [(Hit, &str, bool); 3] = [
+            (Hit::LockedRetry, "Try Again", true),
+            (Hit::LockedSkip, "Skip", false),
+            (Hit::LockedCancel, "Cancel", false),
+        ];
+        let first_row = card.t + 156.0;
+        for (idx, (hit, lbl, primary)) in rows.into_iter().enumerate() {
+            let br = Rect::xywh(
+                card.l + 20.0,
+                first_row + idx as f32 * 26.0,
+                cw - 40.0,
+                24.0,
+            );
+            let fill = if primary {
+                if self.hover == hit {
+                    th.accent
+                } else {
+                    th.accent.with_alpha(0.86)
+                }
+            } else if self.hover == hit {
+                th.item_hover
+            } else {
+                rgba(128, 128, 128, 0.12)
+            };
+            s.round(br, 5.0, fill);
+            if !primary {
+                s.stroke(br, 5.0, 1.0, th.divider);
+            }
+            s.text(
+                Rect::new(br.l + 12.0, br.t, br.r - 12.0, br.b),
+                lbl,
+                Font::Small,
+                if primary {
+                    rgba(255, 255, 255, 1.0)
+                } else {
+                    th.text
+                },
+                Align::Left,
+            );
+            self.hit(br, hit);
+        }
+    }
+
+    /// Explorer's rename collision prompt: "An item named ... already exists in this location. Do
+    /// you want to replace it?" with Yes / No.
+    fn paint_rename_ask(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
+        let Some(ask) = self.rename_ask.clone() else {
+            return;
+        };
+        let th = self.theme.clone();
+        let full = Rect::new(0.0, 0.0, w, h);
+        s.fill(full, rgba(0, 0, 0, if th.dark { 0.62 } else { 0.30 }));
+        self.hit(full, Hit::None);
+
+        let cw = 430.0f32.min((w - 40.0).max(240.0));
+        let ch = 152.0;
+        let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
+        let bg = if th.dark && th.content.r < 0.05 {
+            rgba(18, 18, 18, 1.0)
+        } else if th.dark {
+            rgba(40, 40, 40, 1.0)
+        } else {
+            rgba(250, 250, 250, 1.0)
+        };
+        s.round(card.offset(0.0, 6.0), 10.0, rgba(0, 0, 0, 0.45));
+        s.round(card, 10.0, bg);
+        s.stroke(card, 10.0, 1.0, th.divider.with_alpha(2.0));
+
+        s.glyph(
+            Rect::xywh(card.l + 20.0, card.t + 18.0, 24.0, 24.0),
+            '\u{E70F}',
+            Font::Icon16,
+            th.accent,
+        );
+        s.text(
+            Rect::new(card.l + 52.0, card.t + 16.0, card.r - 20.0, card.t + 44.0),
+            "Rename Item",
+            Font::UiSemibold,
+            th.text,
+            Align::Left,
+        );
+        s.text_wrap(
+            Rect::new(card.l + 22.0, card.t + 52.0, card.r - 22.0, card.t + 108.0),
+            format!(
+                "An item named \"{}\" already exists in this location. Do you want to replace it?",
+                ask.new_name
+            ),
+            Font::Small,
+            th.text,
+        );
+        let no_r = Rect::xywh(card.r - 110.0, card.b - 48.0, 88.0, 32.0);
+        let yes_r = Rect::xywh(no_r.l - 98.0, card.b - 48.0, 88.0, 32.0);
+        s.round(
+            yes_r,
+            5.0,
+            if self.hover == Hit::RenameAskYes {
+                th.accent
+            } else {
+                th.accent.with_alpha(0.86)
+            },
+        );
+        s.text(
+            yes_r,
+            "Yes",
+            Font::Ui,
+            rgba(255, 255, 255, 1.0),
+            Align::Center,
+        );
+        self.hit(yes_r, Hit::RenameAskYes);
+
+        let no_bg = if self.hover == Hit::RenameAskNo {
+            th.item_hover
+        } else {
+            rgba(128, 128, 128, 0.14)
+        };
+        s.round(no_r, 5.0, no_bg);
+        s.stroke(no_r, 5.0, 1.0, th.divider);
+        s.text(no_r, "No", Font::Ui, th.text, Align::Center);
+        self.hit(no_r, Hit::RenameAskNo);
+    }
+
+    /// Explorer's second conflict window: "Which files do you want to keep?" with the two versions
+    /// side by side, the "same date and size" shortcut, and Continue / Cancel.
+    fn paint_compare_card(&mut self, s: &mut Scene, card: &Rect, conf: &crate::ops::JobConflict) {
+        let th = self.theme.clone();
+        let pick = self.conflict_pick;
+        use crate::ops::ConflictChoice as C;
+
+        s.text(
+            Rect::new(card.l + 18.0, card.t + 12.0, card.r - 18.0, card.t + 32.0),
+            "Which files do you want to keep?",
+            Font::UiSemibold,
+            th.text,
+            Align::Left,
+        );
+        s.text(
+            Rect::new(card.l + 18.0, card.t + 34.0, card.r - 18.0, card.t + 52.0),
+            format!(
+                "The destination already has a file named \"{}\"",
+                conf.file_name
+            ),
+            Font::Small,
+            th.text_dim,
+            Align::Left,
+        );
+
+        let col_top = card.t + 58.0;
+        let col_h = (card.b - 110.0) - col_top;
+        let card_w = card.r - card.l;
+        let col_w = (card_w - 44.0) * 0.5;
+        let cols = [
+            (
+                card.l + 18.0,
+                if conf.src_label.is_empty() {
+                    "Files from the source".to_string()
+                } else {
+                    format!("Files from \"{}\"", conf.src_label)
+                },
+                conf.src_size,
+                conf.src_mtime,
+                C::Replace,
+                Hit::ConflictPick(C::Replace),
+            ),
+            (
+                card.l + 18.0 + col_w + 8.0,
+                if conf.dst_folder.is_empty() {
+                    "Files already there".to_string()
+                } else {
+                    format!("Files already in \"{}\"", conf.dst_folder)
+                },
+                conf.dst_size,
+                conf.dst_mtime,
+                C::Skip,
+                Hit::ConflictPick(C::Skip),
+            ),
+        ];
+        for (x, head, size, mtime, chosen, hit) in cols.into_iter() {
+            let r = Rect::xywh(x, col_top, col_w, col_h);
+            let on = pick == chosen;
+            s.round(
+                r,
+                6.0,
+                if on {
+                    th.accent.with_alpha(0.16)
+                } else {
+                    rgba(128, 128, 128, 0.08)
+                },
+            );
+            s.stroke(
+                r,
+                6.0,
+                if on { 2.0 } else { 1.0 },
+                if on { th.accent } else { th.divider },
+            );
+            s.text(
+                Rect::new(r.l + 10.0, r.t + 8.0, r.r - 10.0, r.t + 26.0),
+                head,
+                Font::Small,
+                th.text,
+                Align::Left,
+            );
+            s.text(
+                Rect::new(r.l + 10.0, r.t + 28.0, r.r - 10.0, r.t + 46.0),
+                crate::everything_ipc::format_size(size),
+                Font::UiSemibold,
+                th.text,
+                Align::Left,
+            );
+            s.text(
+                Rect::new(r.l + 10.0, r.t + 46.0, r.r - 10.0, r.t + 64.0),
+                format!("Modified: {}", fmt_mtime(mtime)),
+                Font::Small,
+                th.text_dim,
+                Align::Left,
+            );
+            self.hit(r, hit);
+        }
+
+        // "Keep both" only exists here, exactly where Explorer puts it - and only when the
+        // operation can really rename the incoming item.
+        let both_r = Rect::xywh(card.l + 18.0, card.b - 104.0, col_w * 2.0 + 8.0, 22.0);
+        let both_on = pick == C::KeepBoth;
+        s.glyph(
+            Rect::xywh(both_r.l, both_r.t + 3.0, 14.0, 14.0),
+            if both_on { '\u{E73E}' } else { '\u{EB4F}' },
+            Font::Icon10,
+            if both_on { th.accent } else { th.text_dim },
+        );
+        s.text(
+            Rect::new(both_r.l + 20.0, both_r.t, both_r.r, both_r.b),
+            "Keep both files",
+            Font::Small,
+            th.text,
+            Align::Left,
+        );
+        if !conf.no_keep_both {
+            self.hit(both_r, Hit::ConflictPick(C::KeepBoth));
+        }
+
+        let cb_r = Rect::xywh(card.l + 18.0, card.b - 78.0, card_w - 36.0, 22.0);
+        let same_on = crate::ops::get(conf.id)
+            .map(|c| c.skip_identical())
+            .unwrap_or(false);
+        let box_r = Rect::xywh(cb_r.l, cb_r.t + 3.0, 15.0, 15.0);
+        if same_on {
+            s.round(box_r, 3.0, th.accent);
+            s.glyph(box_r, '\u{E73E}', Font::Icon10, rgba(255, 255, 255, 1.0));
+        } else {
+            s.stroke(box_r, 3.0, 1.0, th.text_dim);
+        }
+        s.text(
+            Rect::new(box_r.r + 8.0, cb_r.t, cb_r.r, cb_r.b),
+            "Skip file(s) with the same date and size",
+            Font::Small,
+            th.text_dim,
+            Align::Left,
+        );
+        self.hit(cb_r, Hit::ConflictSkipSame);
+
+        let cancel_r = Rect::xywh(card.r - 196.0, card.b - 44.0, 88.0, 30.0);
+        let go_r = Rect::xywh(card.r - 104.0, card.b - 44.0, 88.0, 30.0);
+        s.round(
+            go_r,
+            5.0,
+            if self.hover == Hit::ConflictContinue {
+                th.accent
+            } else {
+                th.accent.with_alpha(0.86)
+            },
+        );
+        s.text(
+            go_r,
+            "Continue",
+            Font::Small,
+            rgba(255, 255, 255, 1.0),
+            Align::Center,
+        );
+        self.hit(go_r, Hit::ConflictContinue);
+        let cancel_hover = self.hover == Hit::ConflictCompareCancel;
+        s.round(
+            cancel_r,
+            5.0,
+            if cancel_hover {
+                th.item_hover
+            } else {
+                rgba(128, 128, 128, 0.12)
+            },
+        );
+        s.stroke(cancel_r, 5.0, 1.0, th.divider);
+        s.text(cancel_r, "Cancel", Font::Small, th.text, Align::Center);
+        self.hit(cancel_r, Hit::ConflictCompareCancel);
+    }
+
     // ---- Extension change confirmation dialog (Explorer-style warning) ------------------------
 
     fn paint_ext_warning(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
@@ -2542,8 +2941,13 @@ impl App {
         let mut cur_y = ((h - total_h) * 0.5).max(48.0);
 
         // Centered conflict resolution prompt.
-        if let Some(conf) = self.active_conflict.clone() {
-            let ch = 212.0;
+        if let Some(conf) = self
+            .active_conflict
+            .clone()
+            .filter(|_| self.active_locked.is_none())
+        {
+            // The compare view needs room for both file panels; Explorer grows too.
+            let ch = if self.conflict_compare { 250.0 } else { 212.0 };
             let card = Rect::xywh(left_x, cur_y, card_w, ch);
             s.round(card.offset(0.0, 6.0), 10.0, rgba(0, 0, 0, 0.48));
             s.round(card, 10.0, bg);
@@ -2624,62 +3028,68 @@ impl App {
             self.hit(cb_r, Hit::ConflictApplyAll);
 
             let plural = conf.remaining > 0;
-            // Explorer lists its three commands as full-width rows, which also gives the long
-            // labels room that three side-by-side buttons never have.
-            let row_w = card_w - 36.0;
-            let first_row = card.t + 116.0;
-            for (idx, (choice, lbl)) in [
-                (
-                    crate::ops::ConflictChoice::Replace,
-                    if plural {
-                        "Replace the files in the destination"
+            if self.conflict_compare {
+                self.paint_compare_card(s, &card, &conf);
+            } else {
+                // Explorer lists its commands as full-width rows, which also gives the long labels
+                // room that three side-by-side buttons never have.
+                let row_w = card_w - 36.0;
+                let first_row = card.t + 116.0;
+                let rows: [(Hit, &str, bool); 3] = [
+                    (
+                        Hit::ConflictChoice(conf.id, crate::ops::ConflictChoice::Replace),
+                        if plural {
+                            "Replace the files in the destination"
+                        } else {
+                            "Replace the file in the destination"
+                        },
+                        true,
+                    ),
+                    (
+                        Hit::ConflictChoice(conf.id, crate::ops::ConflictChoice::Skip),
+                        if plural {
+                            "Skip these files"
+                        } else {
+                            "Skip this file"
+                        },
+                        false,
+                    ),
+                    (
+                        Hit::ConflictCompare(conf.id),
+                        "Compare info for both files",
+                        false,
+                    ),
+                ];
+                for (idx, (hit, lbl, primary)) in rows.into_iter().enumerate() {
+                    let br = Rect::xywh(card.l + 18.0, first_row + idx as f32 * 30.0, row_w, 26.0);
+                    let fill = if primary {
+                        if self.hover == hit {
+                            th.accent
+                        } else {
+                            th.accent.with_alpha(0.86)
+                        }
+                    } else if self.hover == hit {
+                        th.item_hover
                     } else {
-                        "Replace the file in the destination"
-                    },
-                ),
-                (
-                    crate::ops::ConflictChoice::Skip,
-                    if plural {
-                        "Skip these files"
-                    } else {
-                        "Skip this file"
-                    },
-                ),
-                (crate::ops::ConflictChoice::KeepBoth, "Keep both files"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let br = Rect::xywh(card.l + 18.0, first_row + idx as f32 * 30.0, row_w, 26.0);
-                let hit = Hit::ConflictChoice(conf.id, choice);
-                let primary = idx == 0;
-                let fill = if primary {
-                    if self.hover == hit {
-                        th.accent
-                    } else {
-                        th.accent.with_alpha(0.86)
+                        rgba(128, 128, 128, 0.12)
+                    };
+                    s.round(br, 5.0, fill);
+                    if !primary {
+                        s.stroke(br, 5.0, 1.0, th.divider);
                     }
-                } else if self.hover == hit {
-                    th.item_hover
-                } else {
-                    rgba(128, 128, 128, 0.12)
-                };
-                s.round(br, 5.0, fill);
-                if !primary {
-                    s.stroke(br, 5.0, 1.0, th.divider);
+                    s.text(
+                        Rect::new(br.l + 12.0, br.t, br.r - 12.0, br.b),
+                        lbl,
+                        Font::Small,
+                        if primary {
+                            rgba(255, 255, 255, 1.0)
+                        } else {
+                            th.text
+                        },
+                        Align::Left,
+                    );
+                    self.hit(br, hit);
                 }
-                s.text(
-                    Rect::new(br.l + 12.0, br.t, br.r - 12.0, br.b),
-                    lbl,
-                    Font::Small,
-                    if primary {
-                        rgba(255, 255, 255, 1.0)
-                    } else {
-                        th.text
-                    },
-                    Align::Left,
-                );
-                self.hit(br, hit);
             }
             cur_y = card.b + gap;
         }

@@ -21,6 +21,37 @@ pub enum ConflictChoice {
     KeepBoth,
 }
 
+/// Explorer's answer to a file another program is holding open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockAction {
+    Retry,
+    Skip,
+    Cancel,
+}
+
+/// A file the copy engine could not read because something else has it open.
+#[derive(Clone, Debug)]
+pub struct JobLocked {
+    pub id: u64,
+    pub file_name: String,
+    /// Explorer titles the dialog "Folder In Use" when the item being moved is a folder.
+    pub is_dir: bool,
+    /// Explorer's dialog also carries a card with the item's size and modified date.
+    pub size: u64,
+    pub mtime: u64,
+    /// Program holding the file open, when the system can say. Explorer names it too.
+    pub holder: String,
+}
+
+#[derive(Default)]
+struct LockSlot {
+    response: Option<LockAction>,
+    apply_all: bool,
+    /// Set with Explorer's "Do this for all current items" tick, so a folder full of locked files
+    /// is answered once instead of file by file.
+    remembered: Option<LockAction>,
+}
+
 #[derive(Default)]
 struct ConflictSlot {
     pending: bool,
@@ -34,7 +65,15 @@ pub struct JobControl {
     pub kind: JobKind,
     pub paused: AtomicBool,
     pub cancelled: AtomicBool,
+    /// Explorer's compare view offers "Skip file(s) with the same date and size"; once ticked,
+    /// identical items are skipped without another question.
+    skip_identical: AtomicBool,
     conflict: (Mutex<ConflictSlot>, Condvar),
+    lock: (Mutex<LockSlot>, Condvar),
+    /// Serializes the conflict dialog across the worker threads of one job. The UI keeps a single
+    /// card, so two threads asking at once would overwrite one another and leave the loser waiting
+    /// on a question that is no longer on screen.
+    conflict_gate: Mutex<()>,
 }
 
 impl JobControl {
@@ -44,10 +83,21 @@ impl JobControl {
             kind,
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            skip_identical: AtomicBool::new(false),
             conflict: (Mutex::new(ConflictSlot::default()), Condvar::new()),
+            conflict_gate: Mutex::new(()),
+            lock: (Mutex::new(LockSlot::default()), Condvar::new()),
         });
         register(ctrl.clone());
         ctrl
+    }
+
+    pub fn skip_identical(&self) -> bool {
+        self.skip_identical.load(Ordering::Relaxed)
+    }
+
+    pub fn set_skip_identical(&self, on: bool) {
+        self.skip_identical.store(on, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -67,6 +117,13 @@ impl JobControl {
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
         !self.is_cancelled()
+    }
+
+    /// Runs one Explorer conflict question for this job, alone and to completion. Pass the answer
+    /// through `ask_conflict`; never ask from two threads at once.
+    pub fn with_conflict_gate<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _gate = self.conflict_gate.lock().unwrap_or_else(|e| e.into_inner());
+        f()
     }
 
     /// Returns the remembered conflict decision if the user selected "Apply to all".
@@ -106,6 +163,49 @@ impl JobControl {
             slot.remembered = Some(choice);
         }
         Some(choice)
+    }
+
+    pub fn remembered_lock(&self) -> Option<LockAction> {
+        self.lock
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remembered
+    }
+
+    /// Blocks the worker until the UI answers the "file is open" question. Cancelling the job
+    /// counts as Cancel, so a worker can never wait forever on a dismissed card.
+    pub fn wait_locked(&self) -> LockAction {
+        let (m, cv) = &self.lock;
+        let mut slot = m.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = slot.remembered {
+            return r;
+        }
+        while slot.response.is_none() {
+            if self.is_cancelled() {
+                return LockAction::Cancel;
+            }
+            let (s, _) = cv
+                .wait_timeout(slot, std::time::Duration::from_millis(120))
+                .unwrap_or_else(|e| e.into_inner());
+            slot = s;
+        }
+        let action = slot.response.take().unwrap_or(LockAction::Cancel);
+        if slot.apply_all {
+            slot.remembered = Some(action);
+        }
+        action
+    }
+
+    /// Called by the UI thread when the user picks Try Again / Skip / Cancel.
+    pub fn resolve_locked(&self, action: LockAction, apply_all: bool) {
+        let (m, cv) = &self.lock;
+        {
+            let mut slot = m.lock().unwrap_or_else(|e| e.into_inner());
+            slot.response = Some(action);
+            slot.apply_all = apply_all;
+        }
+        cv.notify_all();
     }
 
     /// Called by the UI thread when the user picks Replace / Skip / Keep both.
@@ -197,6 +297,12 @@ pub struct JobConflict {
     pub dst_mtime: u64,
     /// Destination folder name, used in the "The destination already has a file named ..." line.
     pub dst_folder: String,
+    /// Where the incoming version came from (source folder, or the archive for an extract), shown
+    /// as Explorer's "Files from ..." column in the compare view.
+    pub src_label: String,
     /// Conflicts still queued behind this one (Explorer pluralises its buttons with it).
     pub remaining: usize,
+    /// Set when keeping both is not something the operation can do - handing an archive to tar.exe
+    /// has no per-file rename - so the card leaves the command out instead of lying about it.
+    pub no_keep_both: bool,
 }

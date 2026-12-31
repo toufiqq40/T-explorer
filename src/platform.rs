@@ -280,6 +280,81 @@ pub fn get_clipboard_text() -> Option<String> {
     }
 }
 
+/// Ends the Restart Manager session whatever happens, because a leaked session keeps the shell's
+/// lock tracking alive for the life of this process.
+struct RmSession(u32);
+
+impl Drop for RmSession {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::RestartManager::RmEndSession(self.0);
+        }
+    }
+}
+
+/// Names the program that has `path` open, the way Explorer's "File In Use" dialog does.
+///
+/// Read-only: this asks the Restart Manager which applications registered the file, and never calls
+/// RmShutdown or RmRestart, which would close them down. Every failure - no session, no manager,
+/// nothing registered, a name we cannot decode - comes back as None so the caller falls back to
+/// Explorer's own "another program" wording.
+pub fn file_in_use_by(path: &Path) -> Option<String> {
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::System::RestartManager::{
+        RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO,
+    };
+
+    let key_len = CCH_RM_SESSION_KEY as usize + 1;
+    let mut key = vec![0u16; key_len];
+    let mut handle = 0u32;
+    unsafe {
+        if RmStartSession(&mut handle, None, windows::core::PWSTR(key.as_mut_ptr()))
+            != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let _session = RmSession(handle);
+        let wide_path = long_path(path);
+        let names = [PCWSTR::from_raw(wide_path.as_ptr())];
+        if RmRegisterResources(handle, Some(&names), None, None) != ERROR_SUCCESS {
+            return None;
+        }
+        // First call with no buffer asks how many entries the list needs.
+        let mut needed = 0u32;
+        let mut count = 0u32;
+        let mut reason = 0u32;
+        let probe = RmGetList(handle, &mut needed, &mut count, None, &mut reason);
+        if probe != ERROR_MORE_DATA && probe != ERROR_SUCCESS {
+            return None;
+        }
+        // Cap it: an installer-grade query can claim a lot, and one name is all the dialog shows.
+        let n = (needed as usize).clamp(1, 16);
+        let mut info = vec![RM_PROCESS_INFO::default(); n];
+        // On input this is how many entries the buffer holds, on output how many were written.
+        count = n as u32;
+        if RmGetList(
+            handle,
+            &mut needed,
+            &mut count,
+            Some(info.as_mut_ptr()),
+            &mut reason,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        for entry in info.iter().take((count.min(n as u32)) as usize) {
+            // `strAppName` is the friendly application name ("Notepad"), which is what Explorer
+            // prints; fall back to nothing rather than a service or an empty string.
+            let name = from_wide(&entry.strAppName);
+            let name = name.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod hash_tests {
     use super::*;

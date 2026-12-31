@@ -1371,8 +1371,16 @@ unsafe fn run_effect(hwnd: HWND, e: Effect) {
             old_inner,
             new_name,
             is_dir,
+            replace,
         } => {
-            crate::zip_fast::zip_rename(zip, old_inner, new_name, is_dir, h.app.notifier.clone());
+            crate::zip_fast::zip_rename(
+                zip,
+                old_inner,
+                new_name,
+                is_dir,
+                replace,
+                h.app.notifier.clone(),
+            );
         }
         Effect::ZipNewItem {
             zip,

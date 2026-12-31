@@ -598,6 +598,10 @@ fn extract_zip_parallel(
         }
     }
 
+    // Explorer writes what it can first and only then asks about names the destination already
+    // holds, so a pending answer never delays files that were free to extract.
+    files.sort_by_key(|(_, dst)| usize::from(std::fs::symlink_metadata(dst).is_err()));
+
     let mut sorted_dirs: Vec<PathBuf> = dirs_to_make.into_iter().collect();
     sorted_dirs.sort_by_key(|p| p.as_os_str().len());
     for d in sorted_dirs {
@@ -605,6 +609,12 @@ fn extract_zip_parallel(
     }
 
     let total_files = files.len();
+    let zip_label: Arc<str> = Arc::from(
+        zip_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".to_string()),
+    );
     let done_bytes = Arc::new(AtomicU64::new(0));
     let done_files = Arc::new(AtomicUsize::new(0));
     let current_name = Arc::new(Mutex::new(String::new()));
@@ -703,6 +713,8 @@ fn extract_zip_parallel(
                 let cur_name = current_name.clone();
                 let err_flag = had_error.clone();
                 let ctrl = ctrl.clone();
+                let notifier = notifier.clone();
+                let zip_label = zip_label.clone();
                 scope.spawn(move || {
                     lower_thread_priority();
                     let Ok(mut zf) = File::open(zip_path) else {
@@ -714,7 +726,48 @@ fn extract_zip_parallel(
                             return;
                         }
                         let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                        let Some((item, dst)) = next else { break };
+                        let Some((item, mut dst)) = next else { break };
+                        // A name the destination already holds is Explorer's "Replace or Skip
+                        // Files" question; "Do this for all conflicts" answers the rest silently.
+                        if std::fs::symlink_metadata(&dst).is_ok() {
+                            let file_name = dst
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let remaining = q.lock().unwrap_or_else(|e| e.into_inner()).len();
+                            // `ask_conflict` serializes the question across the job's workers, so
+                            // parallel extraction can still ask about one file at a time while the
+                            // writes themselves stay concurrent.
+                            let decision = crate::fast_io::ask_conflict(
+                                &ctrl,
+                                &notifier,
+                                file_name.clone(),
+                                item.uncompressed,
+                                dos_to_filetime(item.dos_date, item.dos_time),
+                                zip_label.to_string(),
+                                &dst,
+                                remaining,
+                            );
+                            match decision {
+                                Some(ops::ConflictChoice::Skip) => {
+                                    // A skipped item still uses its share of the progress bar.
+                                    db.fetch_add(item.uncompressed, Ordering::Relaxed);
+                                    df.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                Some(ops::ConflictChoice::KeepBoth) => {
+                                    let Some(parent) = dst.parent().map(|p| p.to_path_buf()) else {
+                                        break;
+                                    };
+                                    dst = crate::fast_io::numbered_copy_dest(
+                                        &parent, &file_name, false,
+                                    );
+                                }
+                                Some(ops::ConflictChoice::Replace) => {}
+                                // The job was cancelled while the question was open.
+                                None => return,
+                            }
+                        }
                         if let Some(name) = dst.file_name() {
                             *cur_name.lock().unwrap_or_else(|e| e.into_inner()) =
                                 name.to_string_lossy().into_owned();
@@ -739,6 +792,116 @@ fn extract_zip_parallel(
         return ExtractOutcome::Fallback;
     }
     ExtractOutcome::Done(done_bytes.load(Ordering::Relaxed))
+}
+
+/// Lists an archive's member names with tar.exe, so the fallback path can tell which destination
+/// files it is about to overwrite. Read-only, and any failure (no tar, unreadable archive, odd
+/// output) simply means no question is asked and the extraction proceeds as it always did.
+fn tar_members(zip_path: &Path) -> Option<Vec<String>> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let tar = find_tar_exe();
+    if !tar.exists() {
+        return None;
+    }
+    let mut child = std::process::Command::new(&tar)
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("-tf")
+        .arg(zip_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // Drain the pipe before waiting: a long listing would otherwise fill it and wedge tar.
+    let mut raw = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut raw);
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let names: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if names.is_empty() {
+        None
+    } else {
+        Some(names)
+    }
+}
+
+/// Explorer asks about files an extraction would overwrite. tar.exe cannot be interrupted per
+/// file, so the question is asked once for the archive and the answer is expressed as tar's own
+/// `--skip-old-files`. Returns true when existing files must be left alone.
+fn tar_skip_existing(
+    zip_path: &Path,
+    dest_dir: &Path,
+    ctrl: &Arc<JobControl>,
+    notifier: &Notifier,
+) -> bool {
+    let Some(members) = tar_members(zip_path) else {
+        return false;
+    };
+    let mut first: Option<String> = None;
+    let mut more = 0usize;
+    for name in members {
+        // Folders merge, exactly as they do in Explorer, so they are not a conflict.
+        if name.ends_with('/') {
+            continue;
+        }
+        let Some(rel) = safe_rel_path(&name) else {
+            continue;
+        };
+        let target = dest_dir.join(&rel);
+        if std::fs::symlink_metadata(&target).is_ok() {
+            if first.is_none() {
+                first = Some(rel.to_string_lossy().into_owned());
+            } else {
+                more += 1;
+            }
+        }
+    }
+    let Some(file_name) = first else {
+        return false;
+    };
+    let target = dest_dir.join(&file_name);
+    let answer = ctrl.with_conflict_gate(|| {
+        if let Some(c) = ctrl.remembered_conflict() {
+            return Some(c);
+        }
+        notifier.send(Msg::JobConflict(crate::ops::JobConflict {
+            id: ctrl.id,
+            file_name,
+            src_size: 0,
+            dst_size: std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0),
+            // The member's own date and size are inside the archive, which this path does not
+            // parse; Explorer's "—" is used rather than inventing a number.
+            src_mtime: 0,
+            dst_mtime: crate::fast_io::filetime_of(&target),
+            dst_folder: dest_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            src_label: zip_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            remaining: more,
+            no_keep_both: true,
+        }));
+        ctrl.wait_conflict()
+    });
+    match answer {
+        Some(ops::ConflictChoice::Replace) => false,
+        // Skip (and Cancel, which behaves as skip here) leaves every existing file untouched.
+        _ => true,
+    }
 }
 
 /// Extracts an archive rapidly on a background thread:
@@ -808,14 +971,23 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
             let _ = std::fs::create_dir_all(&dest_dir);
             let tar = find_tar_exe();
             let mut ok = false;
-            if tar.exists() {
+            // Ask before this path overwrites anything: tar.exe cannot prompt per file itself.
+            let skip_old = tar_skip_existing(&zip_path, &dest_dir, &ctrl, &notifier);
+            if tar.exists() && !ctrl.is_cancelled() {
                 let baseline = crate::fs::calc_folder_size(&dest_dir, &ctrl.cancelled);
+                // Long option first: it is unambiguous for bsdtar's parser wherever else it lands.
+                let mut tar_args: Vec<std::ffi::OsString> = Vec::new();
+                if skip_old {
+                    // bsdtar's own flag for Explorer's "Skip this file", applied across the run.
+                    tar_args.push("--skip-old-files".into());
+                }
+                tar_args.push("-xf".into());
+                tar_args.push(zip_path.clone().into_os_string());
+                tar_args.push("-C".into());
+                tar_args.push(dest_dir.clone().into_os_string());
                 if let Ok(mut child) = std::process::Command::new(&tar)
                     .creation_flags(CREATE_NO_WINDOW)
-                    .args(["-xf"])
-                    .arg(&zip_path)
-                    .args(["-C"])
-                    .arg(&dest_dir)
+                    .args(&tar_args)
                     .spawn()
                 {
                     let mut last_poll = Instant::now();
@@ -869,9 +1041,12 @@ pub fn extract_zip_fast(zip_path: PathBuf, dest_dir: PathBuf, notifier: Notifier
                     .env("TEX_ZIP", &zip_path)
                     .env("TEX_DEST", &dest_dir)
                     .args([
-                        "-NoProfile",
-                        "-Command",
-                        "Expand-Archive -LiteralPath $env:TEX_ZIP -DestinationPath $env:TEX_DEST -Force",
+                        "-NoProfile".to_string(),
+                        "-Command".to_string(),
+                        format!(
+                            "Expand-Archive -LiteralPath $env:TEX_ZIP -DestinationPath $env:TEX_DEST{}",
+                            if skip_old { "" } else { " -Force" }
+                        ),
                     ])
                     .status();
             }
@@ -1806,6 +1981,7 @@ pub fn zip_rename(
     old_inner: String,
     new_name: String,
     is_dir: bool,
+    replace: bool,
     notifier: Notifier,
 ) {
     if !is_safe_segment(&new_name) {
@@ -1819,6 +1995,46 @@ pub fn zip_rename(
             .unwrap_or_default();
         let new_clean = format!("{parent_prefix}{new_name}");
         let old_dir_prefix = format!("{old_clean}/");
+        // A rename must not silently take over a name another item in the archive already holds.
+        // Folders merge (no conflict); a file over a file is the one case the user confirms.
+        let victims: Vec<String> = match read_raw_cd(&zip_path) {
+            Ok(list) => list
+                .iter()
+                .filter(|e| {
+                    let n = e.name.trim_end_matches('/');
+                    !n.eq_ignore_ascii_case(&old_clean) && n.eq_ignore_ascii_case(&new_clean)
+                })
+                .map(|e| e.name.clone())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let victim_is_dir = victims.first().is_some_and(|n| n.ends_with('/'));
+        // Folder onto folder merges, file onto file needs the user's answer, and a file and a
+        // folder can never trade places.
+        let drop_victim = if victims.is_empty() {
+            false
+        } else if is_dir == victim_is_dir {
+            if !is_dir && !replace {
+                notifier.send(Msg::ZipError {
+                    zip: zip_path,
+                    error: format!(
+                        "An item named \"{new_name}\" already exists in this location. Rename failed."
+                    ),
+                });
+                return;
+            }
+            true
+        } else {
+            notifier.send(Msg::ZipError {
+                zip: zip_path,
+                error: format!(
+                    "There is already {} with the same name as the {} name you specified.",
+                    if victim_is_dir { "a folder" } else { "a file" },
+                    if is_dir { "folder" } else { "file" },
+                ),
+            });
+            return;
+        };
         if let Err(e) = rewrite_zip(
             &zip_path,
             |e| {
@@ -1831,11 +2047,17 @@ pub fn zip_rename(
                         .is_some_and(|p| p.eq_ignore_ascii_case(&old_dir_prefix))
                     {
                         Some(format!("{new_clean}/{}", &cur[old_dir_prefix.len()..]))
+                    } else if drop_victim && cur.eq_ignore_ascii_case(&format!("{new_clean}/")) {
+                        // Merging into a folder that already exists: one marker is enough.
+                        None
                     } else {
                         Some(e.name.clone())
                     }
                 } else if cur.eq_ignore_ascii_case(&old_clean) {
                     Some(new_clean.clone())
+                } else if drop_victim && cur.eq_ignore_ascii_case(&new_clean) {
+                    // The user agreed to replace it: the old entry leaves the archive.
+                    None
                 } else {
                     Some(e.name.clone())
                 }
@@ -2241,6 +2463,183 @@ mod rewrite_safety_tests {
 
     /// The healthy path must keep working: an identity rewrite preserves every entry, and a
     /// rewrite that drops one entry (a delete) yields an archive without it.
+    /// Builds an archive holding `files` (name, bytes) and empty folder markers `dirs`.
+    fn zip_with(zip: &Path, files: &[(&str, &[u8])], dirs: &[&str]) {
+        let out = File::create(zip).unwrap();
+        let mut writer = BufWriter::new(out);
+        let mut offset = 0u64;
+        let mut entries = Vec::new();
+        for (name, bytes) in files {
+            let on_disk = zip
+                .parent()
+                .unwrap()
+                .join(format!("src-{}.bin", std::process::id()));
+            std::fs::write(&on_disk, bytes).unwrap();
+            write_file_entry(
+                &mut writer,
+                &mut offset,
+                &mut entries,
+                (*name).to_string(),
+                &on_disk,
+            )
+            .unwrap();
+            let _ = std::fs::remove_file(&on_disk);
+        }
+        for d in dirs {
+            write_empty_entry(
+                &mut writer,
+                &mut offset,
+                &mut entries,
+                (*d).to_string(),
+                true,
+            )
+            .unwrap();
+        }
+        finalize_cd_and_eocd(&mut writer, &entries, offset).unwrap();
+        writer.flush().unwrap();
+    }
+
+    fn names_of(zip: &Path) -> Vec<String> {
+        let mut v: Vec<String> = read_raw_cd(zip)
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Renaming onto a name another file already holds is refused until the user says replace,
+    /// and then the replaced entry is gone instead of leaving two items with one name.
+    /// The tar.exe fallback needs the member list to know what it is about to overwrite. If the
+    /// runner has no tar.exe, or cannot read the archive, the helper must say so quietly rather
+    /// than blocking or inventing a list.
+    #[test]
+    fn tar_members_lists_the_archive_without_running_it() {
+        let zip = tmp_zip("tar-list");
+        zip_with(&zip, &[("one.txt", b"1"), ("dir/two.txt", b"22")], &[]);
+        match tar_members(&zip) {
+            Some(names) => {
+                assert!(
+                    names.iter().any(|n| n.trim_end_matches('/') == "one.txt"),
+                    "missing one.txt in {names:?}"
+                );
+                assert!(
+                    names
+                        .iter()
+                        .any(|n| n.trim_end_matches('/') == "dir/two.txt"),
+                    "missing dir/two.txt in {names:?}"
+                );
+            }
+            None => eprintln!("tar.exe unavailable on this runner; listing check skipped"),
+        }
+        let _ = std::fs::remove_dir_all(zip.parent().unwrap());
+    }
+
+    #[test]
+    fn zip_rename_onto_a_file_needs_permission_then_replaces() {
+        let zip = tmp_zip("rename-clash");
+        zip_with(&zip, &[("a.txt", b"incoming"), ("b.txt", b"original")], &[]);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        zip_rename(
+            zip.clone(),
+            "a.txt".into(),
+            "b.txt".into(),
+            false,
+            false,
+            Notifier::new(tx),
+        );
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Msg::ZipError { error, .. }) => {
+                assert!(
+                    error.contains("already exists"),
+                    "unexpected refusal: {error}"
+                )
+            }
+            Ok(_) => panic!("expected a refusal, got a change message"),
+            Err(_) => panic!("the rename thread never reported"),
+        }
+        assert_eq!(
+            names_of(&zip),
+            vec!["a.txt".to_string(), "b.txt".to_string()]
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        zip_rename(
+            zip.clone(),
+            "a.txt".into(),
+            "b.txt".into(),
+            false,
+            true,
+            Notifier::new(tx),
+        );
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Msg::ZipChanged(_)) => {}
+            Ok(_) => panic!("expected success, got another message"),
+            Err(_) => panic!("the rename thread never reported"),
+        }
+        assert_eq!(names_of(&zip), vec!["b.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(zip.parent().unwrap());
+    }
+
+    /// Two folders of the same name merge, so a folder rename must not be blocked by it.
+    #[test]
+    fn zip_folder_rename_onto_existing_folder_merges() {
+        let zip = tmp_zip("rename-merge");
+        zip_with(&zip, &[("keep/z.txt", b"z")], &["keep/", "new/"]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        zip_rename(
+            zip.clone(),
+            "new".into(),
+            "keep".into(),
+            true,
+            false,
+            Notifier::new(tx),
+        );
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Msg::ZipChanged(_)) => {}
+            Ok(_) => panic!("expected a merge, got another message"),
+            Err(_) => panic!("the rename thread never reported"),
+        }
+        let names = names_of(&zip);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.trim_end_matches('/') == "keep")
+                .count(),
+            1
+        );
+        assert!(names.contains(&"keep/z.txt".to_string()));
+        let _ = std::fs::remove_dir_all(zip.parent().unwrap());
+    }
+
+    /// Extracting over an existing file goes through Explorer's question: Skip leaves the old
+    /// file alone, Replace overwrites it in place.
+    #[test]
+    fn extract_conflict_follows_the_users_answer() {
+        for (choice, want) in [
+            (ops::ConflictChoice::Skip, &b"original"[..]),
+            (ops::ConflictChoice::Replace, &b"incoming"[..]),
+        ] {
+            let zip = tmp_zip("extract-clash");
+            zip_with(&zip, &[("a.txt", b"incoming")], &[]);
+            let out = zip.parent().unwrap().join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            let existing = out.join("a.txt");
+            std::fs::write(&existing, b"original").unwrap();
+
+            let ctrl = JobControl::new(JobKind::Extract);
+            ctrl.resolve_conflict(choice, true);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let outcome = extract_zip_parallel(&zip, &out, &ctrl, "Extracting", &Notifier::new(tx));
+            assert!(matches!(outcome, ExtractOutcome::Done(_)));
+            assert_eq!(std::fs::read(&existing).unwrap(), want, "{choice:?}");
+            let _ = std::fs::remove_dir_all(&out);
+            let _ = std::fs::remove_file(&zip);
+        }
+    }
+
     #[test]
     fn identity_and_delete_rewrites_stay_valid() {
         let zip = tmp_zip("roundtrip");

@@ -218,13 +218,26 @@ pub enum Hit {
     ExtWarnNo,
     DelWarnYes,
     DelWarnNo,
+    RenameAskYes,
+    RenameAskNo,
     JobPause(u64),
     JobCancel(u64),
     JobsMinimize,
     JobsRestore,
     JobsCancelAll,
+    LockedRetry,
+    LockedSkip,
+    LockedCancel,
+    LockedApplyAll,
     ConflictChoice(u64, crate::ops::ConflictChoice),
     ConflictApplyAll,
+    /// "Compare info for both files" opens Explorer's second window.
+    ConflictCompare(u64),
+    /// Which side to keep inside the compare view.
+    ConflictPick(crate::ops::ConflictChoice),
+    ConflictSkipSame,
+    ConflictContinue,
+    ConflictCompareCancel,
     Command(Cmd),
     Nav(usize),
     NavExpand(usize),
@@ -285,13 +298,24 @@ impl Hit {
                 | Hit::ExtWarnNo
                 | Hit::DelWarnYes
                 | Hit::DelWarnNo
+                | Hit::RenameAskYes
+                | Hit::RenameAskNo
                 | Hit::JobPause(_)
                 | Hit::JobCancel(_)
                 | Hit::JobsMinimize
                 | Hit::JobsRestore
                 | Hit::JobsCancelAll
+                | Hit::LockedRetry
+                | Hit::LockedSkip
+                | Hit::LockedCancel
+                | Hit::LockedApplyAll
                 | Hit::ConflictChoice(_, _)
                 | Hit::ConflictApplyAll
+                | Hit::ConflictCompare(_)
+                | Hit::ConflictPick(_)
+                | Hit::ConflictSkipSame
+                | Hit::ConflictContinue
+                | Hit::ConflictCompareCancel
                 | Hit::Command(_)
                 | Hit::Nav(_)
                 | Hit::NavExpand(_)
@@ -384,6 +408,8 @@ pub enum Effect {
         old_inner: String,
         new_name: String,
         is_dir: bool,
+        /// Only set after the user confirmed Explorer's replace prompt.
+        replace: bool,
     },
     ZipNewItem {
         zip: PathBuf,
@@ -494,7 +520,17 @@ pub enum Drag {
     },
 }
 
-/// A destructive action waiting for the user's answer, worded like Explorer's prompts.
+/// A rename that collides with a sibling name, waiting on Explorer's replace prompt.
+#[derive(Clone, Debug)]
+pub struct RenameAsk {
+    pub path: PathBuf,
+    pub new_name: String,
+    /// Row whose inline editor to reopen when the user says No, or `usize::MAX` if that rename did
+    /// not come from an open editor.
+    pub edit_at: usize,
+}
+
+/// A permanent delete waiting for the user's answer, worded like Explorer's prompts.
 #[derive(Clone, Debug)]
 pub enum ConfirmDel {
     /// Empty the whole Recycle Bin.
@@ -556,10 +592,28 @@ pub struct App {
     /// Explorer always asks before data is destroyed for good, so permanent deletes wait here
     /// until the user answers.
     pub confirm_del: Option<ConfirmDel>,
+    /// Rename onto an existing sibling name, awaiting the replace answer.
+    pub rename_ask: Option<RenameAsk>,
+    /// Set only after the user confirmed the replace, so the dispatch does not prompt twice.
+    pub rename_replace: bool,
     /// Active background Copy / Move / Extract / Compress popups.
     pub jobs: Vec<crate::ops::JobProgress>,
     pub jobs_minimized: bool,
     pub active_conflict: Option<crate::ops::JobConflict>,
+    /// True while the wider "Which files do you want to keep?" compare view is shown instead of
+    /// the Replace-or-Skip card.
+    /// Explorer's "file is open in another program" question, answered Try again / Skip / Cancel.
+    pub active_locked: Option<crate::ops::JobLocked>,
+    /// Questions that arrived while another card was already up. Each one has a worker thread
+    /// blocked on its answer, so they are queued rather than dropped - replacing a card would
+    /// strand the job that asked for it.
+    pub conflict_queue: std::collections::VecDeque<crate::ops::JobConflict>,
+    pub locked_queue: std::collections::VecDeque<crate::ops::JobLocked>,
+    /// Explorer's "Do this for all current items" tick on the File In Use dialog.
+    pub locked_apply_all: bool,
+    pub conflict_compare: bool,
+    /// The side selected in the compare view; Continue applies it.
+    pub conflict_pick: crate::ops::ConflictChoice,
     pub conflict_apply_all: bool,
     /// Pending slow-click inline rename (item position).
     pub rename_pending_pos: Option<usize>,
@@ -627,9 +681,17 @@ impl App {
             ctx_menu: None,
             confirm_ext: None,
             confirm_del: None,
+            rename_ask: None,
+            rename_replace: false,
             jobs: Vec::new(),
             jobs_minimized: false,
             active_conflict: None,
+            active_locked: None,
+            locked_apply_all: false,
+            conflict_queue: Default::default(),
+            locked_queue: Default::default(),
+            conflict_compare: false,
+            conflict_pick: crate::ops::ConflictChoice::Replace,
             conflict_apply_all: false,
             rename_pending_pos: None,
             open_anim: 0.0,
@@ -811,6 +873,11 @@ impl App {
             self.ctx_menu = None;
             self.confirm_ext = None;
             self.confirm_del = None;
+            self.rename_ask = None;
+            self.active_locked = None;
+            self.locked_apply_all = false;
+            self.conflict_queue.clear();
+            self.locked_queue.clear();
         }
         self.release_thumbnails();
         self.sync_title();
@@ -827,6 +894,11 @@ impl App {
             self.ctx_menu = None;
             self.confirm_ext = None;
             self.confirm_del = None;
+            self.rename_ask = None;
+            self.active_locked = None;
+            self.locked_apply_all = false;
+            self.conflict_queue.clear();
+            self.locked_queue.clear();
             self.active = i;
             self.sync_title();
             self.request_thumbnails();
@@ -845,6 +917,27 @@ impl App {
         };
         if self.focus != Focus::Search {
             self.search.set(&s);
+        }
+    }
+
+    /// Shows the next queued question, if a card is not already up. Every queued question has a
+    /// worker thread parked on its answer, so nothing may be left behind.
+    pub fn promote_question(&mut self) {
+        if self.active_conflict.is_some() || self.active_locked.is_some() {
+            return;
+        }
+        if let Some(l) = self.locked_queue.pop_front() {
+            self.active_locked = Some(l);
+            self.locked_apply_all = false;
+            self.invalidate();
+            return;
+        }
+        if let Some(c) = self.conflict_queue.pop_front() {
+            self.active_conflict = Some(c);
+            self.conflict_apply_all = false;
+            self.conflict_compare = false;
+            self.conflict_pick = crate::ops::ConflictChoice::Replace;
+            self.invalidate();
         }
     }
 
