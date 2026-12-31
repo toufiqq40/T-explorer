@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, GetCursorPos, GetMessageW,
-    PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow,
+    IsWindow, PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow,
     SetWindowsHookExW, TrackPopupMenuEx, UnhookWindowsHookEx, HHOOK, HICON, KBDLLHOOKSTRUCT,
     MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -187,7 +187,11 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                 let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
                 if !ctrl && !alt && !shift {
                     let target = HWND(TARGET_HWND.load(Ordering::Relaxed) as *mut _);
-                    if !target.0.is_null() {
+                    // The window behind this handle can be gone while the process lives on (close to
+                    // tray, a second instance exiting). Swallowing the key then would leave Win+V and
+                    // Win+. dead for the user with nothing shown in their place, so a stale handle is
+                    // cleared and the keystroke goes through to Windows as if we were not running.
+                    if !target.0.is_null() && IsWindow(Some(target)).as_bool() {
                         if kb.vkCode == b'V' as u32 {
                             suppress_start_menu();
                             let _ =
@@ -199,6 +203,8 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                             let _ = PostMessageW(Some(target), WM_SHOW_EMOJI, WPARAM(0), LPARAM(0));
                             return LRESULT(1);
                         }
+                    } else if !target.0.is_null() {
+                        TARGET_HWND.store(0, Ordering::Relaxed);
                     }
                 }
             }
@@ -241,6 +247,8 @@ pub fn install_hotkeys(hwnd: HWND, instance: HINSTANCE) {
 }
 
 pub fn uninstall_hotkeys() {
+    // Stop intercepting before anything else: with no target the hook must not swallow keys.
+    TARGET_HWND.store(0, Ordering::Relaxed);
     let tid = HOOK_THREAD.swap(0, Ordering::Relaxed);
     if tid != 0 {
         unsafe {
