@@ -93,8 +93,12 @@ pub fn delete_from_trash(hwnd: HWND, stored_paths: Vec<PathBuf>, notifier: Notif
 
 /// Empties the system Recycle Bin across all drives, under the shell's own quota rules.
 pub fn empty_trash(hwnd: HWND, notifier: Notifier) {
+    // `HWND` is a bare pointer and so is not `Send`; the handle value is handed over instead and
+    // only ever used as a dialog owner, which the main window outlives.
+    let h = hwnd.0 as isize;
     std::thread::spawn(move || {
         let _com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let hwnd = HWND(h as *mut _);
         let r = crate::shell::empty_recycle_bin(hwnd, true);
         notifier.send(Msg::OpDone {
             folders: Vec::new(),
@@ -191,8 +195,10 @@ fn unescape_field(s: &str) -> String {
 /// location as their "Deleted from". Anything the shell refuses to take keeps its legacy record,
 /// so a later start tries again.
 pub fn migrate_legacy_bin(hwnd: HWND, notifier: Notifier) {
+    let h = hwnd.0 as isize;
     std::thread::spawn(move || {
         let _com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let hwnd = HWND(h as *mut _);
         let mut migrated = 0usize;
         let mut pending = 0usize;
         for dir in legacy_bin_dirs() {
@@ -216,7 +222,9 @@ pub fn migrate_legacy_bin(hwnd: HWND, notifier: Notifier) {
                 .lines()
                 .filter(|l| {
                     let id = l.split('\t').next().map(unescape_field).unwrap_or_default();
-                    !done.iter().any(|d| d.file_name().is_some_and(|n| n == id))
+                    !done
+                        .iter()
+                        .any(|d| d.file_name().is_some_and(|n| n.to_string_lossy() == id))
                 })
                 .collect();
             if left.is_empty() {
