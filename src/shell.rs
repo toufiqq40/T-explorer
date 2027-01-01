@@ -1512,6 +1512,7 @@ fn item_size_and_mtime(it: &IShellItem) -> (u64, u64) {
 fn entry_from_shell_item(
     it: &IShellItem,
     parent_parsing: Option<String>,
+    require_namespace_path: bool,
 ) -> Option<crate::fs::Entry> {
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
     use windows::Win32::System::SystemServices::{
@@ -1524,7 +1525,7 @@ fn entry_from_shell_item(
             return None;
         }
         let parsing = item_display_name(it, SIGDN_DESKTOPABSOLUTEPARSING)?;
-        if !parsing.starts_with("::") {
+        if require_namespace_path && !parsing.starts_with("::") {
             return None;
         }
         let name = item_display_name(it, SIGDN_NORMALDISPLAY).unwrap_or_else(|| parsing.clone());
@@ -1603,7 +1604,7 @@ pub fn list_portable_devices() -> Vec<crate::fs::Entry> {
             if attrs.0 & SFGAO_FILESYSTEM.0 != 0 {
                 continue;
             }
-            if let Some(entry) = entry_from_shell_item(&it, None) {
+            if let Some(entry) = entry_from_shell_item(&it, None, true) {
                 if !entry.hidden() {
                     out.push(entry);
                 }
@@ -1645,7 +1646,7 @@ pub fn list_shell_folder(
                 break;
             }
             let Some(it) = batch[0].take() else { break };
-            if let Some(entry) = entry_from_shell_item(&it, Some(parsing.to_string())) {
+            if let Some(entry) = entry_from_shell_item(&it, Some(parsing.to_string()), true) {
                 out.push(entry);
             }
         }
@@ -1674,16 +1675,15 @@ pub fn list_recycle_bin(
     use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
     let mut out: Vec<crate::fs::Entry> = Vec::new();
     let mut origins: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
+    let mut skipped = 0usize;
     unsafe {
         // This is called straight from a listing thread, which has no COM apartment of its own.
         // Without it every shell call below fails and the bin simply looks empty - the items are
         // still in Windows' bin, so nothing else hints that anything went wrong.
         let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
-        let Ok(folder) = resolve_shell_item(RECYCLE_BIN_PARSING) else {
-            return Err("Windows would not open the Recycle Bin folder.".to_string());
-        };
+        let folder = bin_folder_item()?;
         let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else {
-            return Err("The Recycle Bin could not be enumerated.".to_string());
+            return Err("Recycle Bin: Windows would not hand over its item list.".to_string());
         };
         // Canonical names, resolved by the shell itself: no hardcoded property GUIDs to get wrong.
         let mut from_key = PROPERTYKEY::default();
@@ -1702,8 +1702,13 @@ pub fn list_recycle_bin(
                 break;
             }
             let Some(it) = batch[0].take() else { break };
-            let Some(mut entry) = entry_from_shell_item(&it, Some(RECYCLE_BIN_PARSING.to_string()))
+            // The bin reports its children however it likes - a `::{...}\$R...` namespace path or a
+            // real `C:\$Recycle.Bin\...` path - and dropping either one silently is what made the
+            // view look empty while Explorer listed the same items.
+            let Some(mut entry) =
+                entry_from_shell_item(&it, Some(RECYCLE_BIN_PARSING.to_string()), false)
             else {
+                skipped += 1;
                 continue;
             };
             if let Ok(i2) = it.cast::<IShellItem2>() {
@@ -1730,7 +1735,68 @@ pub fn list_recycle_bin(
             out.push(entry);
         }
     }
+    if out.is_empty() && skipped > 0 {
+        return Err(format!(
+            "Recycle Bin: Windows reported {skipped} item(s) but none could be read."
+        ));
+    }
     Ok((out, origins))
+}
+
+/// The Recycle Bin folder, in whichever spelling this Windows build is willing to resolve.
+///
+/// `SHCreateItemFromParsingName` is picky about known-folder names: every other shell lookup in this
+/// file uses the `shell:::{GUID}` form, and that one works, while a bare `::{GUID}` was the only
+/// spelling tried here and a failure returned an empty listing. Try both, then find the bin as a
+/// child of This PC, which is an enumeration this app is known to get right. The reasons are
+/// reported into the view: an empty Recycle Bin and an unreadable one must never look the same.
+fn bin_folder_item() -> std::result::Result<IShellItem, String> {
+    const GUID: &str = "645ff040-5081-101b-9f08-00aa002f9456";
+    let mut why = Vec::new();
+    unsafe {
+        for (label, form) in [
+            ("shell:::", format!("shell:::{{{GUID}}}")),
+            ("::", format!("::{{{GUID}}}")),
+        ] {
+            let pw = wide(&form);
+            match SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(pw.as_ptr()), None) {
+                Ok(it) => return Ok(it),
+                Err(e) => why.push(format!("{label} 0x{:08X}", e.code().0 as u32)),
+            }
+        }
+        // Last resort: enumerate This PC and take the child that is the bin.
+        let pc = format!("shell:::{{20D04FE0-3AEA-1069-A2D8-08002B30309D}}");
+        let pw = wide(&pc);
+        if let Ok(this_pc) =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(pw.as_ptr()), None)
+        {
+            if let Ok(en) = this_pc.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) {
+                loop {
+                    let mut batch: [Option<IShellItem>; 1] = [None];
+                    let mut got = 0u32;
+                    if en.Next(&mut batch, Some(&mut got)).is_err() || got == 0 {
+                        break;
+                    }
+                    let Some(it) = batch[0].take() else { break };
+                    let raw = item_display_name(&it, SIGDN_DESKTOPABSOLUTEPARSING)
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    if raw.contains(GUID) {
+                        return Ok(it);
+                    }
+                }
+                why.push("This PC has no bin child".to_string());
+            } else {
+                why.push("This PC could not be enumerated".to_string());
+            }
+        } else {
+            why.push("This PC could not be opened".to_string());
+        }
+    }
+    Err(format!(
+        "Recycle Bin: Windows would not open it ({}).",
+        why.join(", ")
+    ))
 }
 
 /// Emptying through the shell, so every drive's bin is emptied under the shell's own quota and
