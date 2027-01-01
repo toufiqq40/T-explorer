@@ -223,6 +223,11 @@ pub fn run(intent: crate::default_handler::LaunchIntent) -> Result<()> {
         );
         // Hand anything the old private Recycle Bin still holds over to Windows' own bin, once.
         crate::trash::migrate_legacy_bin(hwnd, notifier.clone());
+        // An auto-start entry written by an older build launches the exe with no `--background`, so
+        // signing in opened a window even though the Settings toggle looked enabled. Quiet it down.
+        if crate::default_handler::repair_autostart().unwrap_or(false) {
+            println!("repaired a non-silent auto-start entry");
+        }
         let clipboard = crate::clipboard::ClipboardManager::new(
             hwnd,
             theme.clone(),

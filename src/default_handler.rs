@@ -424,6 +424,13 @@ pub fn is_autostart_enabled() -> bool {
     read_value(KEY_RUN, RUN_VALUE).is_some_and(|v| value_matches_exe(&v, &exe_lower))
 }
 
+/// Whether an auto-start command launches the app without showing a window. `--background` is what
+/// this build writes; `--tray` is the older spelling the argument parser still honours.
+fn args_are_silent(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    lower.contains("--background") || lower.contains("--tray")
+}
+
 /// Enables or disables silent background auto-start strictly under `HKCU\...\Run`.
 pub fn set_autostart(enable: bool) -> Result<(), String> {
     if enable {
@@ -438,6 +445,26 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
         delete_value(KEY_RUN, RUN_VALUE);
         Ok(())
     }
+}
+
+/// Repairs an auto-start entry that belongs to this app but would open a window at sign-in.
+///
+/// Older builds, and the value a manual `reg add` leaves behind, register the bare exe path with no
+/// `--background`, so the toggle read "on" while Windows still popped a window every sign-in. The
+/// entry is only rewritten when it is ours *and* not silent, and only inside `HKCU`.
+pub fn repair_autostart() -> Result<bool, String> {
+    let Some(exe) = current_exe_str() else {
+        return Ok(false);
+    };
+    let exe_lower = exe.to_lowercase();
+    let Some(value) = read_value(KEY_RUN, RUN_VALUE) else {
+        return Ok(false);
+    };
+    if !value_matches_exe(&value, &exe_lower) || args_are_silent(&value) {
+        return Ok(false);
+    }
+    set_autostart(true)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -457,6 +484,22 @@ mod handler_tests {
         // A directory that merely happens to be named T-explorer.exe is not our handler.
         assert!(!value_is_ours(
             r##""D:\backups\T-explorer.exe\nested\app.exe""##
+        ));
+    }
+
+    #[test]
+    fn only_a_flagged_command_starts_silently() {
+        assert!(args_are_silent(r##""C:\app\T-explorer.exe" --background"##));
+        assert!(args_are_silent(r##""C:\app\t-explorer.exe" --Background"##));
+        assert!(args_are_silent(r##""C:\app\T-explorer.exe" --tray"##));
+        assert!(args_are_silent(
+            r##""C:\app\T-explorer.exe" --background "%1""##
+        ));
+        // The bare path an older build registered: Windows would still open a window at
+        // sign-in, even though the Settings toggle read as enabled.
+        assert!(!args_are_silent(r##""C:\app\T-explorer.exe""##));
+        assert!(!args_are_silent(
+            r##""C:\app\T-explorer.exe" --new-window""##
         ));
     }
 
