@@ -26,7 +26,6 @@ use windows::Win32::System::Ole::{
     IDropTarget, IDropTarget_Impl, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
     DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
-use windows::Win32::System::WindowsProgramming::GetLogicalDrives;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
@@ -1786,25 +1785,6 @@ pub fn list_recycle_bin(
     Ok((out, origins))
 }
 
-/// The folder's absolute child-list PIDL, parsed straight from its `shell:::` display name.
-/// Free it with `ILFree`. This avoids `IShellItem::GetIdList`, whose windows 0.62 receiver is an
-/// opaque pointer type.
-fn bin_absolute_pidl(folder: &IShellItem) -> std::result::Result<*mut ITEMIDLIST, String> {
-    unsafe {
-        let name = match folder.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) {
-            Ok(n) => n,
-            Err(e) => return Err(format!("name 0x{:08X}", e.code().0 as u32)),
-        };
-        let text = path_from_wide(name.slots()).display().to_string();
-        CoTaskMemFree(Some(name.0 as _));
-        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        if let Err(e) = SHParseDisplayName(&wide(&text), None, &mut pidl, 0, None) {
-            return Err(format!("parse 0x{:08X}", e.code().0 as u32));
-        }
-        Ok(pidl)
-    }
-}
-
 /// Children of the Recycle Bin read straight from disk: `D:\$Recycle.Bin\<SID>` on every fixed
 /// volume. Entries are the shell's `$R…` payloads, so the display name comes from the `$I…` record
 /// beside them and the "Folder" column gets the path they were deleted from. Nothing COM-dependent:
@@ -1815,15 +1795,23 @@ fn bin_entries_fallback(
     origins: &mut std::collections::HashMap<PathBuf, String>,
 ) -> Vec<crate::fs::Entry> {
     let mut out = Vec::new();
-    let mask = unsafe { GetLogicalDrives() };
-    for i in 0..26u32 {
+    // Same drive set the This PC view reports, taken from the filesystem layer rather than a
+    // second GetLogicalDrives call.
+    let drives: Vec<String> = crate::fs::list_this_pc()
+        .into_iter()
+        .filter(|e| e.drive.is_some())
+        .map(|e| e.path.display().to_string())
+        .map(|mut p| {
+            if !p.ends_with('\\') {
+                p.push('\\');
+            }
+            p
+        })
+        .collect();
+    for root in drives {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        if mask & (1 << i) == 0 {
-            continue;
-        }
-        let root = format!("{}:\\", (b'A' + i as u8) as char);
         let bins = match crate::fs::list_dir(Path::new(&root), cancel) {
             Ok(v) => v,
             Err(_) => continue,
@@ -1907,32 +1895,38 @@ fn bin_original_name(r_path: &Path) -> Option<String> {
 
 /// Children of a shell folder through the classic `IShellFolder::EnumObjects` route.
 ///
-/// Each child PIDL is relative to the folder, so it is combined with the folder's own absolute PIDL
-/// and turned back into an `IShellItem`; that keeps icons, properties, verbs and the Folder column on
-/// the same code path as every other shell listing instead of rebuilding entries from `IShellFolder2`.
+/// The bin's own absolute PIDL comes from `SHGetSpecialFolderLocation(ssfBITBUCKET)`; each child
+/// PIDL the enumerator returns is relative, so it is combined with the folder PIDL and turned back
+/// into an `IShellItem`. That keeps icons, properties, verbs and the Folder column on the same code
+/// path as every other listing instead of rebuilding entries from `IShellFolder2`.
+///
+/// Note there is no `IShellItem::GetIdList` in windows 0.62 - only `GetParent`, `GetDisplayName`,
+/// `GetAttributes` and `Compare` are exposed on the type - which is why the known-folder call is
+/// used for the parent PIDL.
 fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, String> {
     unsafe {
-        let abs = match bin_absolute_pidl(folder) {
+        let abs = match SHGetSpecialFolderLocation(None, ssfBITBUCKET.0) {
             Ok(p) => p,
-            Err(e) => return Err(e),
+            Err(e) => return Err(format!("known folder 0x{:08X}", e.code().0 as u32)),
         };
         let sf: IShellFolder = match folder.BindToHandler(None, &BHID_SFObject) {
             Ok(sf) => sf,
             Err(e) => {
-                ILFree(abs);
+                ILFree(Some(abs as *const ITEMIDLIST));
                 return Err(format!("BHID_SFObject 0x{:08X}", e.code().0 as u32));
             }
         };
-        let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0) as u32;
+        // _SHCONTF is a bare i32 tuple with no BitOr in this crate version.
+        let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0 | SHCONTF_INCLUDEHIDDEN.0) as u32;
         let mut en: Option<IEnumIDList> = None;
         if sf.EnumObjects(HWND::default(), flags, &mut en).is_err() {
-            ILFree(abs);
-            return Err("IShellFolder::EnumObjects refused".to_string());
+            ILFree(Some(abs as *const ITEMIDLIST));
+            return Err("EnumObjects refused".to_string());
         }
         let en = match en {
             Some(e) => e,
             None => {
-                ILFree(abs);
+                ILFree(Some(abs as *const ITEMIDLIST));
                 return Err("no child enumerator".to_string());
             }
         };
@@ -1940,20 +1934,23 @@ fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, Str
         loop {
             let mut rel: [*mut ITEMIDLIST; 1] = [std::ptr::null_mut()];
             let mut fetched = 0u32;
-            if en.Next(&mut rel, Some(&mut fetched)).is_err() || fetched == 0 || rel[0].is_null() {
+            if en.Next(&mut rel, Some(&mut fetched)).is_err()
+                || fetched == 0
+                || rel[0].is_null()
+            {
                 break;
             }
-            let rel = rel[0];
-            // Child PIDLs are relative to the folder; combined with the folder's absolute PIDL they
-            // become items the rest of the listing (icons, properties, verbs) already understands.
-            let abs_child = ILCombine(Some(abs as *const ITEMIDLIST), Some(rel as *const ITEMIDLIST));
+            let abs_child = ILCombine(
+                Some(abs as *const ITEMIDLIST),
+                Some(rel[0] as *const ITEMIDLIST),
+            );
             if let Some(child) = abs_child {
-                if let Ok(it) = SHCreateItemFromIDList::<IShellItem>(child as *const ITEMIDLIST) {
+                if let Ok(it) = SHCreateItemFromIDList::<IShellItem>(child) {
                     out.push(it);
                 }
                 ILFree(Some(child));
             }
-            ILFree(Some(rel as *const ITEMIDLIST));
+            ILFree(Some(rel[0] as *const ITEMIDLIST));
         }
         ILFree(Some(abs as *const ITEMIDLIST));
         // An empty bin enumerates cleanly; that is not an error, and the caller keeps showing the
