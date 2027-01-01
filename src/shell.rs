@@ -1715,6 +1715,7 @@ pub fn list_recycle_bin(
             match bin_children(&folder) {
                 Ok(v) => children = v,
                 Err(e) if !why.is_empty() => {
+                    // The fast handler refused and the classic route refused too.
                     // Both shell routes refused, or agreed the bin is empty. Read the per-drive bin
                     // folders directly before reporting anything: an empty view while Explorer lists
                     // the same items is the failure the user keeps hitting.
@@ -1726,6 +1727,9 @@ pub fn list_recycle_bin(
                         "Recycle Bin: Windows would not list it ({why}; {e})."
                     ));
                 }
+                // Only `EnumObjects` succeeding with nothing left to try: report the reason rather
+                // than pretend the bin is empty.
+                Err(_) => return Err(format!("Recycle Bin: {why}")),
             }
         }
         // Canonical names, resolved by the shell itself: no hardcoded property GUIDs to get wrong.
