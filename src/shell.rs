@@ -1724,12 +1724,13 @@ pub fn list_recycle_bin(
                     }
                     let mut detail = e;
                     if unread > 0 {
-                        detail.push_str(&format!(
-                            ", and {unread} bin folder(s) could not be read"
-                        ));
+                        detail.push_str(&format!(", and {unread} bin folder(s) could not be read"));
                     }
-                    let why =
-                        if why.is_empty() { detail } else { format!("{why}; {detail}") };
+                    let why = if why.is_empty() {
+                        detail
+                    } else {
+                        format!("{why}; {detail}")
+                    };
                     return Err(format!("Recycle Bin: Windows would not list it ({why})."));
                 }
             }
@@ -1806,8 +1807,7 @@ struct BinRecord {
 }
 
 fn bin_record(bytes: &[u8]) -> Option<BinRecord> {
-    let word =
-        |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().ok()?));
+    let word = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
     let version = word(0)?;
     let size = word(8)?;
     let deleted = word(16)?;
@@ -1942,10 +1942,7 @@ pub fn recycle_bin_held() -> Option<(u64, u64)> {
         let mut info = SHQUERYRBINFO::default();
         info.cbSize = std::mem::size_of::<SHQUERYRBINFO>() as u32;
         SHQueryRecycleBinW(PCWSTR::null(), &mut info).ok()?;
-        Some((
-            info.i64NumItems.max(0) as u64,
-            info.i64Size.max(0) as u64,
-        ))
+        Some((info.i64NumItems.max(0) as u64, info.i64Size.max(0) as u64))
     }
 }
 
@@ -1953,7 +1950,8 @@ pub fn recycle_bin_held() -> Option<(u64, u64)> {
 /// result with `CoTaskMemFree` - it comes from the task allocator, as in both reference file managers.
 fn bin_absolute_pidl() -> std::result::Result<*mut ITEMIDLIST, String> {
     unsafe {
-        if let Ok(p) = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)
+        if let Ok(p) =
+            SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)
         {
             return Ok(p);
         }
@@ -2012,8 +2010,10 @@ fn bin_children() -> std::result::Result<Vec<IShellItem>, String> {
             if en.Next(&mut rel, Some(&mut fetched)).is_err() || fetched == 0 || rel[0].is_null() {
                 break;
             }
-            let child =
-                ILCombine(Some(abs as *const ITEMIDLIST), Some(rel[0] as *const ITEMIDLIST));
+            let child = ILCombine(
+                Some(abs as *const ITEMIDLIST),
+                Some(rel[0] as *const ITEMIDLIST),
+            );
             if !child.is_null() {
                 if let Ok(it) = SHCreateItemFromIDList::<IShellItem>(child) {
                     out.push(it);
@@ -2044,12 +2044,16 @@ fn bin_folder_item() -> std::result::Result<IShellItem, String> {
         // Explorer itself enumerates - one that answers `BHID_EnumItems` - while the classic
         // `::{645FF040-…}` parsing name resolves to an item that refuses it, which is exactly the
         // "would not hand over its item list" the view reported.
-        match SHGetKnownFolderItem::<IShellItem>(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) {
+        match SHGetKnownFolderItem::<IShellItem>(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+        {
             Ok(it) => return Ok(it),
             Err(e) => why.push(format!("known folder 0x{:08X}", e.code().0 as u32)),
         }
         for (label, form) in [
-            ("known guid", "shell:::{B7534046-3ECB-4C18-BE4E-64CD4CB7D6AC}".to_string()),
+            (
+                "known guid",
+                "shell:::{B7534046-3ECB-4C18-BE4E-64CD4CB7D6AC}".to_string(),
+            ),
             ("shell:::", format!("shell:::{{{GUID}}}")),
             ("::", format!("::{{{GUID}}}")),
         ] {
@@ -2557,6 +2561,9 @@ mod bin_tests {
             bin_split(r"C:\a\b\notes.txt"),
             ("C:\\a\\b".to_string(), "notes.txt".to_string())
         );
-        assert_eq!(bin_split("notes.txt"), (String::new(), "notes.txt".to_string()));
+        assert_eq!(
+            bin_split("notes.txt"),
+            (String::new(), "notes.txt".to_string())
+        );
     }
 }
