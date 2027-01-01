@@ -1732,6 +1732,7 @@ pub fn list_recycle_bin(
                 Err(_) => return Err(format!("Recycle Bin: {why}")),
             }
         }
+        enumerated = children.len();
         // Canonical names, resolved by the shell itself: no hardcoded property GUIDs to get wrong.
         let mut from_key = PROPERTYKEY::default();
         let have_from =
@@ -1775,7 +1776,6 @@ pub fn list_recycle_bin(
             }
             out.push(entry);
         }
-        enumerated = children.len();
     }
     if out.is_empty() && enumerated != out.len() {
         // Either names came back but none could be read as entries, or both shell routes agreed on
