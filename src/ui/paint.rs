@@ -1479,6 +1479,11 @@ impl App {
     fn paint_settings_modal(&mut self, s: &mut Scene, m: &dyn Measure, w: f32, h: f32) {
         let a = self.settings_alpha.clamp(0.0, 1.0);
         let th = self.theme.clone();
+        // Windows' "Make text bigger" factor scales every UI glyph this card draws (`render.rs`
+        // sizes them as 12pt * TextScaleFactor) while these boxes were fixed logical units, so at
+        // 110% and above the text outran its row and was cut off. The card grows with the text.
+        let ts = th.text_scale.clamp(1.0, 2.25);
+        let sc = |v: f32| v * ts;
         let full = Rect::new(0.0, 0.0, w, h);
         s.fill(
             full,
@@ -1488,8 +1493,8 @@ impl App {
             self.hit(full, Hit::SettingsBackdrop);
         }
 
-        let cw = 540.0f32.min((w - 40.0).max(240.0));
-        let ch = 624.0f32.min((h - 32.0).max(240.0));
+        let cw = (540.0f32 * ts).min((w - 40.0).max(240.0));
+        let ch = (624.0f32 * ts).min((h - 32.0).max(240.0));
         let lift = (1.0 - a) * 14.0;
         let card = Rect::xywh((w - cw) * 0.5, (h - ch) * 0.5 + lift, cw, ch);
         self.geo.settings_card = card;
@@ -1506,7 +1511,7 @@ impl App {
         }
 
         // Header.
-        let hdr = Rect::new(card.l + 24.0, card.t + 16.0, card.r - 56.0, card.t + 46.0);
+        let hdr = Rect::new(card.l + 24.0, card.t + sc(16.0), card.r - 56.0, card.t + sc(46.0));
         self.fit_label(
             s,
             m,
@@ -1516,7 +1521,7 @@ impl App {
             th.text.with_alpha(a),
             Align::Left,
         );
-        let close = Rect::xywh(card.r - 44.0, card.t + 16.0, 30.0, 30.0);
+        let close = Rect::xywh(card.r - 44.0, card.t + sc(16.0), 30.0, 30.0);
         if self.settings_open {
             self.button_bg(s, close, Hit::SettingsClose);
             self.hit(close, Hit::SettingsClose);
@@ -1524,9 +1529,9 @@ impl App {
         s.glyph(close, glyph::CANCEL, Font::Icon10, th.text.with_alpha(a));
         s.line(
             card.l,
-            card.t + 56.0,
+            card.t + sc(56.0),
             card.r,
-            card.t + 56.0,
+            card.t + sc(56.0),
             1.0,
             th.divider.with_alpha(a),
         );
@@ -1558,23 +1563,23 @@ impl App {
         // The rows below the header form one scrolling column: the content stands taller than the
         // card whenever the window is short or the display scale is fractional, and without this the
         // bottom options were simply unreachable (clipped by the card, and unscrollable).
-        const SETTINGS_CONTENT_H: f32 = 566.0;
-        let head_h = 60.0;
+        let SETTINGS_CONTENT_H = sc(566.0);
+        let head_h = sc(60.0);
         let band = Rect::new(card.l + 1.0, card.t + head_h, card.r - 1.0, card.b - 1.0);
-        let max_scroll = (SETTINGS_CONTENT_H - head_h - band.h() + 8.0).max(0.0);
+        let max_scroll = (SETTINGS_CONTENT_H - head_h - band.h() + sc(8.0)).max(0.0);
         self.settings_scroll = self.settings_scroll.clamp(0.0, max_scroll);
-        let mut y = card.t + 68.0 - self.settings_scroll;
+        let mut y = card.t + sc(68.0) - self.settings_scroll;
         self.hit_band = Some(band);
         s.clip(band);
 
         // 1. Default Windows File Manager toggle.
-        let row = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 60.0);
+        let row = Rect::new(card.l + 20.0, y, card.r - 20.0, y + sc(60.0));
         s.round(row, 6.0, row_bg);
         s.stroke(row, 6.0, 1.0, th.divider.with_alpha(a));
         self.fit_label(
             s,
             m,
-            Rect::new(row.l + 14.0, row.t + 9.0, row.r - 76.0, row.t + 28.0),
+            Rect::new(row.l + 14.0, row.t + sc(9.0), row.r - 76.0, row.t + sc(28.0)),
             "Set as default Windows file manager (replaces Win+E and folder opens)",
             Font::UiSemibold,
             th.text.with_alpha(a),
@@ -1593,7 +1598,7 @@ impl App {
             th.text_dim.with_alpha(a)
         };
         s.text(
-            Rect::new(row.l + 14.0, row.t + 30.0, row.r - 76.0, row.t + 50.0),
+            Rect::new(row.l + 14.0, row.t + sc(30.0), row.r - 76.0, row.t + sc(50.0)),
             sub,
             Font::Small,
             sub_fg,
@@ -1607,10 +1612,10 @@ impl App {
         if self.settings_open {
             self.hit(row, Hit::SettingsDefaultToggle);
         }
-        y += 68.0;
+        y += sc(68.0);
 
         // 2. Silent background auto-start with Windows toggle.
-        let ar = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 46.0);
+        let ar = Rect::new(card.l + 20.0, y, card.r - 20.0, y + sc(46.0));
         s.round(ar, 6.0, row_bg);
         s.stroke(ar, 6.0, 1.0, th.divider.with_alpha(a));
         self.fit_label(
@@ -1630,10 +1635,10 @@ impl App {
         if self.settings_open {
             self.hit(ar, Hit::SettingsAutostartToggle);
         }
-        y += 52.0;
+        y += sc(52.0);
 
         // 3. Folders always at top toggle (defaults ON except Downloads).
-        let fr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 46.0);
+        let fr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + sc(46.0));
         s.round(fr, 6.0, row_bg);
         s.stroke(fr, 6.0, 1.0, th.divider.with_alpha(a));
         self.fit_label(
@@ -1662,10 +1667,10 @@ impl App {
         if self.settings_open {
             self.hit(fr, Hit::SettingsFoldersTopToggle);
         }
-        y += 52.0;
+        y += sc(52.0);
 
         // 4. Double-click empty space to scroll to top toggle.
-        let dr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 44.0);
+        let dr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + sc(44.0));
         s.round(dr, 6.0, row_bg);
         s.stroke(dr, 6.0, 1.0, th.divider.with_alpha(a));
         self.fit_label(
@@ -1685,10 +1690,10 @@ impl App {
         if self.settings_open {
             self.hit(dr, Hit::SettingsDblScrollToggle);
         }
-        y += 50.0;
+        y += sc(50.0);
 
         // 5. Crisp native text & UI scaling (Direct2D logical scale — zero blur).
-        let sc_row = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 44.0);
+        let sc_row = Rect::new(card.l + 20.0, y, card.r - 20.0, y + sc(44.0));
         s.round(sc_row, 6.0, row_bg);
         s.stroke(sc_row, 6.0, 1.0, th.divider.with_alpha(a));
         self.fit_label(
@@ -1732,10 +1737,10 @@ impl App {
             self.hit(minus_r, Hit::SettingsScaleDown);
             self.hit(plus_r, Hit::SettingsScaleUp);
         }
-        y += 50.0;
+        y += sc(50.0);
 
         // 6. Clipboard clear-unpinned-on-reboot toggle.
-        let cr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 44.0);
+        let cr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + sc(44.0));
         s.round(cr, 6.0, row_bg);
         s.stroke(cr, 6.0, 1.0, th.divider.with_alpha(a));
         self.fit_label(
@@ -1755,16 +1760,16 @@ impl App {
         if self.settings_open {
             self.hit(cr, Hit::SettingsClipboardRebootToggle);
         }
-        y += 50.0;
+        y += sc(50.0);
 
         // 7. Global chords: each one can be handed back to Windows.
-        let hr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 50.0);
+        let hr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + sc(50.0));
         s.round(hr, 6.0, row_bg);
         s.stroke(hr, 6.0, 1.0, th.divider.with_alpha(a));
         self.fit_label(
             s,
             m,
-            Rect::new(hr.l + 14.0, hr.t + 4.0, hr.r - 14.0, hr.t + 18.0),
+            Rect::new(hr.l + 14.0, hr.t + sc(4.0), hr.r - 14.0, hr.t + sc(18.0)),
             "T-explorer takes over these system shortcuts",
             Font::Small,
             th.text_dim.with_alpha(a),
@@ -1786,8 +1791,8 @@ impl App {
         for (gi, (hit, lbl, on)) in groups.into_iter().enumerate() {
             // The group is taller than the toggle: at a text scale above 100% a 22-unit band is
             // shorter than the glyphs, which is what clipped these two labels.
-            let g = Rect::xywh(hr.l + 14.0 + gi as f32 * (gw + 12.0), hr.t + 22.0, gw, 26.0);
-            let sw = Rect::xywh(g.r - 44.0, g.t + 2.0, 44.0, 22.0);
+            let g = Rect::xywh(hr.l + 14.0 + gi as f32 * (gw + 12.0), hr.t + sc(22.0), gw, 26.0);
+            let sw = Rect::xywh(g.r - 44.0, g.t + sc(2.0), 44.0, 22.0);
             self.fit_label(
                 s,
                 m,
@@ -1802,10 +1807,10 @@ impl App {
                 self.hit(g, hit);
             }
         }
-        y += 56.0;
+        y += sc(56.0);
 
         // 5. Everything IPC status.
-        let ev_row = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 44.0);
+        let ev_row = Rect::new(card.l + 20.0, y, card.r - 20.0, y + sc(44.0));
         s.round(ev_row, 6.0, row_bg);
         s.stroke(ev_row, 6.0, 1.0, th.divider.with_alpha(a));
         self.fit_label(
@@ -1829,19 +1834,19 @@ impl App {
             badge_col,
             Align::Right,
         );
-        y += 58.0;
+        y += sc(58.0);
 
         // 5. Appearance & quick toggles.
         self.fit_label(
             s,
             m,
-            Rect::new(card.l + 24.0, y, card.r - 24.0, y + 20.0),
+            Rect::new(card.l + 24.0, y, card.r - 24.0, y + sc(20.0)),
             "Appearance",
             Font::UiSemibold,
             th.text_dim.with_alpha(a),
             Align::Left,
         );
-        y += 26.0;
+        y += sc(26.0);
         let themes = [
             (crate::theme::PREF_SYSTEM, "System"),
             (crate::theme::PREF_LIGHT, "Light"),
@@ -1881,7 +1886,7 @@ impl App {
             }
             tx += pill_w + 8.0;
         }
-        y += 40.0;
+        y += sc(40.0);
 
         let checks = [
             (Hit::SettingsMica, "Mica", self.cfg.mica),
