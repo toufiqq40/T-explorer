@@ -939,7 +939,15 @@ impl App {
 
     fn on_wheel(&mut self, x: f32, y: f32, delta: f32, horizontal: bool, mods: Mods) {
         self.tooltip = None;
-        if self.settings_open || self.lightbox.open {
+        if self.lightbox.open {
+            return;
+        }
+        if self.settings_open {
+            // The card scrolls: its column is taller than the visible area on short windows, and
+            // the wheel used to be swallowed here entirely, leaving the lower options unreachable.
+            if !horizontal {
+                self.settings_scroll = (self.settings_scroll - delta * 88.0).max(0.0);
+            }
             return;
         }
         if self.geo.preview.contains(x, y) {

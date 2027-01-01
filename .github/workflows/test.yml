@@ -27,7 +27,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Format check
-        run: cargo fmt --all -- --check
+        shell: bash
+        # tee keeps the diff in the job log and hands it to the reporting step below, so a
+        # formatting failure says which file, line and layout instead of only "exit code 1".
+        run: cargo fmt --all -- --check | tee fmt-diff.txt
 
       - name: Clippy
         if: always()
@@ -38,9 +41,10 @@ jobs:
         shell: bash
         run: cargo test --all-targets 2>&1 | tee test-output.txt
 
-      # Artifacts and raw job logs are served from blob storage; this puts the failing output
-      # where the Checks tab (and the API) can show it.
-      - name: Publish failing test output
+      # Artifacts and raw job logs are served from blob storage, which a reviewer without access to
+      # the Actions logs cannot reach; this puts the failing output where the Checks tab (and the
+      # API) can show it.
+      - name: Publish failing output
         if: failure()
         shell: bash
         env:
@@ -48,15 +52,26 @@ jobs:
         run: |
           python - <<'PY'
           import json, os
-          tail = open("test-output.txt", "rb").read()[-55000:].decode("utf8", "replace")
+          def tail(name, budget):
+              try:
+                  return open(name, "rb").read()[-budget:].decode("utf8", "replace")
+              except OSError:
+                  return ""
+          blocks = []
+          fmt = tail("fmt-diff.txt", 24000)
+          if fmt.strip() and "Diff in" in fmt:
+              blocks.append("### cargo fmt --all -- --check\n```\n" + fmt + "\n```")
+          test = tail("test-output.txt", 38000)
+          if test.strip():
+              blocks.append("### cargo test --all-targets (tail)\n```\n" + test + "\n```")
           payload = {
               "name": "Test output",
               "head_sha": os.environ["GITHUB_SHA"],
               "status": "completed",
               "conclusion": "failure",
               "output": {
-                  "title": "cargo test --all-targets (tail)",
-                  "summary": "```\n" + tail + "\n```",
+                  "title": "rustfmt diff and test output",
+                  "summary": "\n\n".join(blocks) or "No captured output; see the job log.",
               },
           }
           with open("payload.json", "w", encoding="utf-8") as f:
