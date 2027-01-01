@@ -1712,24 +1712,26 @@ pub fn list_recycle_bin(
         // `children.is_empty()` alone cannot tell an empty bin from a refused enumeration, so the
         // disk read only has to confirm the same emptiness; it never duplicates a listed item.
         if children.is_empty() {
-            match bin_children(&folder) {
+            match bin_children() {
                 Ok(v) => children = v,
-                Err(e) if !why.is_empty() => {
-                    // The fast handler refused and the classic route refused too.
-                    // Both shell routes refused, or agreed the bin is empty. Read the per-drive bin
-                    // folders directly before reporting anything: an empty view while Explorer lists
-                    // the same items is the failure the user keeps hitting.
-                    let disk = bin_entries_fallback(cancel, &mut origins);
+                Err(e) => {
+                    // Both shell routes refused. Read the per-drive bin folders directly before
+                    // reporting anything: an empty view while Explorer lists the same items is the
+                    // failure this has to end.
+                    let (disk, unread) = bin_entries_fallback(cancel, &mut origins);
                     if !disk.is_empty() {
                         return Ok((disk, origins));
                     }
-                    return Err(format!(
-                        "Recycle Bin: Windows would not list it ({why}; {e})."
-                    ));
+                    let mut detail = e;
+                    if unread > 0 {
+                        detail.push_str(&format!(
+                            ", and {unread} bin folder(s) could not be read"
+                        ));
+                    }
+                    let why =
+                        if why.is_empty() { detail } else { format!("{why}; {detail}") };
+                    return Err(format!("Recycle Bin: Windows would not list it ({why})."));
                 }
-                // Only `EnumObjects` succeeding with nothing left to try: report the reason rather
-                // than pretend the bin is empty.
-                Err(_) => return Err(format!("Recycle Bin: {why}")),
             }
         }
         enumerated = children.len();
@@ -1780,7 +1782,7 @@ pub fn list_recycle_bin(
     if out.is_empty() && enumerated != out.len() {
         // Either names came back but none could be read as entries, or both shell routes agreed on
         // nothing while the folder itself resolved. Read the bins off disk before deciding.
-        let disk = bin_entries_fallback(cancel, &mut origins);
+        let (disk, _) = bin_entries_fallback(cancel, &mut origins);
         if !disk.is_empty() {
             return Ok((disk, origins));
         }
@@ -1793,19 +1795,132 @@ pub fn list_recycle_bin(
     Ok((out, origins))
 }
 
-/// Children of the Recycle Bin read straight from disk: `D:\$Recycle.Bin\<SID>` on every fixed
-/// volume. Entries are the shell's `$R…` payloads, so the display name comes from the `$I…` record
-/// beside them and the "Folder" column gets the path they were deleted from. Nothing COM-dependent:
-/// the bin still lists if the shell refuses to hand over items. The `IShellFolder` route above stays
-/// preferred - icons, verbs, and a folder-shaped bin - this only guarantees the files show up.
+/// What a `$I…` record says about its item: the size it had when recycled (a folder's is everything
+/// that was inside it), the deletion time as a FILETIME, and the full path it was deleted from.
+/// Windows writes version 1 (Vista to 8.1) with the path in a fixed 260-character field and version 2
+/// (10 onwards) with its length first - the two layouts both reference file managers read.
+struct BinRecord {
+    size: u64,
+    deleted: u64,
+    original: String,
+}
+
+fn bin_record(bytes: &[u8]) -> Option<BinRecord> {
+    let word =
+        |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().ok()?));
+    let version = word(0)?;
+    let size = word(8)?;
+    let deleted = word(16)?;
+    let units: &[u8] = match version {
+        2 => {
+            let n = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?) as usize;
+            bytes.get(28..28usize.checked_add(n.checked_mul(2)?)?)?
+        }
+        1 => bytes.get(24..24 + 260 * 2)?,
+        _ => return None,
+    };
+    let wide: Vec<u16> = units
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let end = wide.iter().position(|&u| u == 0).unwrap_or(wide.len());
+    let original = String::from_utf16_lossy(&wide[..end]);
+    (!original.is_empty()).then_some(BinRecord {
+        size,
+        deleted,
+        original,
+    })
+}
+
+/// A record's path as the bin should show it: (the folder it came from, the item's own name). A drive
+/// root keeps its backslash, since the folder a root item came from reads as `D:\`, not `D:`.
+fn bin_split(original: &str) -> (String, String) {
+    match original.rsplit_once('\\') {
+        Some((folder, name)) => (
+            if folder.ends_with(':') {
+                format!("{folder}\\")
+            } else {
+                folder.to_string()
+            },
+            name.to_string(),
+        ),
+        None => (String::new(), original.to_string()),
+    }
+}
+
+/// The bin read straight from disk - how rustyfiles checks the shell's answer - for when the shell
+/// gives nothing: each drive's `$Recycle.Bin`, every `$R…` payload named from the `$I…` record beside
+/// it. FAT, FAT32 and exFAT keep their records in the bin's own root, with no per-account folders,
+/// while NTFS and ReFS put them under the account's `<SID>` folder, so both are read. Other accounts'
+/// folders answer "access denied" without elevation, so none of their items are picked up. Size and
+/// date come from the record: a folder's size is what it held, and the bin orders by deletion, not by
+/// the old write time.
 fn bin_entries_fallback(
     cancel: &std::sync::atomic::AtomicBool,
     origins: &mut std::collections::HashMap<PathBuf, String>,
-) -> Vec<crate::fs::Entry> {
+) -> (Vec<crate::fs::Entry>, usize) {
     let mut out = Vec::new();
-    // Same drive set the This PC view reports, taken from the filesystem layer rather than a
-    // second GetLogicalDrives call.
-    let drives: Vec<String> = crate::fs::list_this_pc()
+    let mut unread = 0usize;
+    for root in drive_roots() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let bin = PathBuf::from(format!("{root}$Recycle.Bin"));
+        // A drive with no bin folder is not a failure worth reporting.
+        let Ok(top) = std::fs::read_dir(&bin) else {
+            continue;
+        };
+        let mut dirs = vec![bin.clone()];
+        dirs.extend(top.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        for dir in dirs {
+            let entries = match crate::fs::list_dir(&dir, cancel) {
+                Ok(v) => v,
+                // Kept separate from "empty", so a drive that could not be read cannot be reported
+                // as a bin that holds nothing.
+                Err(_) => {
+                    unread += 1;
+                    continue;
+                }
+            };
+            for mut e in entries {
+                let Some(rest) = e
+                    .name
+                    .strip_prefix("$R")
+                    .or_else(|| e.name.strip_prefix("$r"))
+                else {
+                    continue; // `$I…` records and desktop.ini are not items
+                };
+                if let Some(rec) = std::fs::read(dir.join(format!("$I{rest}")))
+                    .ok()
+                    .and_then(|b| bin_record(&b))
+                {
+                    let (folder, real) = bin_split(&rec.original);
+                    if !real.is_empty() {
+                        e.name = real;
+                    }
+                    if !folder.is_empty() {
+                        origins.insert(e.path.clone(), folder);
+                    }
+                    if rec.size != 0 {
+                        e.size = rec.size;
+                        e.size_known = true;
+                    }
+                    if rec.deleted != 0 {
+                        // FILETIME ticks, the encoding the shell route stores for Date deleted.
+                        e.modified = rec.deleted;
+                    }
+                }
+                out.push(e);
+            }
+        }
+    }
+    (out, unread)
+}
+
+/// Drive roots to look for a bin on, from the filesystem layer's drive list (fixed and removable
+/// alike - a stick's bin holds items too, and exFAT sticks are where the no-SID layout shows up).
+fn drive_roots() -> Vec<String> {
+    crate::fs::list_this_pc()
         .into_iter()
         .filter(|e| e.drive.is_some())
         .map(|e| e.path.display().to_string())
@@ -1815,130 +1930,80 @@ fn bin_entries_fallback(
             }
             p
         })
-        .collect();
-    for root in drives {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        let bins = match crate::fs::list_dir(Path::new(&root), cancel) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        for sid in bins {
-            if !sid.is_dir || !sid.name.starts_with("S-1-") {
-                continue;
-            }
-            let inner = match crate::fs::list_dir(&sid.path, cancel) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            for mut e in inner {
-                if e.name.eq_ignore_ascii_case("desktop.ini") {
-                    continue;
-                }
-                let origin = bin_original_name(&e.path);
-                if let Some(origin) = origin.clone() {
-                    origins.insert(e.path.clone(), origin);
-                }
-                if let Some(real) = bin_display_name(&e.path) {
-                    e.name = real;
-                }
-                out.push(e);
-            }
-        }
-    }
-    out
+        .collect()
 }
 
-/// Reads the `$I…` record beside an `$R…` payload: (real file name, folder it was deleted from).
-/// Layout: version (8), size (8), FILETIME (8), then a UTF-16 path - Vista+ (version 1) puts the
-/// path at offset 24 after a length field, Win10+ (version 2+) uses its own length-prefixed header.
-fn bin_metadata(r_path: &Path) -> Option<(String, String)> {
-    let name = r_path.file_name()?.to_string_lossy().to_string();
-    let rest = name.strip_prefix("$R").or_else(|| name.strip_prefix("R"))?;
-    for cand in [format!("$I{}", rest), format!("I{}", rest)] {
-        let p = r_path.with_file_name(&cand);
-        let Ok(bytes) = std::fs::read(&p) else {
-            continue;
-        };
-        if bytes.len() < 32 {
-            continue;
-        }
-        let ver = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
-        let off = if ver >= 2 { 24 } else { 16 };
-        if bytes.len() <= off {
-            continue;
-        }
-        let wide: Vec<u16> = bytes[off..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        let text = String::from_utf16_lossy(&wide);
-        let text = text.trim_end_matches('\0').trim().to_string();
-        if text.is_empty() {
-            continue;
-        }
-        let base = text
-            .rsplit(['\\', '/'])
-            .next()
-            .filter(|s| !s.is_empty())?
-            .to_string();
-        let parent = match text.rfind(['\\', '/']) {
-            Some(k) => text[..k].to_string(),
-            None => String::new(),
-        };
-        return Some((base, parent));
-    }
-    None
-}
-
-/// What the bin should show for a `$R…` payload: the original name when the `$I…` record is
-/// readable, the raw name otherwise (better than hiding the file).
-fn bin_display_name(r_path: &Path) -> Option<String> {
-    bin_metadata(r_path).map(|(name, _)| name)
-}
-
-/// The folder the deleted file came from, for the "Folder" column.
-fn bin_original_name(r_path: &Path) -> Option<String> {
-    bin_metadata(r_path).and_then(|(_, parent)| (!parent.is_empty()).then_some(parent))
-}
-
-/// Children of a shell folder through the classic `IShellFolder::EnumObjects` route.
-///
-/// The bin's own absolute PIDL comes from `SHGetSpecialFolderLocation(ssfBITBUCKET)`; each child
-/// PIDL the enumerator returns is relative, so it is combined with the folder PIDL and turned back
-/// into an `IShellItem`. That keeps icons, properties, verbs and the Folder column on the same code
-/// path as every other listing instead of rebuilding entries from `IShellFolder2`.
-///
-/// Note there is no `IShellItem::GetIdList` in windows 0.62 - only `GetParent`, `GetDisplayName`,
-/// `GetAttributes` and `Compare` are exposed on the type - which is why the known-folder call is
-/// used for the parent PIDL.
-fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, String> {
+/// How much the Recycle Bin holds - (items, bytes) - as Windows counts it across every drive, or
+/// `None` when it will not say. Both reference file managers re-query after emptying, because
+/// `SHEmptyRecycleBinW` answers with an error of its own when the bin was empty already: what is left
+/// is what says how the run went, not the return code.
+pub fn recycle_bin_held() -> Option<(u64, u64)> {
     unsafe {
-        let abs = match SHGetSpecialFolderLocation(None, ssfBITBUCKET.0) {
-            Ok(p) => p,
-            Err(e) => return Err(format!("known folder 0x{:08X}", e.code().0 as u32)),
-        };
-        let sf: IShellFolder = match folder.BindToHandler(None, &BHID_SFObject) {
-            Ok(sf) => sf,
-            Err(e) => {
-                ILFree(Some(abs as *const ITEMIDLIST));
-                return Err(format!("BHID_SFObject 0x{:08X}", e.code().0 as u32));
+        let mut info = SHQUERYRBINFO::default();
+        info.cbSize = std::mem::size_of::<SHQUERYRBINFO>() as u32;
+        SHQueryRecycleBinW(PCWSTR::null(), &mut info).ok()?;
+        Some((
+            info.i64NumItems.max(0) as u64,
+            info.i64Size.max(0) as u64,
+        ))
+    }
+}
+
+/// The bin folder's own absolute PIDL: the known-folder id first, its parsing name second. Free the
+/// result with `CoTaskMemFree` - it comes from the task allocator, as in both reference file managers.
+fn bin_absolute_pidl() -> std::result::Result<*mut ITEMIDLIST, String> {
+    unsafe {
+        if let Ok(p) = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)
+        {
+            return Ok(p);
+        }
+        for form in [
+            r"shell:::{B7534046-3ECB-4C18-BE4E-64CD4CB7D6AC}",
+            RECYCLE_BIN_PARSING,
+        ] {
+            let pw = wide(form);
+            let mut p: *mut ITEMIDLIST = std::ptr::null_mut();
+            if SHParseDisplayName(PCWSTR(pw.as_ptr()), None, &mut p, 0, None).is_ok()
+                && !p.is_null()
+            {
+                return Ok(p);
             }
-        };
+        }
+        Err("no PIDL for the bin folder".to_string())
+    }
+}
+
+/// Children of the Recycle Bin through the classic `IShellFolder::EnumObjects` route.
+///
+/// The folder comes from `SHBindToObject(None, pidl, None)` - binding an absolute PIDL with no parent
+/// folder, which is how rustyfiles reaches the bin's `IShellFolder` and does not depend on the item
+/// exposing any handler. Each child PIDL the enumerator returns is relative, so it is combined with
+/// the folder PIDL and turned back into an `IShellItem`, keeping icons, properties, verbs and the
+/// Folder column on the same code path as every other listing.
+fn bin_children() -> std::result::Result<Vec<IShellItem>, String> {
+    unsafe {
+        let abs = bin_absolute_pidl()?;
+        let free = |p: *mut ITEMIDLIST| CoTaskMemFree(Some(p as _));
+        let sf: IShellFolder =
+            match SHBindToObject::<_, _, IShellFolder>(None, abs as *const ITEMIDLIST, None) {
+                Ok(sf) => sf,
+                Err(e) => {
+                    free(abs);
+                    return Err(format!("bind 0x{:08X}", e.code().0 as u32));
+                }
+            };
         // _SHCONTF is a bare i32 tuple with no BitOr in this crate version.
         let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0 | SHCONTF_INCLUDEHIDDEN.0) as u32;
         let mut en: Option<IEnumIDList> = None;
-        if sf.EnumObjects(HWND::default(), flags, &mut en).is_err() {
-            ILFree(Some(abs as *const ITEMIDLIST));
-            return Err("EnumObjects refused".to_string());
+        let hr = sf.EnumObjects(HWND::default(), flags, &mut en);
+        if hr.is_err() {
+            free(abs);
+            return Err(format!("EnumObjects 0x{:08X}", hr.0 as u32));
         }
-        let en = match en {
-            Some(e) => e,
-            None => {
-                ILFree(Some(abs as *const ITEMIDLIST));
-                return Err("no child enumerator".to_string());
-            }
+        // S_FALSE hands back no enumerator: the bin is simply empty, which is not a failure.
+        let Some(en) = en else {
+            free(abs);
+            return Ok(Vec::new());
         };
         let mut out: Vec<IShellItem> = Vec::new();
         loop {
@@ -1947,24 +2012,22 @@ fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, Str
             if en.Next(&mut rel, Some(&mut fetched)).is_err() || fetched == 0 || rel[0].is_null() {
                 break;
             }
-            let child = ILCombine(
-                Some(abs as *const ITEMIDLIST),
-                Some(rel[0] as *const ITEMIDLIST),
-            );
+            let child =
+                ILCombine(Some(abs as *const ITEMIDLIST), Some(rel[0] as *const ITEMIDLIST));
             if !child.is_null() {
                 if let Ok(it) = SHCreateItemFromIDList::<IShellItem>(child) {
                     out.push(it);
                 }
                 ILFree(Some(child as *const ITEMIDLIST));
             }
-            ILFree(Some(rel[0] as *const ITEMIDLIST));
+            // The enumerator's own PIDLs are task-allocated, like the folder's.
+            free(rel[0]);
         }
-        ILFree(Some(abs as *const ITEMIDLIST));
-        // An empty bin enumerates cleanly; that is not an error, and the caller keeps showing the
-        // empty state rather than a failure.
+        free(abs);
         Ok(out)
     }
 }
+
 /// The Recycle Bin folder, in whichever spelling this Windows build is willing to resolve.
 ///
 /// `SHCreateItemFromParsingName` is picky about known-folder names: every other shell lookup in this
@@ -1976,7 +2039,17 @@ fn bin_folder_item() -> std::result::Result<IShellItem, String> {
     const GUID: &str = "645ff040-5081-101b-9f08-00aa002f9456";
     let mut why = Vec::new();
     unsafe {
+        // Rustyfiles and Glint both open the bin through the known-folder id, never a parsing name,
+        // and that is the difference that matters here. `SHGetKnownFolderItem` hands back the folder
+        // Explorer itself enumerates - one that answers `BHID_EnumItems` - while the classic
+        // `::{645FF040-…}` parsing name resolves to an item that refuses it, which is exactly the
+        // "would not hand over its item list" the view reported.
+        match SHGetKnownFolderItem::<IShellItem>(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) {
+            Ok(it) => return Ok(it),
+            Err(e) => why.push(format!("known folder 0x{:08X}", e.code().0 as u32)),
+        }
         for (label, form) in [
+            ("known guid", "shell:::{B7534046-3ECB-4C18-BE4E-64CD4CB7D6AC}".to_string()),
             ("shell:::", format!("shell:::{{{GUID}}}")),
             ("::", format!("::{{{GUID}}}")),
         ] {
@@ -2420,5 +2493,70 @@ mod tests {
             !devs.is_empty(),
             "Expected at least one connected portable device"
         );
+    }
+}
+
+#[cfg(test)]
+mod bin_tests {
+    use super::{bin_record, bin_split};
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    /// A `$I` record as Windows writes it: version 1 keeps a fixed 260 characters for the path,
+    /// version 2 gives its length (NUL counted) first.
+    fn record(version: u64, size: u64, deleted: u64, path: &str) -> Vec<u8> {
+        let mut bytes = [version, size, deleted]
+            .iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect::<Vec<u8>>();
+        let mut wide: Vec<u16> = OsStr::new(path).encode_wide().chain([0]).collect();
+        if version == 1 {
+            wide.resize(260, 0);
+        } else {
+            bytes.extend(u32::try_from(wide.len()).unwrap().to_le_bytes());
+        }
+        bytes.extend(wide.iter().flat_map(|u| u.to_le_bytes()));
+        bytes
+    }
+
+    #[test]
+    fn a_version_two_record_gives_size_date_and_the_original_path() {
+        let rec = bin_record(&record(
+            2,
+            4096,
+            13_000_000_000_000_000,
+            r"C:\Users\me\Documents\notes.txt",
+        ))
+        .expect("the record reads");
+        assert_eq!(rec.size, 4096);
+        assert_eq!(rec.deleted, 13_000_000_000_000_000);
+        assert_eq!(rec.original, r"C:\Users\me\Documents\notes.txt");
+    }
+
+    #[test]
+    fn a_version_one_record_keeps_the_fixed_path_field() {
+        let rec = bin_record(&record(1, 7, 5, r"D:\report.pdf")).expect("the record reads");
+        assert_eq!(rec.original, r"D:\report.pdf");
+        assert_eq!(rec.size, 7);
+    }
+
+    #[test]
+    fn what_is_not_a_known_record_version_is_not_a_record() {
+        assert!(bin_record(&record(3, 1, 1, r"C:\x.txt")).is_none());
+        assert!(bin_record(&[0u8; 8]).is_none());
+        assert!(bin_record(&[]).is_none());
+    }
+
+    #[test]
+    fn a_drive_root_original_keeps_its_backslash() {
+        assert_eq!(
+            bin_split(r"D:\report.pdf"),
+            ("D:\\".to_string(), "report.pdf".to_string())
+        );
+        assert_eq!(
+            bin_split(r"C:\a\b\notes.txt"),
+            ("C:\\a\\b".to_string(), "notes.txt".to_string())
+        );
+        assert_eq!(bin_split("notes.txt"), (String::new(), "notes.txt".to_string()));
     }
 }
