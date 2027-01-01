@@ -1436,7 +1436,47 @@ impl App {
 
     // ---- Settings modal (Ctrl+,) --------------------------------------------------------------
 
-    fn paint_settings_modal(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
+    /// Draw a label so that it always fits its box.
+    ///
+    /// `render.rs` multiplies every UI font by Windows' `TextScaleFactor`, but these boxes are fixed
+    /// logical units, so at a text scale above 100% long option names were simply cut off mid-word.
+    /// Step the text down to the smaller face first; ellipsize only if that still does not fit.
+    fn fit_label(
+        &self,
+        s: &mut Scene,
+        m: &dyn Measure,
+        r: Rect,
+        txt: &str,
+        font: Font,
+        col: Color,
+        align: Align,
+    ) {
+        let mut font = font;
+        if m.text_width(txt, font) > r.w() {
+            font = Font::Small;
+        }
+        if m.text_width(txt, font) <= r.w() {
+            s.text(r, txt, font, col, align);
+            return;
+        }
+        let mut end = txt.len();
+        while end > 0 {
+            let head = &txt[..end];
+            let probe = format!("{head}\u{2026}");
+            if m.text_width(&probe, font) <= r.w() {
+                s.text(r, probe, font, col, align);
+                return;
+            }
+            // Step back one character (not one byte: these labels are not always ASCII).
+            match head.chars().next_back() {
+                Some(c) => end -= c.len_utf8(),
+                None => break,
+            }
+        }
+        s.text(r, "\u{2026}", font, col, align);
+    }
+
+    fn paint_settings_modal(&mut self, s: &mut Scene, m: &dyn Measure, w: f32, h: f32) {
         let a = self.settings_alpha.clamp(0.0, 1.0);
         let th = self.theme.clone();
         let full = Rect::new(0.0, 0.0, w, h);
@@ -1467,7 +1507,9 @@ impl App {
 
         // Header.
         let hdr = Rect::new(card.l + 24.0, card.t + 16.0, card.r - 56.0, card.t + 46.0);
-        s.text(
+        self.fit_label(
+            s,
+            m,
             hdr,
             "Settings",
             Font::UiSemibold,
@@ -1516,7 +1558,7 @@ impl App {
         // The rows below the header form one scrolling column: the content stands taller than the
         // card whenever the window is short or the display scale is fractional, and without this the
         // bottom options were simply unreachable (clipped by the card, and unscrollable).
-        const SETTINGS_CONTENT_H: f32 = 554.0;
+        const SETTINGS_CONTENT_H: f32 = 566.0;
         let head_h = 60.0;
         let band = Rect::new(card.l + 1.0, card.t + head_h, card.r - 1.0, card.b - 1.0);
         let max_scroll = (SETTINGS_CONTENT_H - head_h - band.h() + 8.0).max(0.0);
@@ -1529,7 +1571,9 @@ impl App {
         let row = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 60.0);
         s.round(row, 6.0, row_bg);
         s.stroke(row, 6.0, 1.0, th.divider.with_alpha(a));
-        s.text(
+        self.fit_label(
+            s,
+            m,
             Rect::new(row.l + 14.0, row.t + 9.0, row.r - 76.0, row.t + 28.0),
             "Set as default Windows file manager (replaces Win+E and folder opens)",
             Font::UiSemibold,
@@ -1569,7 +1613,9 @@ impl App {
         let ar = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 46.0);
         s.round(ar, 6.0, row_bg);
         s.stroke(ar, 6.0, 1.0, th.divider.with_alpha(a));
-        s.text(
+        self.fit_label(
+            s,
+            m,
             Rect::new(ar.l + 14.0, ar.t, ar.r - 76.0, ar.b),
             "Start silently in background with Windows (tray + Win+V / Win+.)",
             Font::UiSemibold,
@@ -1590,14 +1636,18 @@ impl App {
         let fr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 46.0);
         s.round(fr, 6.0, row_bg);
         s.stroke(fr, 6.0, 1.0, th.divider.with_alpha(a));
-        s.text(
+        self.fit_label(
+            s,
+            m,
             Rect::new(fr.l + 14.0, fr.t + 6.0, fr.r - 76.0, fr.t + 24.0),
             "Keep folders always at top when sorting",
             Font::UiSemibold,
             th.text.with_alpha(a),
             Align::Left,
         );
-        s.text(
+        self.fit_label(
+            s,
+            m,
             Rect::new(fr.l + 14.0, fr.t + 24.0, fr.r - 76.0, fr.t + 40.0),
             "Applies to all folders except Downloads (always mixed).",
             Font::Small,
@@ -1618,7 +1668,9 @@ impl App {
         let dr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 44.0);
         s.round(dr, 6.0, row_bg);
         s.stroke(dr, 6.0, 1.0, th.divider.with_alpha(a));
-        s.text(
+        self.fit_label(
+            s,
+            m,
             Rect::new(dr.l + 14.0, dr.t, dr.r - 76.0, dr.b),
             "Double-click empty space to scroll to top",
             Font::UiSemibold,
@@ -1639,7 +1691,9 @@ impl App {
         let sc_row = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 44.0);
         s.round(sc_row, 6.0, row_bg);
         s.stroke(sc_row, 6.0, 1.0, th.divider.with_alpha(a));
-        s.text(
+        self.fit_label(
+            s,
+            m,
             Rect::new(sc_row.l + 14.0, sc_row.t, sc_row.r - 170.0, sc_row.b),
             "Text & UI scaling (sharp vector zoom)",
             Font::UiSemibold,
@@ -1684,7 +1738,9 @@ impl App {
         let cr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 44.0);
         s.round(cr, 6.0, row_bg);
         s.stroke(cr, 6.0, 1.0, th.divider.with_alpha(a));
-        s.text(
+        self.fit_label(
+            s,
+            m,
             Rect::new(cr.l + 14.0, cr.t, cr.r - 76.0, cr.b),
             "Clear unpinned Win+V clipboard items on reboot",
             Font::UiSemibold,
@@ -1702,10 +1758,12 @@ impl App {
         y += 50.0;
 
         // 7. Global chords: each one can be handed back to Windows.
-        let hr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 44.0);
+        let hr = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 50.0);
         s.round(hr, 6.0, row_bg);
         s.stroke(hr, 6.0, 1.0, th.divider.with_alpha(a));
-        s.text(
+        self.fit_label(
+            s,
+            m,
             Rect::new(hr.l + 14.0, hr.t + 4.0, hr.r - 14.0, hr.t + 18.0),
             "T-explorer takes over these system shortcuts",
             Font::Small,
@@ -1726,9 +1784,13 @@ impl App {
             ),
         ];
         for (gi, (hit, lbl, on)) in groups.into_iter().enumerate() {
-            let g = Rect::xywh(hr.l + 14.0 + gi as f32 * (gw + 12.0), hr.t + 20.0, gw, 22.0);
-            let sw = Rect::xywh(g.r - 44.0, g.t, 44.0, 22.0);
-            s.text(
+            // The group is taller than the toggle: at a text scale above 100% a 22-unit band is
+            // shorter than the glyphs, which is what clipped these two labels.
+            let g = Rect::xywh(hr.l + 14.0 + gi as f32 * (gw + 12.0), hr.t + 22.0, gw, 26.0);
+            let sw = Rect::xywh(g.r - 44.0, g.t + 2.0, 44.0, 22.0);
+            self.fit_label(
+                s,
+                m,
                 Rect::new(g.l, g.t, g.r - 52.0, g.b),
                 lbl,
                 Font::UiSemibold,
@@ -1740,13 +1802,15 @@ impl App {
                 self.hit(g, hit);
             }
         }
-        y += 50.0;
+        y += 56.0;
 
         // 5. Everything IPC status.
         let ev_row = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 44.0);
         s.round(ev_row, 6.0, row_bg);
         s.stroke(ev_row, 6.0, 1.0, th.divider.with_alpha(a));
-        s.text(
+        self.fit_label(
+            s,
+            m,
             Rect::new(ev_row.l + 14.0, ev_row.t, ev_row.r - 180.0, ev_row.b),
             "Everything IPC Integration",
             Font::UiSemibold,
@@ -1768,7 +1832,9 @@ impl App {
         y += 58.0;
 
         // 5. Appearance & quick toggles.
-        s.text(
+        self.fit_label(
+            s,
+            m,
             Rect::new(card.l + 24.0, y, card.r - 24.0, y + 20.0),
             "Appearance",
             Font::UiSemibold,
@@ -3384,9 +3450,9 @@ impl App {
                 th.divider,
             );
             let align = if col.right_aligned() {
-                Align::Right
+            Align::Right
             } else {
-                Align::Left
+            Align::Left
             };
             let label_r = if col.right_aligned() {
                 Rect::new(cr.l + 8.0, cr.t, cr.r - 10.0, cr.b)
