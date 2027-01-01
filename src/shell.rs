@@ -1767,7 +1767,8 @@ fn bin_folder_item() -> std::result::Result<IShellItem, String> {
         // Last resort: enumerate This PC and take the child that is the bin.
         let pc = format!("shell:::{{20D04FE0-3AEA-1069-A2D8-08002B30309D}}");
         let pw = wide(&pc);
-        if let Ok(this_pc) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(pw.as_ptr()), None)
+        if let Ok(this_pc) =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(pw.as_ptr()), None)
         {
             if let Ok(en) = this_pc.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) {
                 loop {
@@ -1792,7 +1793,10 @@ fn bin_folder_item() -> std::result::Result<IShellItem, String> {
             why.push("This PC could not be opened".to_string());
         }
     }
-    Err(format!("Recycle Bin: Windows would not open it ({}).", why.join(", ")))
+    Err(format!(
+        "Recycle Bin: Windows would not open it ({}).",
+        why.join(", ")
+    ))
 }
 
 /// Emptying through the shell, so every drive's bin is emptied under the shell's own quota and

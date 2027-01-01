@@ -3450,9 +3450,9 @@ impl App {
                 th.divider,
             );
             let align = if col.right_aligned() {
-            Align::Right
+                Align::Right
             } else {
-            Align::Left
+                Align::Left
             };
             let label_r = if col.right_aligned() {
                 Rect::new(cr.l + 8.0, cr.t, cr.r - 10.0, cr.b)
