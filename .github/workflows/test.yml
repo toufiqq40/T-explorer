@@ -26,23 +26,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Record shell binding signatures
-        shell: bash
-        # Temporary: the windows crate's generated bindings are the ground truth for the shell calls
-        # in src/shell.rs, and they are not readable from a machine without the crate. Write them next
-        # to the other diagnostics so a compile failure says what the bindings actually expect.
-        run: |
-          {
-            CRATE=$(find "$USERPROFILE/.cargo/registry/src" -maxdepth 2 -type d -name 'windows-*' 2>/dev/null | sort | tail -1)
-            F="$CRATE/src/Windows/Win32/UI/Shell/mod.rs"
-            echo "crate: $CRATE"
-            for sym in "fn ILCombine" "fn ILFree" "fn SHGetSpecialFolderLocation" "fn GetIdList" "fn GetIDList" "fn EnumObjects" "fn Next" "fn ILCreateFromPathW"; do
-              echo "=== $sym ==="
-              grep -n -A2 "$sym" "$F" 2>/dev/null | head -24
-            done
-          } > sigs.txt 2>&1 || true
-          wc -c sigs.txt
-
       - name: Format check
         shell: bash
         # tee keeps the diff in the job log and hands it to the reporting step below, so a
@@ -75,9 +58,6 @@ jobs:
               except OSError:
                   return ""
           blocks = []
-          sigs = tail("sigs.txt", 9000)
-          if sigs.strip():
-              blocks.append("### shell binding signatures\\n```\\n" + sigs + "\\n```")
           fmt = tail("fmt-diff.txt", 24000)
           if fmt.strip() and "Diff in" in fmt:
               blocks.append("### cargo fmt --all -- --check\n```\n" + fmt + "\n```")
