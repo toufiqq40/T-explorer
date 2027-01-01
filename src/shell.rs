@@ -1854,7 +1854,9 @@ fn bin_metadata(r_path: &Path) -> Option<(String, String)> {
     let rest = name.strip_prefix("$R").or_else(|| name.strip_prefix("R"))?;
     for cand in [format!("$I{}", rest), format!("I{}", rest)] {
         let p = r_path.with_file_name(&cand);
-        let Ok(bytes) = std::fs::read(&p) else { continue };
+        let Ok(bytes) = std::fs::read(&p) else {
+            continue;
+        };
         if bytes.len() < 32 {
             continue;
         }
@@ -1938,10 +1940,7 @@ fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, Str
         loop {
             let mut rel: [*mut ITEMIDLIST; 1] = [std::ptr::null_mut()];
             let mut fetched = 0u32;
-            if en.Next(&mut rel, Some(&mut fetched)).is_err()
-                || fetched == 0
-                || rel[0].is_null()
-            {
+            if en.Next(&mut rel, Some(&mut fetched)).is_err() || fetched == 0 || rel[0].is_null() {
                 break;
             }
             let child = ILCombine(

@@ -1511,7 +1511,12 @@ impl App {
         }
 
         // Header.
-        let hdr = Rect::new(card.l + 24.0, card.t + sc(16.0), card.r - 56.0, card.t + sc(46.0));
+        let hdr = Rect::new(
+            card.l + 24.0,
+            card.t + sc(16.0),
+            card.r - 56.0,
+            card.t + sc(46.0),
+        );
         self.fit_label(
             s,
             m,
@@ -1579,7 +1584,12 @@ impl App {
         self.fit_label(
             s,
             m,
-            Rect::new(row.l + 14.0, row.t + sc(9.0), row.r - 76.0, row.t + sc(28.0)),
+            Rect::new(
+                row.l + 14.0,
+                row.t + sc(9.0),
+                row.r - 76.0,
+                row.t + sc(28.0),
+            ),
             "Set as default Windows file manager (replaces Win+E and folder opens)",
             Font::UiSemibold,
             th.text.with_alpha(a),
@@ -1598,7 +1608,12 @@ impl App {
             th.text_dim.with_alpha(a)
         };
         s.text(
-            Rect::new(row.l + 14.0, row.t + sc(30.0), row.r - 76.0, row.t + sc(50.0)),
+            Rect::new(
+                row.l + 14.0,
+                row.t + sc(30.0),
+                row.r - 76.0,
+                row.t + sc(50.0),
+            ),
             sub,
             Font::Small,
             sub_fg,
@@ -1791,7 +1806,12 @@ impl App {
         for (gi, (hit, lbl, on)) in groups.into_iter().enumerate() {
             // The group is taller than the toggle: at a text scale above 100% a 22-unit band is
             // shorter than the glyphs, which is what clipped these two labels.
-            let g = Rect::xywh(hr.l + 14.0 + gi as f32 * (gw + 12.0), hr.t + sc(22.0), gw, 26.0);
+            let g = Rect::xywh(
+                hr.l + 14.0 + gi as f32 * (gw + 12.0),
+                hr.t + sc(22.0),
+                gw,
+                sc(26.0),
+            );
             let sw = Rect::xywh(g.r - 44.0, g.t + sc(2.0), 44.0, 22.0);
             self.fit_label(
                 s,
