@@ -1786,9 +1786,9 @@ fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, Str
                 return Err(format!("BHID_SFObject 0x{:08X}", e.code().0 as u32));
             }
         };
-        let flags = _SHCONTF(SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0);
+        let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0) as u32;
         let mut en: Option<IEnumIDList> = None;
-        if sf.EnumObjects(Some(HWND::default()), flags, &mut en).is_err() {
+        if sf.EnumObjects(HWND::default(), flags, &mut en).is_err() {
             ILFree(abs);
             return Err("IShellFolder::EnumObjects refused".to_string());
         }
@@ -1801,11 +1801,12 @@ fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, Str
         };
         let mut out: Vec<IShellItem> = Vec::new();
         loop {
-            let mut rel: *mut ITEMIDLIST = std::ptr::null_mut();
+            let mut rel: [*mut ITEMIDLIST; 1] = [std::ptr::null_mut()];
             let mut fetched = 0u32;
-            if en.Next(&mut rel, 1, Some(&mut fetched)).is_err() || fetched == 0 || rel.is_null() {
+            if en.Next(&mut rel, Some(&mut fetched)).is_err() || fetched == 0 || rel[0].is_null() {
                 break;
             }
+            let rel = rel[0];
             // Child PIDLs are relative to the folder; combined with the folder's absolute PIDL they
             // become items the rest of the listing (icons, properties, verbs) already understands.
             let abs_child = ILCombine(abs, rel);
