@@ -1709,7 +1709,11 @@ pub fn list_recycle_bin(
         if children.is_empty() && !why.is_empty() {
             match bin_children(&folder) {
                 Ok(v) => children = v,
-                Err(e) => return Err(format!("Recycle Bin: Windows would not list it ({why}; {e}).")),
+                Err(e) => {
+                    return Err(format!(
+                        "Recycle Bin: Windows would not list it ({why}; {e})."
+                    ))
+                }
             }
         }
         // Canonical names, resolved by the shell itself: no hardcoded property GUIDs to get wrong.
@@ -1771,9 +1775,9 @@ pub fn list_recycle_bin(
 /// the same code path as every other shell listing instead of rebuilding entries from `IShellFolder2`.
 fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, String> {
     unsafe {
-        let abs = match folder.GetIDList() {
+        let abs = match folder.GetIdList() {
             Ok(p) => p,
-            Err(e) => return Err(format!("GetIDList 0x{:08X}", e.code().0 as u32)),
+            Err(e) => return Err(format!("GetIdList 0x{:08X}", e.code().0 as u32)),
         };
         let sf: IShellFolder = match folder.BindToHandler(None, &BHID_SFObject) {
             Ok(sf) => sf,
@@ -1782,31 +1786,37 @@ fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, Str
                 return Err(format!("BHID_SFObject 0x{:08X}", e.code().0 as u32));
             }
         };
-        let mut out: Vec<IShellItem> = Vec::new();
-        if let Ok(en) = sf.EnumObjects(Some(HWND::default()), SHCONTF_FOLDERS | SHCONTF_NONFOLDERS) {
-            loop {
-                let mut rel = PITEMIDLIST(std::ptr::null_mut());
-                let mut fetched = 0u32;
-                if en.Next(&mut rel, 1, Some(&mut fetched)).is_err() || fetched == 0 {
-                    break;
-                }
-                if rel.0.is_null() {
-                    break;
-                }
-                let abs_child = ILCombine(abs, rel);
-                if !abs_child.0.is_null() {
-                    if let Ok(it) =
-                        SHCreateItemFromIDList::<IShellItem>(abs_child.0 as *const ITEMIDLIST)
-                    {
-                        out.push(it);
-                    }
-                    ILFree(abs_child);
-                }
-                ILFree(rel);
-            }
-        } else {
+        let flags = _SHCONTF(SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0);
+        let mut en: Option<IEnumIDList> = None;
+        if sf.EnumObjects(Some(HWND::default()), flags, &mut en).is_err() {
             ILFree(abs);
             return Err("IShellFolder::EnumObjects refused".to_string());
+        }
+        let en = match en {
+            Some(e) => e,
+            None => {
+                ILFree(abs);
+                return Err("no child enumerator".to_string());
+            }
+        };
+        let mut out: Vec<IShellItem> = Vec::new();
+        loop {
+            let mut rel: *mut ITEMIDLIST = std::ptr::null_mut();
+            let mut fetched = 0u32;
+            if en.Next(&mut rel, 1, Some(&mut fetched)).is_err() || fetched == 0 || rel.is_null() {
+                break;
+            }
+            // Child PIDLs are relative to the folder; combined with the folder's absolute PIDL they
+            // become items the rest of the listing (icons, properties, verbs) already understands.
+            let abs_child = ILCombine(abs, rel);
+            if !abs_child.is_null() {
+                if let Ok(it) = SHCreateItemFromIDList::<IShellItem>(abs_child as *const ITEMIDLIST)
+                {
+                    out.push(it);
+                }
+                ILFree(abs_child);
+            }
+            ILFree(rel);
         }
         ILFree(abs);
         // An empty bin enumerates cleanly; that is not an error, and the caller keeps showing the
@@ -1814,7 +1824,6 @@ fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, Str
         Ok(out)
     }
 }
-
 /// The Recycle Bin folder, in whichever spelling this Windows build is willing to resolve.
 ///
 /// `SHCreateItemFromParsingName` is picky about known-folder names: every other shell lookup in this
