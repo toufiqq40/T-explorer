@@ -86,6 +86,11 @@ fn fmt_mtime(ft: u64) -> String {
 
 impl App {
     fn hit(&mut self, r: Rect, h: Hit) {
+        if let Some(band) = self.hit_band {
+            if !band.intersects(&r) {
+                return;
+            }
+        }
         self.hits.push((r, h));
     }
 
@@ -1508,7 +1513,17 @@ impl App {
             }
         };
 
-        let mut y = card.t + 68.0;
+        // The rows below the header form one scrolling column: the content stands taller than the
+        // card whenever the window is short or the display scale is fractional, and without this the
+        // bottom options were simply unreachable (clipped by the card, and unscrollable).
+        const SETTINGS_CONTENT_H: f32 = 554.0;
+        let head_h = 60.0;
+        let band = Rect::new(card.l + 1.0, card.t + head_h, card.r - 1.0, card.b - 1.0);
+        let max_scroll = (SETTINGS_CONTENT_H - head_h - band.h() + 8.0).max(0.0);
+        self.settings_scroll = self.settings_scroll.clamp(0.0, max_scroll);
+        let mut y = card.t + 68.0 - self.settings_scroll;
+        self.hit_band = Some(band);
+        s.clip(band);
 
         // 1. Default Windows File Manager toggle.
         let row = Rect::new(card.l + 20.0, y, card.r - 20.0, y + 60.0);
@@ -1846,6 +1861,20 @@ impl App {
                 self.hit(r, hit);
             }
             cx += cw_chip + 8.0;
+        }
+        s.unclip();
+        self.hit_band = None;
+        // A slim thumb, only while there is something to reach.
+        if max_scroll > 0.0 {
+            let track = Rect::xywh(card.r - 9.0, band.t + 4.0, 4.0, band.h() - 8.0);
+            let frac = (band.h() / SETTINGS_CONTENT_H).clamp(0.12, 1.0);
+            let th_h = (track.h() * frac).max(28.0);
+            let p = (self.settings_scroll / max_scroll).clamp(0.0, 1.0);
+            s.round(
+                Rect::xywh(track.l, track.t + (track.h() - th_h) * p, track.w(), th_h),
+                2.0,
+                th.text_dim.with_alpha(0.65 * a),
+            );
         }
     }
 

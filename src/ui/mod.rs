@@ -553,6 +553,9 @@ pub struct App {
     pub size: (f32, f32),
     pub scale: f32,
     pub hits: Vec<(Rect, Hit)>,
+    /// While set, only hits inside this rect are registered: a surface that is scrolling must not
+    /// leave clickable rows under its own header.
+    pub hit_band: Option<Rect>,
     pub hover: Hit,
     pub mouse: (f32, f32),
     pub drag: Drag,
@@ -585,6 +588,8 @@ pub struct App {
     pub preview: PreviewState,
     pub settings_open: bool,
     pub settings_alpha: f32,
+    /// Vertical offset of the Settings card's scrolling column, in pixels.
+    pub settings_scroll: f32,
     pub settings_error: Option<String>,
     pub default_explorer: bool,
     pub autostart: bool,
@@ -677,6 +682,8 @@ impl App {
             preview: PreviewState::default(),
             settings_open: false,
             settings_alpha: 0.0,
+            settings_scroll: 0.0,
+            hit_band: None,
             settings_error: None,
             default_explorer: crate::default_handler::is_default_explorer(),
             autostart: crate::default_handler::is_autostart_enabled(),
@@ -709,6 +716,7 @@ impl App {
     pub fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
+            self.settings_scroll = 0.0;
             self.default_explorer = crate::default_handler::is_default_explorer();
             self.autostart = crate::default_handler::is_autostart_enabled();
             self.everything_connected = crate::everything_ipc::is_running();
