@@ -1682,9 +1682,36 @@ pub fn list_recycle_bin(
         // still in Windows' bin, so nothing else hints that anything went wrong.
         let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let folder = bin_folder_item()?;
-        let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else {
-            return Err("Recycle Bin: Windows would not hand over its item list.".to_string());
-        };
+        // `BHID_EnumItems` is the handler this file uses for every other shell folder, and the
+        // Recycle Bin does not implement it: the view reported "would not hand over its item list"
+        // while Explorer listed the same items. The documented enumeration of the bin - the one
+        // Explorer itself uses - walks `IShellFolder::EnumObjects` over child PIDLs, so try the fast
+        // handler and fall back to the documented one instead of giving up on the first refusal.
+        let mut children: Vec<IShellItem> = Vec::new();
+        let mut why = String::new();
+        match folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) {
+            Ok(items) => loop {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let mut batch: [Option<IShellItem>; 1] = [None];
+                let mut fetched = 0u32;
+                if items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                    break;
+                }
+                match batch[0].take() {
+                    Some(it) => children.push(it),
+                    None => break,
+                }
+            },
+            Err(e) => why = format!("BHID_EnumItems 0x{:08X}", e.code().0 as u32),
+        }
+        if children.is_empty() && !why.is_empty() {
+            match bin_children(&folder) {
+                Ok(v) => children = v,
+                Err(e) => return Err(format!("Recycle Bin: Windows would not list it ({why}; {e}).")),
+            }
+        }
         // Canonical names, resolved by the shell itself: no hardcoded property GUIDs to get wrong.
         let mut from_key = PROPERTYKEY::default();
         let have_from =
@@ -1692,16 +1719,10 @@ pub fn list_recycle_bin(
         let mut date_key = PROPERTYKEY::default();
         let have_date =
             PSGetPropertyKeyFromName(w!("System.Recycle.DateDeleted"), &mut date_key).is_ok();
-        loop {
+        for it in children {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            let mut batch: [Option<IShellItem>; 1] = [None];
-            let mut fetched = 0u32;
-            if items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
-                break;
-            }
-            let Some(it) = batch[0].take() else { break };
             // The bin reports its children however it likes - a `::{...}\$R...` namespace path or a
             // real `C:\$Recycle.Bin\...` path - and dropping either one silently is what made the
             // view look empty while Explorer listed the same items.
@@ -1741,6 +1762,57 @@ pub fn list_recycle_bin(
         ));
     }
     Ok((out, origins))
+}
+
+/// Children of a shell folder through the classic `IShellFolder::EnumObjects` route.
+///
+/// Each child PIDL is relative to the folder, so it is combined with the folder's own absolute PIDL
+/// and turned back into an `IShellItem`; that keeps icons, properties, verbs and the Folder column on
+/// the same code path as every other shell listing instead of rebuilding entries from `IShellFolder2`.
+fn bin_children(folder: &IShellItem) -> std::result::Result<Vec<IShellItem>, String> {
+    unsafe {
+        let abs = match folder.GetIDList() {
+            Ok(p) => p,
+            Err(e) => return Err(format!("GetIDList 0x{:08X}", e.code().0 as u32)),
+        };
+        let sf: IShellFolder = match folder.BindToHandler(None, &BHID_SFObject) {
+            Ok(sf) => sf,
+            Err(e) => {
+                ILFree(abs);
+                return Err(format!("BHID_SFObject 0x{:08X}", e.code().0 as u32));
+            }
+        };
+        let mut out: Vec<IShellItem> = Vec::new();
+        if let Ok(en) = sf.EnumObjects(Some(HWND::default()), SHCONTF_FOLDERS | SHCONTF_NONFOLDERS) {
+            loop {
+                let mut rel = PITEMIDLIST(std::ptr::null_mut());
+                let mut fetched = 0u32;
+                if en.Next(&mut rel, 1, Some(&mut fetched)).is_err() || fetched == 0 {
+                    break;
+                }
+                if rel.0.is_null() {
+                    break;
+                }
+                let abs_child = ILCombine(abs, rel);
+                if !abs_child.0.is_null() {
+                    if let Ok(it) =
+                        SHCreateItemFromIDList::<IShellItem>(abs_child.0 as *const ITEMIDLIST)
+                    {
+                        out.push(it);
+                    }
+                    ILFree(abs_child);
+                }
+                ILFree(rel);
+            }
+        } else {
+            ILFree(abs);
+            return Err("IShellFolder::EnumObjects refused".to_string());
+        }
+        ILFree(abs);
+        // An empty bin enumerates cleanly; that is not an error, and the caller keeps showing the
+        // empty state rather than a failure.
+        Ok(out)
+    }
 }
 
 /// The Recycle Bin folder, in whichever spelling this Windows build is willing to resolve.
