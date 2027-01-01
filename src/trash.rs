@@ -31,13 +31,13 @@ fn origin_cache() -> &'static Mutex<HashMap<PathBuf, String>> {
 }
 
 /// One enumeration of the system bin: the rows for the view plus the "Deleted from" map.
-pub fn list_trash_entries() -> Vec<Entry> {
+pub fn list_trash_entries() -> std::result::Result<Vec<Entry>, String> {
     let cancel = AtomicBool::new(false);
-    let (entries, origins) = crate::shell::list_recycle_bin(&cancel);
+    let (entries, origins) = crate::shell::list_recycle_bin(&cancel)?;
     if let Ok(mut c) = origin_cache().lock() {
         *c = origins;
     }
-    entries
+    Ok(entries)
 }
 
 /// Original path of each bin item, for the Folder column.

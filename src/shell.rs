@@ -1663,20 +1663,27 @@ pub const RECYCLE_BIN_PARSING: &str = r"::{645ff040-5081-101b-9f08-00aa002f9456}
 /// query.
 pub fn list_recycle_bin(
     cancel: &std::sync::atomic::AtomicBool,
-) -> (
-    Vec<crate::fs::Entry>,
-    std::collections::HashMap<PathBuf, String>,
-) {
+) -> std::result::Result<
+    (
+        Vec<crate::fs::Entry>,
+        std::collections::HashMap<PathBuf, String>,
+    ),
+    String,
+> {
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
     let mut out: Vec<crate::fs::Entry> = Vec::new();
     let mut origins: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
     unsafe {
+        // This is called straight from a listing thread, which has no COM apartment of its own.
+        // Without it every shell call below fails and the bin simply looks empty - the items are
+        // still in Windows' bin, so nothing else hints that anything went wrong.
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let Ok(folder) = resolve_shell_item(RECYCLE_BIN_PARSING) else {
-            return (out, origins);
+            return Err("Windows would not open the Recycle Bin folder.".to_string());
         };
         let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else {
-            return (out, origins);
+            return Err("The Recycle Bin could not be enumerated.".to_string());
         };
         // Canonical names, resolved by the shell itself: no hardcoded property GUIDs to get wrong.
         let mut from_key = PROPERTYKEY::default();
@@ -1723,7 +1730,7 @@ pub fn list_recycle_bin(
             out.push(entry);
         }
     }
-    (out, origins)
+    Ok((out, origins))
 }
 
 /// Emptying through the shell, so every drive's bin is emptied under the shell's own quota and

@@ -739,7 +739,13 @@ impl App {
         match loc {
             Location::RecycleBin => {
                 std::thread::spawn(move || {
-                    let entries = crate::trash::list_trash_entries();
+                    // `list_recycle_bin` initializes COM for this thread itself; the apartment must
+                    // not be assumed, or the shell folder resolves to nothing and the bin looks
+                    // empty even though Windows' bin is full.
+                    let (entries, error) = match crate::trash::list_trash_entries() {
+                        Ok(e) => (e, None),
+                        Err(err) => (Vec::new(), Some(err)),
+                    };
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
@@ -747,7 +753,7 @@ impl App {
                         tab: id,
                         gen,
                         entries,
-                        error: None,
+                        error,
                         db: None,
                     });
                 });
