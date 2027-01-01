@@ -104,7 +104,10 @@ pub fn empty_trash(hwnd: HWND, notifier: Notifier) {
             folders: Vec::new(),
         });
         notifier.send(Msg::TrashChanged);
-        if r.is_err() {
+        // An already-empty bin answers with an error of its own, so what is left is what says how the
+        // run went - the check rustyfiles and Glint both make rather than trusting the return code.
+        let left_empty = crate::shell::recycle_bin_held().is_some_and(|(items, _)| items == 0);
+        if r.is_err() && !left_empty {
             notifier.send(Msg::OpError {
                 folders: Vec::new(),
                 error: "The Recycle Bin could not be emptied.".to_string(),
