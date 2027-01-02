@@ -43,18 +43,18 @@ const KEY_BACKUP: PCWSTR = w!(r"SOFTWARE\T-explorer\Backup");
 /// They are separate from the default-handler override below because that one replaces Explorer's own
 /// `open`/`explore` commands, which leaves no way to open a folder in T-explorer *without* making it
 /// the default, and no entry a user can see.
-const VERB_KEYS: [(PCWSTR, PCWSTR); 3] = [
+const VERB_KEYS: [(&str, &str); 3] = [
     (
-        w!(r"SOFTWARE\Classes\Directory\shell\T-explorer"),
-        w!(r"SOFTWARE\Classes\Directory\shell\T-explorer\command"),
+        r"SOFTWARE\Classes\Directory\shell\T-explorer",
+        r"SOFTWARE\Classes\Directory\shell\T-explorer\command",
     ),
     (
-        w!(r"SOFTWARE\Classes\Directory\Background\shell\T-explorer"),
-        w!(r"SOFTWARE\Classes\Directory\Background\shell\T-explorer\command"),
+        r"SOFTWARE\Classes\Directory\Background\shell\T-explorer",
+        r"SOFTWARE\Classes\Directory\Background\shell\T-explorer\command",
     ),
     (
-        w!(r"SOFTWARE\Classes\Drive\shell\T-explorer"),
-        w!(r"SOFTWARE\Classes\Drive\shell\T-explorer\command"),
+        r"SOFTWARE\Classes\Drive\shell\T-explorer",
+        r"SOFTWARE\Classes\Drive\shell\T-explorer\command",
     ),
 ];
 /// The label the entry shows, in the same shape as glint's "Open in Glint".
@@ -450,9 +450,12 @@ fn add_menu_verbs(exe: &str) -> Result<(), String> {
     let icon = format!("{exe},0");
     let cmd = menu_command(exe);
     for (verb, command) in VERB_KEYS {
+        let verb_w = wide(verb);
+        let command_w = wide(command);
+        let verb = PCWSTR(verb_w.as_ptr());
         set_sz_value(verb, PCWSTR::null(), VERB_LABEL, true)?;
         set_sz_value(verb, w!("Icon"), &icon, false)?;
-        set_sz_value(command, PCWSTR::null(), &cmd, true)?;
+        set_sz_value(PCWSTR(command_w.as_ptr()), PCWSTR::null(), &cmd, true)?;
     }
     Ok(())
 }
@@ -460,7 +463,8 @@ fn add_menu_verbs(exe: &str) -> Result<(), String> {
 /// Takes the menu verbs out again, with their `command` subkeys.
 fn remove_menu_verbs() {
     for (verb, _command) in VERB_KEYS {
-        delete_key_tree(verb);
+        let verb_w = wide(verb);
+        delete_key_tree(PCWSTR(verb_w.as_ptr()));
     }
 }
 
@@ -557,9 +561,7 @@ mod handler_tests {
     fn every_menu_verb_command_key_hangs_off_its_own_verb() {
         // A typo one level deep would leave the entry present but dead, which is worse than absent.
         for (verb, command) in VERB_KEYS {
-            let verb = verb.to_string_lossy().into_owned();
-            let command = command.to_string_lossy().into_owned();
-            assert!(command.starts_with(&verb), "{command} not under {verb}");
+            assert!(command.starts_with(verb), "{command} not under {verb}");
             assert!(command.ends_with(r"\command"), "{command}");
             assert!(verb.starts_with(r"SOFTWARE\Classes"), "{verb}");
         }

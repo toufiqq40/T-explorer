@@ -1687,9 +1687,6 @@ pub fn list_recycle_bin(
     let mut out: Vec<crate::fs::Entry> = Vec::new();
     let mut origins: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
     let mut skipped = 0usize;
-    // How many items the shell handed over at all: "nothing in the bin" and "the bin refused to
-    // enumerate" look identical downstream, and only the second one needs the disk fallback.
-    let mut enumerated = 0usize;
     unsafe {
         // This is called straight from a listing thread, which has no COM apartment of its own.
         // Without it every shell call below fails and the bin simply looks empty - the items are
@@ -1746,7 +1743,6 @@ pub fn list_recycle_bin(
                 }
             }
         }
-        enumerated = children.len();
         // Canonical names, resolved by the shell itself: no hardcoded property GUIDs to get wrong.
         let mut from_key = PROPERTYKEY::default();
         let have_from =
@@ -1791,9 +1787,10 @@ pub fn list_recycle_bin(
             out.push(entry);
         }
     }
-    if out.is_empty() && enumerated != out.len() {
-        // Either names came back but none could be read as entries, or both shell routes agreed on
-        // nothing while the folder itself resolved. Read the bins off disk before deciding.
+    if out.is_empty() {
+        // Nothing came of the shell routes, whether they refused or agreed the bin is empty. Ask the
+        // drives directly before showing an empty bin: rustyfiles cross-checks the shell's answer the
+        // same way, and an empty view over items Explorer lists is the failure this app keeps hitting.
         let (disk, _) = bin_entries_fallback(cancel, &mut origins);
         if !disk.is_empty() {
             return Ok((disk, origins));
