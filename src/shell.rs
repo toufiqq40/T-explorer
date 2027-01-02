@@ -1326,6 +1326,52 @@ fn unpin_from_home_namespace(hwnd: HWND, target: &Path) -> bool {
 
 pub const THIS_PC_PARSING: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 
+/// What the address box of File Explorer shows for a phone: `This PC\Pixel 8\DCIM`. Typed or pasted
+/// here, that text is turned into a path the shell can parse.
+///
+/// WHY. Windows parses those words nowhere else. `This PC` is the display name of a namespace folder,
+/// not a directory, so the text is not a path: `SHCreateItemFromParsingName` on it finds nothing, and
+/// a plain `PathBuf` of it resolves against the current directory. glint (`shell::device::from_explorer`)
+/// takes the same text, "as File Explorer shows a path out of a phone, which is what a user pastes" —
+/// and it keeps the segment Windows itself shows, because the parsing name is asked to start at This PC
+/// with a segment that must not be dropped.
+///
+/// HOW. `This PC\` and `Computer\` are English, which covers an English system without this app having
+/// to know its language at compile time; the display name of the Computer folder covers every other
+/// one. Slashes are made backslashes, since a path copied out of Explorer's box has them (glint notes
+/// the same for Windows).
+pub fn device_path_from_text(text: &str) -> Option<String> {
+    rewrite_device_text(text, computer_display_name())
+}
+
+/// [`device_path_from_text`] with the display name given, so the rule is testable without a shell.
+fn rewrite_device_text(text: &str, display: Option<&str>) -> Option<String> {
+    let text = text.trim().trim_matches('"').replace('/', "\\");
+    let (head, rest) = text.split_once('\\')?;
+    let head = head.trim();
+    let is_this_pc = head.eq_ignore_ascii_case("this pc")
+        || head.eq_ignore_ascii_case("computer")
+        || display.is_some_and(|d| d.eq_ignore_ascii_case(head));
+    if !is_this_pc || rest.trim().is_empty() {
+        return None;
+    }
+    Some(format!("{THIS_PC_PARSING}\\{}", rest.trim()))
+}
+
+/// The name Windows shows for This PC in the user's own language, asked once.
+fn computer_display_name() -> Option<&'static str> {
+    static N: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    N.get_or_init(|| {
+        let form = wide("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+        unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(form.as_ptr()), None)
+                .ok()
+                .and_then(|it| item_display_name(&it, SIGDN_NORMALDISPLAY))
+        }
+    })
+    .as_deref()
+}
+
 #[derive(Default)]
 struct ShellMetaCache {
     names: std::collections::HashMap<String, String>,
@@ -1334,6 +1380,30 @@ struct ShellMetaCache {
     /// Exact binary PIDLs from enumeration — required because Windows WPD/MTP fails
     /// `SHCreateItemFromParsingName` on deep `SID-{...}` and child object paths.
     pidls: std::collections::HashMap<String, Vec<u8>>,
+}
+
+/// Drop everything remembered about shell devices and shell paths.
+///
+/// WHY. Windows fires the device message as soon as a phone's driver runs, and what the shell said
+/// about that phone before then — its names, and above all the exact PIDLs cached at
+/// [`ShellMetaCache::pidls`] because WPD refuses to re-parse them — belongs to the device that was
+/// unplugged. An MTP phone numbers its files afresh each time it connects (`System.ItemName` is
+/// assigned by the device, not by a directory), so a PIDL kept from the old session points at a
+/// different object, or at nothing. glint's `shell::device::forget()` is called for exactly this on
+/// every plug-in and removal: "drop what is remembered about a device, as much of it goes stale as
+/// the phone comes and goes, and a phone may number its files anew".
+///
+/// Nothing but a re-query is lost: the maps fill again the next time a shell path is looked at. The
+/// one thing kept is nothing here — no shell object outlives this cache.
+pub fn forget_devices() {
+    let mut c = match shell_meta().lock() {
+        Ok(c) => c,
+        Err(e) => e.into_inner(),
+    };
+    c.names.clear();
+    c.parents.clear();
+    c.icons.clear();
+    c.pidls.clear();
 }
 
 fn shell_meta() -> &'static std::sync::Mutex<ShellMetaCache> {
@@ -2450,6 +2520,38 @@ pub fn shell_paste(hwnd: HWND, dest_parsing: String, cut_hint: bool, notifier: N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A phone's path as Explorer shows it, and every spelling a user can reach it by.
+    #[test]
+    fn explorers_this_pc_text_becomes_a_shell_path() {
+        let parsed = |t: &str| rewrite_device_text(t, Some("Dieser PC"));
+        assert_eq!(
+            parsed(r"This PC\Pixel 8\DCIM").as_deref(),
+            Some("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\Pixel 8\\DCIM")
+        );
+        // slashes, as a path copied out of Explorer's box has them
+        assert_eq!(
+            parsed(r"This PC/Pixel 8/DCIM").as_deref(),
+            Some("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\Pixel 8\\DCIM")
+        );
+        // the name Windows shows, in the language of the system it was copied from
+        assert_eq!(
+            parsed(r"Dieser PC\Pixel 8").as_deref(),
+            Some("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\Pixel 8")
+        );
+        assert_eq!(
+            parsed(r"Computer\Pixel 8").as_deref(),
+            Some("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\Pixel 8")
+        );
+        // quotes, which "Copy as path" adds
+        assert!(parsed(r#""This PC\Pixel 8""#).is_some());
+        // not devices: a folder someone named like This PC, a drive, a share, a bare This PC
+        assert_eq!(parsed(r"C:\Users"), None);
+        assert_eq!(parsed(r"\\nas\media"), None);
+        assert_eq!(parsed("This PC"), None);
+        assert_eq!(parsed(r"This PC\"), None);
+        assert_eq!(parsed(r"Docs\This PC\Notes"), None);
+    }
 
     /// The rename collision guard must treat a case-only rename as the same item, and must not
     /// let `\\?\` or a trailing separator hide a real clash.

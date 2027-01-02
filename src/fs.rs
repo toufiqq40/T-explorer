@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    GetDiskFreeSpaceExW, GetLogicalDrives, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
     WIN32_FIND_DATAW,
 };
@@ -389,41 +389,44 @@ pub fn list_dir(dir: &Path, cancel: &AtomicBool) -> Result<Vec<Entry>, String> {
 }
 
 /// Drives and connected portable devices (MTP/WPD phones, cameras, etc.) for This PC.
+///
+/// The drives come from [`volumes`], which asks every one of them on a thread of its own with
+/// Windows' own error boxes kept down: neither a card reader with an empty slot nor a share whose
+/// server is away is a reason to stop This PC. An empty slot is left out, as Explorer's "Hide empty
+/// drives" leaves it out, and so is a drive the `NoDrives` policy hides.
 pub fn list_this_pc() -> Vec<Entry> {
-    let mut out = Vec::new();
-    let mask = unsafe { GetLogicalDrives() };
-    for i in 0..26u32 {
-        if mask & (1 << i) == 0 {
-            continue;
-        }
-        let root = format!("{}:\\", (b'A' + i as u8) as char);
-        let (name, icon, type_name) = icons::drive_info(&root);
-        let (mut total, mut free) = (0u64, 0u64);
-        unsafe {
-            let _ = GetDiskFreeSpaceExW(
-                PCWSTR(wide(&root).as_ptr()),
-                None,
-                Some(&mut total),
-                Some(&mut free),
-            );
-        }
-        out.push(Entry {
-            name,
-            path: PathBuf::from(&root),
+    this_pc(None)
+}
+
+/// The same list, for a caller that must not wait for a drive: the navigation pane is built on the
+/// UI thread, so a drive that has not answered in `budget` is listed as its kind, and named properly
+/// the next time the drives are looked at.
+pub fn list_this_pc_within(budget: std::time::Duration) -> Vec<Entry> {
+    this_pc(Some(budget))
+}
+
+fn this_pc(budget: Option<std::time::Duration>) -> Vec<Entry> {
+    let mut out: Vec<Entry> = crate::volumes::list_within(budget)
+        .into_iter()
+        .filter(|d| !d.no_media)
+        .map(|d| Entry {
+            name: d.display,
+            path: d.root,
             is_dir: true,
-            size: total,
-            size_known: true,
+            size: d.total,
+            size_known: d.total > 0,
             modified: 0,
             attrs: FILE_ATTRIBUTE_DIRECTORY.0,
-            type_name: type_name.into(),
-            icon,
+            type_name: d.type_name,
+            icon: d.icon,
             is_admin: false,
             aspect: 1.0,
             thumb: Thumb::Unknown,
-            drive: Some((total, free)),
+            drive: Some((d.total, d.free)),
             ext: String::new(),
-        });
-    }
+        })
+        .collect();
+    out.retain(|e| e.name != "3F00");
     out.extend(crate::shell::list_portable_devices());
     out
 }

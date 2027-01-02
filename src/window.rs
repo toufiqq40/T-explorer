@@ -108,6 +108,11 @@ struct Host {
     emoji: Box<crate::emoji_picker::EmojiPicker>,
     /// True only when the user explicitly clicked "Quit" in the tray menu.
     quitting: bool,
+    /// Refresh passes still owed after a device came or went. Windows says a device arrived as soon
+    /// as its driver runs, while the shell takes longer to list it (glint's `is_one_to_come`), so one
+    /// look is often a look too early; the count keeps the looks coming until the list has had its
+    /// chance. See `volumes` and `shell::forget_devices`.
+    device_passes: u8,
 }
 
 unsafe fn host<'a>(hwnd: HWND) -> Option<&'a mut Host> {
@@ -258,6 +263,7 @@ pub fn run(intent: crate::default_handler::LaunchIntent) -> Result<()> {
             clipboard,
             emoji,
             quitting: false,
+            device_passes: 0,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(h_box) as isize);
         notifier.set_hwnd(hwnd);
@@ -895,6 +901,7 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 h.clipboard.retry_capture(hwnd);
             } else if wparam.0 == TIMER_DEVICES {
                 let _ = KillTimer(Some(hwnd), TIMER_DEVICES);
+                crate::shell::forget_devices();
                 h.app.nav.refresh_drives();
                 for i in 0..h.app.tabs.len() {
                     if h.app.tabs[i].loc == Location::ThisPc
@@ -903,6 +910,12 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                         let loc = h.app.tabs[i].loc.clone();
                         h.app.load(i, loc, true);
                     }
+                }
+                if h.device_passes > 1 {
+                    h.device_passes -= 1;
+                    let _ = SetTimer(Some(hwnd), TIMER_DEVICES, 700, None);
+                } else {
+                    h.device_passes = 0;
                 }
                 h.app.invalidate();
             } else if wparam.0 == TIMER_IDLE_TRIM {
@@ -1013,7 +1026,13 @@ unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             // DBT_DEVICEARRIVAL (0x8000), DBT_DEVICEREMOVECOMPLETE (0x8004), and
             // DBT_DEVNODES_CHANGED (0x0007 — fired by Windows when MTP/WPD phones connect).
             if matches!(wparam.0, 0x8000 | 0x8004 | 0x0007) {
-                SetTimer(Some(hwnd), TIMER_DEVICES, 450, None);
+                // glint's `device::forget`: what was remembered about the device that just came or
+                // went is stale now, and an MTP phone may have numbered its files afresh.
+                crate::shell::forget_devices();
+                h.app.nav.refresh_drives();
+                // (the shell is slower than the driver, so a few passes, not one: see `Host`)
+                h.device_passes = 4;
+                let _ = SetTimer(Some(hwnd), TIMER_DEVICES, 450, None);
             }
             LRESULT(1)
         }

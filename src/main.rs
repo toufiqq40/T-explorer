@@ -22,6 +22,7 @@ mod thumbs;
 mod trash;
 mod tray;
 mod ui;
+mod volumes;
 mod watch;
 mod window;
 mod zip_fast;

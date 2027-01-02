@@ -2356,6 +2356,11 @@ impl App {
             return self.navigate(Location::Shell(text.to_string()));
         }
         let expanded = expand_env(text);
+        // Explorer's address box shows a phone as `This PC\Pixel 8\DCIM`, and that is the text a user
+        // pastes here; it is a shell path, not a directory (`shell::device_path_from_text`).
+        if let Some(parsing) = crate::shell::device_path_from_text(&expanded) {
+            return self.navigate(Location::Shell(parsing));
+        }
         let mut p = PathBuf::from(&expanded);
         if p.is_relative() {
             if let Some(base) = self.tab().loc.base() {
