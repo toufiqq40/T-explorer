@@ -38,6 +38,27 @@ const REG_APP_NAME: PCWSTR = w!("T-explorer");
 const KEY_CAPABILITIES: PCWSTR = w!(r"SOFTWARE\T-explorer\Capabilities");
 const KEY_CAPABILITIES_ROOT: PCWSTR = w!(r"SOFTWARE\T-explorer");
 const KEY_BACKUP: PCWSTR = w!(r"SOFTWARE\T-explorer\Backup");
+/// Glint's menu entries (its `docs/explorer-integration.md` table): its own verb on folders, on the
+/// empty space inside a folder, and on drives - label, `Icon`, and a `command` of `"<exe>" "%V"`.
+/// They are separate from the default-handler override below because that one replaces Explorer's own
+/// `open`/`explore` commands, which leaves no way to open a folder in T-explorer *without* making it
+/// the default, and no entry a user can see.
+const VERB_KEYS: [(&str, &str); 3] = [
+    (
+        r"SOFTWARE\Classes\Directory\shell\T-explorer",
+        r"SOFTWARE\Classes\Directory\shell\T-explorer\command",
+    ),
+    (
+        r"SOFTWARE\Classes\Directory\Background\shell\T-explorer",
+        r"SOFTWARE\Classes\Directory\Background\shell\T-explorer\command",
+    ),
+    (
+        r"SOFTWARE\Classes\Drive\shell\T-explorer",
+        r"SOFTWARE\Classes\Drive\shell\T-explorer\command",
+    ),
+];
+/// The label the entry shows, in the same shape as glint's "Open in Glint".
+const VERB_LABEL: &str = "Open in T-explorer";
 const KEY_RUN: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("T-explorer");
 
@@ -378,6 +399,7 @@ pub fn set_default_explorer(enable: bool) -> Result<(), String> {
             set_sz_value(KEY_DIRECTORY_EXPLORE, PCWSTR::null(), &open_arg, true)?;
             set_sz_value(KEY_DRIVE_OPEN, PCWSTR::null(), &open_arg, true)?;
             set_sz_value(KEY_WINE, PCWSTR::null(), &open_new, true)?;
+            add_menu_verbs(&exe)?;
             // Register cleanly as a per-user application.
             set_sz_value(KEY_APP_PATHS, PCWSTR::null(), &exe, false)?;
             if !exe_dir.is_empty() {
@@ -400,6 +422,7 @@ pub fn set_default_explorer(enable: bool) -> Result<(), String> {
         })();
         if res.is_err() {
             // Roll back partial writes so the registry is never left half-configured.
+            remove_menu_verbs();
             restore_or_delete_default_keys();
             delete_key_tree(KEY_APP_PATHS);
             delete_key_tree(KEY_CAPABILITIES);
@@ -407,11 +430,41 @@ pub fn set_default_explorer(enable: bool) -> Result<(), String> {
         }
         res
     } else {
+        remove_menu_verbs();
         restore_or_delete_default_keys();
         delete_key_tree(KEY_APP_PATHS);
         delete_key_tree(KEY_CAPABILITIES_ROOT);
         delete_value(KEY_REGISTERED_APPS, REG_APP_NAME);
         Ok(())
+    }
+}
+
+/// The command line a menu verb runs: the executable quoted (it may sit under `Program Files`) and
+/// `%V`, which Explorer fills with the folder, the folder whose empty space was clicked, or the drive.
+fn menu_command(exe: &str) -> String {
+    format!("\"{exe}\" \"%V\"")
+}
+
+/// Writes glint's three "Open in T-explorer" verbs under HKCU (per-user, no administrator rights).
+fn add_menu_verbs(exe: &str) -> Result<(), String> {
+    let icon = format!("{exe},0");
+    let cmd = menu_command(exe);
+    for (verb, command) in VERB_KEYS {
+        let verb_w = wide(verb);
+        let command_w = wide(command);
+        let verb = PCWSTR(verb_w.as_ptr());
+        set_sz_value(verb, PCWSTR::null(), VERB_LABEL, true)?;
+        set_sz_value(verb, w!("Icon"), &icon, false)?;
+        set_sz_value(PCWSTR(command_w.as_ptr()), PCWSTR::null(), &cmd, true)?;
+    }
+    Ok(())
+}
+
+/// Takes the menu verbs out again, with their `command` subkeys.
+fn remove_menu_verbs() {
+    for (verb, _command) in VERB_KEYS {
+        let verb_w = wide(verb);
+        delete_key_tree(PCWSTR(verb_w.as_ptr()));
     }
 }
 
@@ -491,6 +544,28 @@ mod handler_tests {
     fn only_a_flagged_command_starts_silently() {
         assert!(args_are_silent(r##""C:\app\T-explorer.exe" --background"##));
         assert!(args_are_silent(r##""C:\app\t-explorer.exe" --Background"##));
+    }
+
+    #[test]
+    fn the_menu_command_quotes_the_exe_and_passes_the_folder_as_v() {
+        // Both reference explorers write `"<exe>" "%V"`; the quoting matters because the exe may live
+        // under Program Files, and %V is what Explorer fills in for a folder, a background click or a
+        // drive.
+        assert_eq!(
+            menu_command(r"C:\Program Files\T-explorer\t-explorer.exe"),
+            r#""C:\Program Files\T-explorer\t-explorer.exe" "%V""#
+        );
+    }
+
+    #[test]
+    fn every_menu_verb_command_key_hangs_off_its_own_verb() {
+        // A typo one level deep would leave the entry present but dead, which is worse than absent.
+        for (verb, command) in VERB_KEYS {
+            assert!(command.starts_with(verb), "{command} not under {verb}");
+            assert!(command.ends_with(r"\command"), "{command}");
+            assert!(verb.starts_with(r"SOFTWARE\Classes"), "{verb}");
+        }
+        assert_eq!(VERB_KEYS.len(), 3);
         assert!(args_are_silent(r##""C:\app\T-explorer.exe" --tray"##));
         assert!(args_are_silent(
             r##""C:\app\T-explorer.exe" --background "%1""##

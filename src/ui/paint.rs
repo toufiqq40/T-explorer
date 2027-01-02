@@ -2423,6 +2423,25 @@ impl App {
 
     // ---- Permanent delete confirmation (Explorer asks before data is gone for good) -----------
 
+    /// The name the listing shows for `path`. A Recycle Bin row carries the item's original name, not
+    /// the `$R47GQDJ.exe` file Windows keeps it in - and glint's point about its own delete dialog is
+    /// exactly why that matters here: the prompt has to name what goes the way the user knows it.
+    fn row_name_for(&self, path: &std::path::Path) -> String {
+        let t = self.tab();
+        if let Some(e) = t.entries.iter().find(|e| e.path == path) {
+            return e.display_name(self.cfg.show_extensions).to_string();
+        }
+        let parsing = path.display().to_string();
+        let cached = crate::shell::shell_display_name(&parsing);
+        if !cached.is_empty() && cached != parsing {
+            return cached;
+        }
+        match path.file_name() {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => parsing,
+        }
+    }
+
     fn paint_del_warning(&mut self, s: &mut Scene, _m: &dyn Measure, w: f32, h: f32) {
         let Some(conf) = self.confirm_del.clone() else {
             return;
@@ -2488,15 +2507,8 @@ impl App {
         let names = match &conf {
             super::ConfirmDel::Empty => String::new(),
             super::ConfirmDel::Items(paths) => {
-                let mut shown: Vec<String> = paths
-                    .iter()
-                    .take(3)
-                    .map(|p| {
-                        p.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| p.display().to_string())
-                    })
-                    .collect();
+                let mut shown: Vec<String> =
+                    paths.iter().take(3).map(|p| self.row_name_for(p)).collect();
                 if paths.len() > shown.len() {
                     shown.push(format!("+{}", paths.len() - shown.len()));
                 }
@@ -3454,6 +3466,7 @@ impl App {
     fn paint_header(&mut self, s: &mut Scene, r: Rect) {
         let th = self.theme.clone();
         let view = self.tab().view.clone();
+        let in_bin = self.tab().loc == Location::RecycleBin;
         let mut x = r.l + 4.0;
         self.geo.cols.clear();
         self.hit(r, Hit::HeaderArea);
@@ -3484,7 +3497,7 @@ impl App {
             } else {
                 Rect::new(cr.l + 10.0, cr.t, cr.r - 8.0, cr.b)
             };
-            s.text(label_r, col.title(), Font::Ui, th.text_dim, align);
+            s.text(label_r, col.title_in(in_bin), Font::Ui, th.text_dim, align);
             if view.sort == *col {
                 let g = if view.asc {
                     glyph::CHEVRON_U

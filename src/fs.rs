@@ -523,6 +523,18 @@ impl Column {
             Column::Free => "Free space",
         }
     }
+    /// The header text where the column is drawn. In the Recycle Bin two of them mean something
+    /// else than they do in a folder - the date is when the item was deleted, not when it was last
+    /// written, and the folder is where it came from, not where it sits - so the bin labels them as
+    /// Explorer, glint and rustyfiles all do.
+    pub fn title_in(self, in_bin: bool) -> &'static str {
+        match (self, in_bin) {
+            (Column::Modified, true) => "Date deleted",
+            (Column::Folder, true) => "Original location",
+            _ => self.title(),
+        }
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             Column::Name => "name",

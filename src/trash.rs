@@ -70,6 +70,9 @@ pub fn restore_items(stored_paths: Vec<PathBuf>, notifier: Notifier) {
         }
         folders.sort();
         folders.dedup();
+        // Restoring through a shell verb leaves the desktop's bin picture showing a full bin until
+        // something else asks Windows to look; glint nudges it for the same reason.
+        crate::shell::update_bin_icon();
         notifier.send(Msg::OpDone { folders });
         notifier.send(Msg::TrashChanged);
         if failed > 0 {
