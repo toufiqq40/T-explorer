@@ -22,6 +22,7 @@ mod thumbs;
 mod trash;
 mod tray;
 mod ui;
+mod volumes;
 mod watch;
 mod window;
 mod zip_fast;
@@ -59,6 +60,9 @@ fn main() {
     } else {
         None
     };
+    // No drive is asked for anything before this: without it, an empty card reader can answer with
+    // Windows' own "insert a disk" box instead of an error (`volumes::quiet_process`).
+    volumes::quiet_process();
     // Settle the data folder (and its one-time rename) before worker threads start.
     let _ = platform::app_data_dir();
     if let Err(e) = window::run(intent) {

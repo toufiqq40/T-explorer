@@ -207,7 +207,10 @@ pub(super) fn this_pc_icon() -> i32 {
 
 fn children_of(loc: &Location, depth: u8) -> Vec<NavRow> {
     match loc {
-        Location::ThisPc => fs::list_this_pc()
+        // The pane is built on the UI thread, so a drive that has not answered in a breath is shown
+        // as its kind and named when the drives are next looked at (rustyfiles' `drive_within`,
+        // asked for because a dead share holds the list up — issue 194).
+        Location::ThisPc => fs::list_this_pc_within(std::time::Duration::from_millis(400))
             .into_iter()
             .map(|e| {
                 let child_loc = if crate::shell::is_shell_path(&e.path) {
