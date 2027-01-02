@@ -1580,6 +1580,23 @@ fn item_size_and_mtime(it: &IShellItem) -> (u64, u64) {
     }
 }
 
+/// Whether a shell row is a volume Windows would report a capacity for. Both references ask only
+/// where Windows keeps the number: `rf-win/src/drives.rs` reads it from a drive root, `glint-win`'s
+/// `shell::device` from a device's storage entry — the rows This PC lists, and the `SID-{…}` rows under
+/// a phone. Nothing else: a namespace path carries its ancestors, so `…\SID-{…}-Phone\DCIM` looks like a
+/// storage entry to a substring test while it is a directory, and a directory of the Recycle Bin is one
+/// too — which is what made every deleted folder report the capacity of its drive (449 GB where Explorer
+/// says the size it had when it was recycled), however gladly the property system answers
+/// `System.Capacity` for any folder on a disk.
+fn reports_volume(parent: Option<&str>, parsing: &str) -> bool {
+    let name = parsing.rsplit('\\').next().unwrap_or_default();
+    match parent {
+        // listed by `list_portable_devices`, which asks for the children of This PC itself
+        None => true,
+        Some(p) => is_this_pc_parsing(p) || name.starts_with("SID-"),
+    }
+}
+
 fn entry_from_shell_item(
     it: &IShellItem,
     parent_parsing: Option<String>,
@@ -1619,7 +1636,17 @@ fn entry_from_shell_item(
                 "File".into()
             };
         }
-        let drive = if is_dir { item_storage_space(it) } else { None };
+        // `System.Capacity` is a volume's property, but the property system answers it for ANY folder
+        // on a disk with the capacity of that disk — so asking every folder is what made a deleted
+        // folder in the Recycle Bin report 449 GB where Explorer says the size it had when it was
+        // recycled. Only the rows that are volumes get the ask: This PC's own children, and the storage
+        // entries under a device (the `SID-{…}` form), which is where Explorer writes "x GB free of y GB".
+        let volume = reports_volume(parent_parsing.as_deref(), &parsing);
+        let drive = if is_dir && volume {
+            item_storage_space(it)
+        } else {
+            None
+        };
         let (raw_size, modified) = item_size_and_mtime(it);
         let size = drive.map(|(t, _)| t).unwrap_or(raw_size);
         let ext = if is_dir {
@@ -1645,7 +1672,7 @@ fn entry_from_shell_item(
             path: PathBuf::from(parsing),
             is_dir,
             size,
-            size_known: !is_dir || drive.is_some(),
+            size_known: !is_dir || drive.is_some() || size > 0,
             modified,
             attrs: fs_attrs,
             type_name: type_name.into(),
@@ -2563,6 +2590,31 @@ mod tests {
         assert_eq!(parsed("This PC"), None);
         assert_eq!(parsed(r"This PC\"), None);
         assert_eq!(parsed(r"Docs\This PC\Notes"), None);
+    }
+
+    /// A deleted folder is not a volume, however Windows answers its capacity property.
+    #[test]
+    fn only_this_pc_and_a_devices_storage_rows_are_volumes() {
+        let bin = super::RECYCLE_BIN_PARSING;
+        assert!(reports_volume(
+            None,
+            "::\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\"
+        ));
+        assert!(reports_volume(Some(THIS_PC_PARSING), bin));
+        // a folder of the Recycle Bin, and a folder inside a phone's storage
+        assert!(!reports_volume(
+            Some(bin),
+            r"::{S-1-5-21-1}\C:\$Recycle.Bin\S-1-5-21\$RABC123"
+        ));
+        assert!(!reports_volume(
+            Some(r"::\{20D04FE0}\SID-{1234}\Phone"),
+            r"::\{20D04FE0}\SID-{1234}\Phone\DCIM"
+        ));
+        // the storage entry itself, by its SID form
+        assert!(reports_volume(
+            Some(r"::\{20D04FE0}\SID-{1234}-0-Pixel 8"),
+            r"::\{20D04FE0}\SID-{1234}-0-Pixel 8\SID-{5678}-0-Internal storage"
+        ));
     }
 
     /// A phone named by a person stays; the device Windows names after a driver's symbols does not.

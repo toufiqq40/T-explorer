@@ -590,6 +590,11 @@ pub struct App {
     pub settings_alpha: f32,
     /// Vertical offset of the Settings card's scrolling column, in pixels.
     pub settings_scroll: f32,
+    /// The Settings column as the last paint measured it, and how far it can be scrolled. The panel
+    /// is not a fixed height once the display scale is fractional, so the limit is laid out rather
+    /// than written down — see `paint_settings`.
+    pub settings_content_h: f32,
+    pub settings_max_scroll: f32,
     pub settings_error: Option<String>,
     pub default_explorer: bool,
     pub autostart: bool,
@@ -683,6 +688,8 @@ impl App {
             settings_open: false,
             settings_alpha: 0.0,
             settings_scroll: 0.0,
+            settings_content_h: 0.0,
+            settings_max_scroll: 0.0,
             hit_band: None,
             settings_error: None,
             default_explorer: crate::default_handler::is_default_explorer(),
@@ -717,6 +724,9 @@ impl App {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.settings_scroll = 0.0;
+            // Re-measured from the fallback on the first paint: the window may have been resized, or
+            // moved to a display with another scale, since the panel was last open.
+            self.settings_content_h = 0.0;
             self.default_explorer = crate::default_handler::is_default_explorer();
             self.autostart = crate::default_handler::is_autostart_enabled();
             self.everything_connected = crate::everything_ipc::is_running();
