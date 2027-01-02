@@ -11,9 +11,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
-    WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
 };
 use windows::Win32::UI::Shell::StrCmpLogicalW;
 
@@ -417,7 +416,7 @@ fn this_pc(budget: Option<std::time::Duration>) -> Vec<Entry> {
             size_known: d.total > 0,
             modified: 0,
             attrs: FILE_ATTRIBUTE_DIRECTORY.0,
-            type_name: d.type_name,
+            type_name: d.type_name.into(),
             icon: d.icon,
             is_admin: false,
             aspect: 1.0,

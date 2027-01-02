@@ -1659,6 +1659,15 @@ fn entry_from_shell_item(
     }
 }
 
+/// Whether a device name is really the debug file of a driver, which is what Windows falls back to
+/// for a device it cannot name (glint: "This pc does not show such a device, as it has no name: it
+/// gives the file of symbols of the driver that owns it instead").
+fn named_like_a_debug_file(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdb"))
+}
+
 /// Non-filesystem devices under This PC (MTP phones, PTP cameras, tablets, etc.).
 pub fn list_portable_devices() -> Vec<crate::fs::Entry> {
     use windows::Win32::System::SystemServices::SFGAO_FILESYSTEM;
@@ -1686,7 +1695,10 @@ pub fn list_portable_devices() -> Vec<crate::fs::Entry> {
                 continue;
             }
             if let Some(entry) = entry_from_shell_item(&it, None, true) {
-                if !entry.hidden() {
+                // glint's `is_hidden_device`: a device Windows never named is shown by This PC as a
+                // debug file of the driver that owns it — "System.pdb" — because that is the string the
+                // driver answered with. Explorer leaves those out, and so do we.
+                if !entry.hidden() && !named_like_a_debug_file(&entry.name) {
                     out.push(entry);
                 }
             }
@@ -2551,6 +2563,16 @@ mod tests {
         assert_eq!(parsed("This PC"), None);
         assert_eq!(parsed(r"This PC\"), None);
         assert_eq!(parsed(r"Docs\This PC\Notes"), None);
+    }
+
+    /// A phone named by a person stays; the device Windows names after a driver's symbols does not.
+    #[test]
+    fn a_device_named_by_a_debug_file_is_not_this_pc() {
+        assert!(named_like_a_debug_file("System.pdb"));
+        assert!(named_like_a_debug_file("glint.pdb"));
+        assert!(!named_like_a_debug_file("Pixel 8"));
+        assert!(!named_like_a_debug_file("Internal storage"));
+        assert!(!named_like_a_debug_file("pdb"));
     }
 
     /// The rename collision guard must treat a case-only rename as the same item, and must not

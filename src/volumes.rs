@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MEDIA_IN_DRIVE, ERROR_NOT_READY, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
@@ -42,7 +42,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Diagnostics::Debug::{
-    SetThreadErrorMode, THREAD_ERROR_MODE, SEM_FAILCRITICALERRORS,
+    SetErrorMode, SetThreadErrorMode, THREAD_ERROR_MODE, SEM_FAILCRITICALERRORS,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
@@ -55,6 +55,21 @@ use crate::platform::wide;
 /// How long the wait for a drive on the network, before it is listed without its name (rustyfiles'
 /// `NETWORK_WAIT`: long enough for a share that answers, short enough that the view is never held up).
 const NETWORK_WAIT: Duration = Duration::from_millis(400);
+
+/// Keep the boxes Windows raises for a drive down for the whole process.
+///
+/// WHY. glint's `Quiet` sets this per ask, on a thread of its own; this app also asks drives from
+/// threads it does not create — the icon pool, the thumbnail worker, the change watcher — and the
+/// mode is inherited by every thread started after it is set, so it is set once, at startup, before
+/// any of them begin. Only the critical errors are kept down: a drive that cannot answer returns an
+/// error instead of putting up a window, and Windows' own box for a program that crashed is left
+/// exactly as it is (glint says the same: "Windows' box that reports a program crashing is left
+/// alone: only the dialogs raised by a drive are kept down").
+pub fn quiet_process() {
+    unsafe {
+        let _ = SetErrorMode(SEM_FAILCRITICALERRORS);
+    }
+}
 
 /// What kind of drive Windows says a letter is (`GetDriveTypeW`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,17 +330,12 @@ fn ask(letter: char) -> Drive {
     let has_volume = asked.is_ok();
     // Only "not ready" means an empty slot. A card that cannot be read — unformatted, or raw — is
     // listed all the same, so that it can be formatted, as rustyfiles draws the line (issue 1206).
-    let no_media = kind == Kind::Removable
-        && asked.as_ref().is_err_and(|e| is_no_media(e.code()));
+    let no_media = kind == Kind::Removable && asked.as_ref().is_err_and(|e| is_no_media(e.code()));
     let (mut total, mut free) = (0u64, 0u64);
     if has_volume {
         unsafe {
-            let _ = GetDiskFreeSpaceExW(
-                PCWSTR(w.as_ptr()),
-                Some(&mut free),
-                Some(&mut total),
-                None,
-            );
+            let _ =
+                GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None);
         }
     }
     // A drive with no mounted volume has no display name (glint's `Volume::name` notes it and names
@@ -380,7 +390,9 @@ pub fn external_bus(letter: char) -> bool {
         None
     } else {
         let bus = descriptor_bus(&handle);
-        let _ = CloseHandle(handle);
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
         bus
     };
     matches!(bus, Some(4) | Some(7) | Some(12) | Some(13))
@@ -436,8 +448,8 @@ mod tests {
 
     #[test]
     fn a_drive_that_did_not_answer_is_still_named() {
-        let silent = Kind::CdRom.default_name('d');
-        assert_eq!(silent, "CD Drive (d:)");
+        let cd = Kind::CdRom.default_name('d');
+        assert_eq!(cd, "CD Drive (d:)");
         assert_eq!(Kind::Fixed.default_name('c'), "Local Disk (c:)");
         // A drive with no sizes, or with nothing in it, is never shown as full.
         let mut d = silent('c', Kind::Fixed);
