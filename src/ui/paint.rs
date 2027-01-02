@@ -1568,10 +1568,21 @@ impl App {
         // The rows below the header form one scrolling column: the content stands taller than the
         // card whenever the window is short or the display scale is fractional, and without this the
         // bottom options were simply unreachable (clipped by the card, and unscrollable).
-        let SETTINGS_CONTENT_H = sc(566.0);
+        //
+        // The height of that column is what the last paint measured, not a number written down here.
+        // A fixed one is what cut the panel off above 110%: rows laid out at a fractional scale do not
+        // sum to the same total as at 100%, so the scroll stopped short of the last option — and only
+        // in a window that was not maximised, because a tall card needs no scrolling at all and never
+        // showed the shortfall.
         let head_h = sc(60.0);
         let band = Rect::new(card.l + 1.0, card.t + head_h, card.r - 1.0, card.b - 1.0);
-        let max_scroll = (SETTINGS_CONTENT_H - head_h - band.h() + sc(8.0)).max(0.0);
+        let content_h = if self.settings_content_h > 0.0 {
+            self.settings_content_h
+        } else {
+            sc(566.0)
+        };
+        let max_scroll = (content_h - band.h() + sc(8.0)).max(0.0);
+        self.settings_max_scroll = max_scroll;
         self.settings_scroll = self.settings_scroll.clamp(0.0, max_scroll);
         let mut y = card.t + sc(68.0) - self.settings_scroll;
         self.hit_band = Some(band);
@@ -1955,10 +1966,14 @@ impl App {
         }
         s.unclip();
         self.hit_band = None;
+        // What this paint laid out is what the next one scrolls by: `y` has come to the bottom of the
+        // last row, and adding the scroll back takes the measurement out of the viewport's reach.
+        self.settings_content_h =
+            (y + self.settings_scroll - band.t + sc(16.0)).max(content_h);
         // A slim thumb, only while there is something to reach.
         if max_scroll > 0.0 {
             let track = Rect::xywh(card.r - 9.0, band.t + 4.0, 4.0, band.h() - 8.0);
-            let frac = (band.h() / SETTINGS_CONTENT_H).clamp(0.12, 1.0);
+            let frac = (band.h() / self.settings_content_h.max(1.0)).clamp(0.12, 1.0);
             let th_h = (track.h() * frac).max(28.0);
             let p = (self.settings_scroll / max_scroll).clamp(0.0, 1.0);
             s.round(

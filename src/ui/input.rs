@@ -946,7 +946,10 @@ impl App {
             // The card scrolls: its column is taller than the visible area on short windows, and
             // the wheel used to be swallowed here entirely, leaving the lower options unreachable.
             if !horizontal {
-                self.settings_scroll = (self.settings_scroll - delta * 88.0).max(0.0);
+                // The limit is the one the panel computed as it was laid out, so the wheel cannot
+                // scroll past the last option and leave it looking like there is nothing more.
+                self.settings_scroll = (self.settings_scroll - delta * 88.0 * self.scale)
+                    .clamp(0.0, self.settings_max_scroll.max(0.0));
             }
             return;
         }
