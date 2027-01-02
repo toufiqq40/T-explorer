@@ -1580,17 +1580,20 @@ fn item_size_and_mtime(it: &IShellItem) -> (u64, u64) {
     }
 }
 
-/// Whether a shell row is a volume Windows would report a capacity for: a child of This PC (a phone, a
-/// camera, a drive), or a storage entry under such a device - which is a row whose *own* parsing name is
-/// the `SID-{…}` form. A folder inside that storage is not one: `DCIM` on a phone is a directory, and
-/// asking it for a capacity is how every deleted folder came to show the size of its drive. A folder in
-/// the Recycle Bin, in a normal directory, or in a zip is not one either, however the property system
-/// answers `System.Capacity` for all of them.
+/// Whether a shell row is a volume Windows would report a capacity for. Both references ask only
+/// where Windows keeps the number: `rf-win/src/drives.rs` reads it from a drive root, `glint-win`'s
+/// `shell::device` from a device's storage entry — the rows This PC lists, and the `SID-{…}` rows under
+/// a phone. Nothing else: a namespace path carries its ancestors, so `…\SID-{…}-Phone\DCIM` looks like a
+/// storage entry to a substring test while it is a directory, and a directory of the Recycle Bin is one
+/// too — which is what made every deleted folder report the capacity of its drive (449 GB where Explorer
+/// says the size it had when it was recycled), however gladly the property system answers
+/// `System.Capacity` for any folder on a disk.
 fn reports_volume(parent: Option<&str>, parsing: &str) -> bool {
+    let name = parsing.rsplit('\\').next().unwrap_or_default();
     match parent {
         // listed by `list_portable_devices`, which asks for the children of This PC itself
         None => true,
-        Some(p) => is_this_pc_parsing(p) || parsing.contains("SID-"),
+        Some(p) => is_this_pc_parsing(p) || name.starts_with("SID-"),
     }
 }
 

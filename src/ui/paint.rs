@@ -1968,8 +1968,7 @@ impl App {
         self.hit_band = None;
         // What this paint laid out is what the next one scrolls by: `y` has come to the bottom of the
         // last row, and adding the scroll back takes the measurement out of the viewport's reach.
-        self.settings_content_h =
-            (y + self.settings_scroll - band.t + sc(16.0)).max(content_h);
+        self.settings_content_h = (y + self.settings_scroll - band.t + sc(16.0)).max(content_h);
         // A slim thumb, only while there is something to reach.
         if max_scroll > 0.0 {
             let track = Rect::xywh(card.r - 9.0, band.t + 4.0, 4.0, band.h() - 8.0);
