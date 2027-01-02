@@ -339,10 +339,16 @@ fn ask(letter: char) -> Drive {
         }
     }
     // A drive with no mounted volume has no display name (glint's `Volume::name` notes it and names
-    // such a drive itself), and a drive the shell does not know still has to be typed.
+    // such a drive itself), and a drive the shell does not know still has to be typed. glint's rule is
+    // the volume's own name first, and only then the words for its kind.
+    let label = crate::platform::from_wide(&label);
     let (mut display, icon, mut type_name) = crate::icons::drive_info(&root);
     if display.is_empty() {
-        display = kind.default_name(letter);
+        display = if label.is_empty() {
+            kind.default_name(letter)
+        } else {
+            format!("{label} ({letter}:)")
+        };
     }
     if type_name.is_empty() {
         type_name = kind.type_name().to_string();
