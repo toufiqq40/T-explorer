@@ -42,13 +42,13 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Diagnostics::Debug::{
-    SetErrorMode, SetThreadErrorMode, THREAD_ERROR_MODE, SEM_FAILCRITICALERRORS,
+    SetErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
 };
-use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD,
 };
+use windows::Win32::System::IO::DeviceIoControl;
 
 use crate::platform::wide;
 
