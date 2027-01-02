@@ -1580,14 +1580,17 @@ fn item_size_and_mtime(it: &IShellItem) -> (u64, u64) {
     }
 }
 
-/// Whether a shell row is a volume Windows would report a capacity for: a child of This PC (a phone,
-/// a camera, a drive), or a storage entry under such a device. A folder in the Recycle Bin, in a normal
-/// directory, or in a zip is not one, however the property system answers `System.Capacity` for it.
+/// Whether a shell row is a volume Windows would report a capacity for: a child of This PC (a phone, a
+/// camera, a drive), or a storage entry under such a device - which is a row whose *own* parsing name is
+/// the `SID-{…}` form. A folder inside that storage is not one: `DCIM` on a phone is a directory, and
+/// asking it for a capacity is how every deleted folder came to show the size of its drive. A folder in
+/// the Recycle Bin, in a normal directory, or in a zip is not one either, however the property system
+/// answers `System.Capacity` for all of them.
 fn reports_volume(parent: Option<&str>, parsing: &str) -> bool {
     match parent {
         // listed by `list_portable_devices`, which asks for the children of This PC itself
         None => true,
-        Some(p) => is_this_pc_parsing(p) || p.contains("SID-") || parsing.contains("SID-"),
+        Some(p) => is_this_pc_parsing(p) || parsing.contains("SID-"),
     }
 }
 
@@ -2590,10 +2593,16 @@ mod tests {
     #[test]
     fn only_this_pc_and_a_devices_storage_rows_are_volumes() {
         let bin = super::RECYCLE_BIN_PARSING;
-        assert!(reports_volume(None, "::\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\"));
+        assert!(reports_volume(
+            None,
+            "::\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\"
+        ));
         assert!(reports_volume(Some(THIS_PC_PARSING), bin));
-        // a folder of the Recycle Bin, and a folder of a device that is not a storage volume
-        assert!(!reports_volume(Some(bin), r"::{S-1-5-21-1}\C:\$Recycle.Bin\S-1-5-21\$RABC123"));
+        // a folder of the Recycle Bin, and a folder inside a phone's storage
+        assert!(!reports_volume(
+            Some(bin),
+            r"::{S-1-5-21-1}\C:\$Recycle.Bin\S-1-5-21\$RABC123"
+        ));
         assert!(!reports_volume(
             Some(r"::\{20D04FE0}\SID-{1234}\Phone"),
             r"::\{20D04FE0}\SID-{1234}\Phone\DCIM"
