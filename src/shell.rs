@@ -7,7 +7,8 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use windows::core::{implement, w, Interface, Ref, Result, PCSTR, PCWSTR, PSTR};
+use windows::core::{implement, s, w, Interface, Ref, Result, PCSTR, PCWSTR, PSTR};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, POINTL, WPARAM,
 };
@@ -1528,7 +1529,17 @@ fn entry_from_shell_item(
         if require_namespace_path && !parsing.starts_with("::") {
             return None;
         }
-        let name = item_display_name(it, SIGDN_NORMALDISPLAY).unwrap_or_else(|| parsing.clone());
+        // The Recycle Bin hands back an item's *full original path* as its normal display name - the
+        // same thing rustyfiles strips in `read_item` - while Explorer's bin shows the file name. A
+        // shell display name never legally contains a backslash, so taking the last component leaves
+        // every other folder listed through here exactly as it was.
+        let raw = item_display_name(it, SIGDN_NORMALDISPLAY).unwrap_or_else(|| parsing.clone());
+        let name: String = raw
+            .rsplit('\\')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&raw)
+            .to_string();
         let is_dir = (attrs.0 & SFGAO_FOLDER.0 != 0) && (attrs.0 & SFGAO_STREAM.0 == 0);
         let (icon, mut type_name, pidl_bytes) = item_pidl_icon_type(it);
         if type_name.is_empty() {
@@ -1933,6 +1944,25 @@ fn drive_roots() -> Vec<String> {
         .collect()
 }
 
+/// Has the desktop's Recycle Bin icon switch between its full and empty pictures. Glint calls this
+/// because Windows does not do it for items another program recycled or restored, and `SHChangeNotify`
+/// does not either; the function is undocumented, so it is looked up rather than linked, and a system
+/// without it simply keeps the icon it had.
+pub fn update_bin_icon() {
+    type Update = unsafe extern "system" fn();
+    unsafe {
+        let found = GetModuleHandleW(w!("shell32.dll"))
+            .ok()
+            .and_then(|shell| GetProcAddress(shell, s!("SHUpdateRecycleBinIcon")));
+        if let Some(addr) = found {
+            // FARPROC is `Option<unsafe extern "system" fn() -> isize>`; the real function takes
+            // nothing and returns nothing, so it is rebound to its actual shape before the call.
+            let update: Update = std::mem::transmute(addr);
+            update();
+        }
+    }
+}
+
 /// How much the Recycle Bin holds - (items, bytes) - as Windows counts it across every drive, or
 /// `None` when it will not say. Both reference file managers re-query after emptying, because
 /// `SHEmptyRecycleBinW` answers with an error of its own when the bin was empty already: what is left
@@ -2168,6 +2198,8 @@ pub fn purge_items(hwnd: HWND, paths: Vec<PathBuf>, notifier: Notifier) {
             fo.PerformOperations()
         })();
         let _ = r;
+        // The bin's desktop picture does not follow a purge this program asked for.
+        update_bin_icon();
         notifier.send(Msg::OpDone { folders });
         notifier.send(Msg::TrashChanged);
     });

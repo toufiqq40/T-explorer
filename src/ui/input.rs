@@ -1684,11 +1684,12 @@ impl App {
 
     pub fn sort_items(&self, base: u32) -> Vec<(u32, String, bool, bool)> {
         let view = &self.tab().view;
+        let in_bin = self.tab().loc == Location::RecycleBin;
         let mut v: Vec<_> = view
             .cols
             .iter()
             .enumerate()
-            .map(|(i, (c, _))| item(base + M_SORT + i as u32, c.title(), view.sort == *c, true))
+            .map(|(i, (c, _))| item(base + M_SORT + i as u32, c.title_in(in_bin), view.sort == *c, true))
             .collect();
         v.push(sep());
         v.push(item(base + M_ASC, "Ascending", view.asc, true));
@@ -2514,6 +2515,14 @@ impl App {
     // ---- actions ------------------------------------------------------------------------------
 
     pub fn open_selection(&mut self, mods: Mods) {
+        // What is in the Recycle Bin is restored or deleted for good, and nothing else: glint lays the
+        // same rule out, because opening a bin item runs the deleted program from the `$R…` file
+        // Windows keeps it in - an installer would start under a name no one chose. Enter shows the
+        // item instead, which here means the image preview when there is a picture to show.
+        if self.tab().loc == Location::RecycleBin {
+            self.open_lightbox_for_selection();
+            return;
+        }
         // Browsing inside a ZIP archive.
         if let Location::Zip {
             path: zip_path,
@@ -4244,7 +4253,8 @@ impl App {
             return;
         };
         let show_ext = self.cfg.show_extensions;
-        let mut w: f32 = m.text_width(col.title(), Font::Ui) + 30.0;
+        let in_bin = t.loc == Location::RecycleBin;
+        let mut w: f32 = m.text_width(col.title_in(in_bin), Font::Ui) + 30.0;
         for &idx in t.order.iter().take(5000) {
             let Some(e) = t.entries.get(idx as usize) else {
                 continue;
