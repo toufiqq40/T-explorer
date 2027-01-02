@@ -1689,7 +1689,14 @@ impl App {
             .cols
             .iter()
             .enumerate()
-            .map(|(i, (c, _))| item(base + M_SORT + i as u32, c.title_in(in_bin), view.sort == *c, true))
+            .map(|(i, (c, _))| {
+                item(
+                    base + M_SORT + i as u32,
+                    c.title_in(in_bin),
+                    view.sort == *c,
+                    true,
+                )
+            })
             .collect();
         v.push(sep());
         v.push(item(base + M_ASC, "Ascending", view.asc, true));
